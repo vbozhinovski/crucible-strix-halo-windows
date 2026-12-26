@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -104,29 +105,51 @@ constexpr size_t StateFieldCount() {
 }
 // Optional members of a later train. Stored when present.
 template<class T> constexpr size_t StateKvFields() {
-  return size_t(requires(T t) { t.kv_quant; }) + size_t(requires(T t) { t.kv_layout; });
+  return size_t(requires(T t) { t.kv_quant; }) + size_t(requires(T t) { t.kv_layout; }) +
+         size_t(requires(T t) { t.qsa_pool_bf16; });
 }
 template<class T> void WriteKvFields(StateBytesOut& out, const T& t) {
   if constexpr (requires { t.kv_quant; }) out.U64(uint64_t(t.kv_quant));
   if constexpr (requires { t.kv_layout; }) out.U64(uint64_t(t.kv_layout));
+  if constexpr (requires { t.qsa_pool_bf16; }) out.U64(uint64_t(t.qsa_pool_bf16 ? 1u : 0u));
 }
 // The snapshot's own KV format fields, in order (a fake-quant state never restores into real storage).
 template<class T> std::vector<uint64_t> SnapshotKvFields(const T& t) {
   std::vector<uint64_t> fields;
   if constexpr (requires { t.kv_quant; }) fields.push_back(uint64_t(t.kv_quant));
   if constexpr (requires { t.kv_layout; }) fields.push_back(uint64_t(t.kv_layout));
+  if constexpr (requires { t.qsa_pool_bf16; }) fields.push_back(uint64_t(t.qsa_pool_bf16 ? 1u : 0u));
   return fields;
 }
 template<class T> bool SetSnapshotKvFields(const std::vector<uint64_t>& fields, T& t) {
   if (fields.size() != StateKvFields<T>()) return false;
   size_t at = 0;
   if constexpr (requires { t.kv_quant; }) t.kv_quant = decltype(t.kv_quant)(fields[at++]);
-  if constexpr (requires { t.kv_layout; }) t.kv_layout = decltype(t.kv_layout)(fields[at++]);
+  if constexpr (requires { t.kv_layout; }) {
+    const uint64_t v = fields[at++];
+    if (v > uint64_t(std::numeric_limits<decltype(t.kv_layout)>::max())) return false;
+    t.kv_layout = decltype(t.kv_layout)(v);
+  }
+  if constexpr (requires { t.qsa_pool_bf16; }) {
+    if (fields[at] > 1u) return false;
+    t.qsa_pool_bf16 = fields[at++] != 0u;
+  }
   return true;
 }
 template<class T> void ReadKvFields(StateBytesIn& in, T& t) {
   if constexpr (requires { t.kv_quant; }) t.kv_quant = decltype(t.kv_quant)(in.U64());
-  if constexpr (requires { t.kv_layout; }) t.kv_layout = decltype(t.kv_layout)(in.U64());
+  if constexpr (requires { t.kv_layout; }) {
+    const uint64_t v = in.U64();
+    if (v > uint64_t(std::numeric_limits<decltype(t.kv_layout)>::max())) {
+      throw std::runtime_error("state header bounds");
+    }
+    t.kv_layout = decltype(t.kv_layout)(v);
+  }
+  if constexpr (requires { t.qsa_pool_bf16; }) {
+    const uint64_t v = in.U64();
+    if (v > 1u) throw std::runtime_error("state header bounds");
+    t.qsa_pool_bf16 = v != 0u;
+  }
 }
 static_assert(StateFieldCount<ConversationPolicy>() == 16 + StateKvFields<ConversationPolicy>(),
               "a ConversationPolicy member changed: store it in WritePolicy and ReadPolicy (state_disk.h)");
@@ -189,6 +212,7 @@ struct StateMeta {
   std::vector<StateDigest> digests;  // index only: the digests of `blocks` (a derived spill takes them, state_disk.h)
   bool superseded = false;  // index only: a longer state on disk extends this one (its own branch moved on)
   bool rung = false;        // index only: the branch ladder keeps this older state (state_disk.h Prune)
+  uint64_t revision = 0;    // index only: a name can be reused while a reader holds the old file open
 };
 // One block of a state file's list: its digest, its size and the snapshot ranges that it fills.
 struct StateBlockEntry {
@@ -224,7 +248,7 @@ inline std::vector<StreamRange> ReadRanges(StateBytesIn& in) {
   return ranges;
 }
 inline uint64_t StateChunks(uint64_t bytes) {
-  return (bytes + SnapshotChunkPool::kChunkBytes - 1) / SnapshotChunkPool::kChunkBytes;
+  return bytes ? 1 + (bytes - 1) / SnapshotChunkPool::kChunkBytes : 0;
 }
 template<class Snapshot>
 std::vector<uint8_t> BuildStateHeader(const std::string& identity, const StateMeta& meta, const Snapshot& snapshot,
@@ -335,7 +359,13 @@ inline StateHeader ParseStateHeader(const uint8_t* bytes, size_t size, bool full
   std::vector<std::span<const StreamRange>> lists{header.rest};
   for (const auto& block : header.blocks) lists.emplace_back(block.ranges);
   if (!RangesCover(lists, header.meta.payload)) throw std::runtime_error("state header cover");
-  header.meta.file_bytes = header.header_bytes + StateRoundUp(RangeBytes(header.rest));
+  // Rebuild reads only the index. Even with no logits the resume section needs
+  // three vector lengths, the retained fields, a checksum, history and chunk sums.
+  const uint64_t rest = RangeBytes(header.rest);
+  const uint64_t minimum = (3 + header.retained.size() + 1 + StateChunks(rest)) * sizeof(uint64_t) +
+                           header.meta.key.size() * sizeof(int);
+  if (part.used - part.index_used < minimum) throw std::runtime_error("state header bounds");
+  header.meta.file_bytes = header.header_bytes + StateRoundUp(rest);
   if (!full) return header;
   std::memcpy(&sum, bytes + part.used - 8, 8);
   if (sum != StateChecksum(bytes + part.index_used, part.used - 8 - part.index_used))
@@ -346,7 +376,7 @@ inline StateHeader ParseStateHeader(const uint8_t* bytes, size_t size, bool full
   header.resume = header.meta.resume;
   header.resume.logits = resume.Vec<float>();
   header.sums = resume.Vec<uint64_t>();
-  if (header.sums.size() != StateChunks(RangeBytes(header.rest)) || header.hist.size() != header.meta.key.size())
+  if (header.sums.size() != StateChunks(rest) || header.hist.size() != header.meta.key.size())
     throw std::runtime_error("state header fields");
   return header;
 }

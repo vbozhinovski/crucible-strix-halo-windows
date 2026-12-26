@@ -15,8 +15,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
+#include <string_view>
+#include <vector>
 
+#include "../exl3/hc8_layout.h"
 #include "../model/flashnext/geometry.h"
+#include "../switches.h"
 
 #ifdef __HIPCC__
 #include "../gfx1151/common.h"
@@ -29,11 +34,47 @@ namespace crucible {
 namespace persistent_decode {
 
 inline constexpr int kPersistentMaxWorkgroups = kHidden / 64;
+inline constexpr int kPersistentMaxResidentWgs = 40;
 inline constexpr int kPersistentThreadsPerWg = 256;
 inline constexpr int kPersistentChannelsPerWg = kHidden / kPersistentMaxWorkgroups;  // 64
 inline constexpr int kPersistentWidePerWg = kWide / kPersistentMaxWorkgroups;        // 256
 inline constexpr size_t kPersistentScratchAlign = 256;
 inline constexpr uint32_t kPersistentBarrierMaxPolls = 1u << 24;
+inline constexpr int kPersistentHcQ8Rows = 16;
+inline constexpr int kPersistentHcQ8MaxRows = 8;
+inline constexpr int kPersistentHcQ8Tiles = (kRank + kStreams + 15) / 16;
+inline constexpr int kPersistentHcQ8Pad = kPersistentHcQ8Tiles * 16;
+
+// Runtime switch (CRUCIBLE_PERSISTENT_DECODE): default 0 (unfused HcQ8Dots + HcQ8Mix is faster on gfx1151);
+// 1 enables the bitwise-equal 36/40-WG resident PersistentHcQ8Kernel across R=1..16 on Qwen4.
+inline bool PersistentDecodeSwitchOn() {
+  const char* v = ::crucible::SwitchText("CRUCIBLE_PERSISTENT_DECODE");
+  if (!v || !*v) return false;
+  if (std::string_view(v) == "0") return false;
+  if (std::string_view(v) == "1") return true;
+  throw std::invalid_argument("CRUCIBLE_PERSISTENT_DECODE must be 0 or 1");
+}
+
+// Co-resident persistent grid size for Qwen4 int8 HC dots+mix (36 WGs when lookahead=4, 40 when lookahead=0,
+// 32 when lookahead=8; requires >= 16 WGs so every (kc, s) pair has a dedicated primary WG).
+constexpr int PersistentHcQ8GridWgs(int lookahead_blocks,
+                                    int max_resident_wgs = kPersistentMaxResidentWgs) {
+  if (lookahead_blocks < 0 || max_resident_wgs <= 0) return 0;
+  const int capped = max_resident_wgs > kPersistentMaxResidentWgs ? kPersistentMaxResidentWgs : max_resident_wgs;
+  const int avail = capped - lookahead_blocks;
+  return avail >= 16 ? avail : 0;
+}
+
+// Deadlock-free eligibility guard for fusing Qwen4 int8 HC dots+mix (R = 1..kPersistentHcQ8MaxRows,
+// or R = 1..kPersistentHcQ8Rows chunked in 8-row passes) into a resident persistent grid.
+// Requires every workgroup plus any concurrent lookahead blocks to co-reside on the GPU's CUs, and forbids
+// launch while AsyncHead overlap is active on a non-blocking stream.
+constexpr bool PersistentHcQ8Eligible(bool enabled, int R, bool has_q8, int lookahead_blocks,
+                                      int max_resident_wgs = kPersistentMaxResidentWgs,
+                                      bool overlap_active = false) {
+  return enabled && !overlap_active && R >= 1 && R <= kPersistentHcQ8Rows && has_q8 &&
+         PersistentHcQ8GridWgs(lookahead_blocks, max_resident_wgs) >= 16;
+}
 
 static_assert(kHidden % kPersistentMaxWorkgroups == 0);
 static_assert(kPersistentChannelsPerWg * kStreams == kPersistentThreadsPerWg);
@@ -132,20 +173,19 @@ struct PersistentGridBarrier {
 #ifdef __HIPCC__
   // Synchronizes all `expected_wgs` workgroups across the GPU and invalidates
   // GL0 vector caches so every wave observes global writes published before the
-  // barrier. Returns false if gridDim violates the deadlock-free resident bound.
+  // barrier. Traps on invalid gridDim or timeout so a broken persistent grid
+  // cannot corrupt outputs or leave count stuck for subsequent launches.
   __device__ __forceinline__ bool Sync(uint32_t target_gen) const {
-    if (gridDim.x > static_cast<unsigned>(kPersistentMaxWorkgroups) ||
+    if (gridDim.x == 0u || gridDim.x > static_cast<unsigned>(kPersistentMaxResidentWgs) ||
         gridDim.x != expected_wgs) {
       if (blockIdx.x == 0 && threadIdx.x == 0 && error != nullptr) {
         __hip_atomic_store(error, 0xDEAD0001u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
       }
-      return false;
+      __builtin_trap();
     }
-    __shared__ uint32_t timed_out;
     __syncthreads();
     __threadfence();
     if (threadIdx.x == 0) {
-      timed_out = 0u;
       const uint32_t arrived =
           __hip_atomic_fetch_add(count, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
       if (arrived == expected_wgs) {
@@ -161,20 +201,21 @@ struct PersistentGridBarrier {
               __hip_atomic_store(error, target_gen ? target_gen : 0xDEAD0002u, __ATOMIC_RELAXED,
                                  __HIP_MEMORY_SCOPE_AGENT);
             }
-            timed_out = 1u;
-            break;
+            __builtin_trap();
           }
         }
       }
     }
-    // Invalidate CU GL0 vector cache and drain prior memory operations so all
-    // 8 waves of this workgroup see fresh L2/MALL values written by peer WGs.
+    __syncthreads();
+    // Invalidate CU GL0 vector cache and acquire agent-scope writes AFTER all
+    // waves exit the workgroup barrier so waves 1..7 observe peer WG stores.
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
     asm volatile("buffer_gl0_inv\n\ts_waitcnt vmcnt(0)" ::: "memory");
-#endif
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#else
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    __syncthreads();
-    return timed_out == 0u;
+#endif
+    return true;
   }
 #endif  // __HIPCC__
 };
@@ -336,6 +377,374 @@ inline void PersistentDecodeHcBlockCpuRef(float* H, const PersistentDecodeLayerV
                             layers.hc_post_scale + size_t(l) * kStreams,
                             H);
   }
+}
+
+// ---- Bit-exact CPU reference for Qwen4 R=1..8 int8 HC Dots + Mix (unfused vs fused 32/36/40-WG persistent) ----
+
+inline float CpuRoundH(float x) { return static_cast<float>(static_cast<_Float16>(x)); }
+inline float CpuSigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+inline float CpuSilu(float x) { return x * CpuSigmoid(x); }
+
+// Exact CPU model of HcQ8DotsKernel<R_MAX> (engine/layers/qwen4_kernels.h) for R in 1..8:
+// tiles x 4 streams x 4 K-chunks (512 floats each), 4 waves x 32 lanes,
+// dequantizing packed int8 q + _Float16 scale in 16-element FMA steps and reducing
+// via lane-xor-16 + (p0 + p1) + (p2 + p3), skipping padded rows m >= M.
+inline void HcQ8DotsCpuRef(const uint8_t* fnq, int M, const float* H, int R, float* part, float* pss) {
+  const int tiles = (M + 15) / 16;
+  const _Float16* scales_base = reinterpret_cast<const _Float16*>(fnq + Hc8ScaleOffset(M, kWide));
+  for (int kc = 0; kc < 4; ++kc) {
+    const int k0 = kc * 512;
+    for (int s = 0; s < kStreams; ++s) {
+      std::vector<float> hs(size_t(R) * 512, 0.0f);
+      float w_sq[4][kPersistentHcQ8MaxRows] = {};
+      for (int r = 0; r < R; ++r) {
+        for (int w = 0; w < 4; ++w) {
+          float sq_lane[32];
+          for (int lane = 0; lane < 32; ++lane) {
+            const int t = w * 32 + lane;
+            const float* src = H + (size_t(r) * kStreams + s) * kHidden + k0 + t * 4;
+            hs[size_t(r) * 512 + t * 4 + 0] = src[0];
+            hs[size_t(r) * 512 + t * 4 + 1] = src[1];
+            hs[size_t(r) * 512 + t * 4 + 2] = src[2];
+            hs[size_t(r) * 512 + t * 4 + 3] = src[3];
+            sq_lane[lane] = src[0] * src[0] + src[1] * src[1] + src[2] * src[2] + src[3] * src[3];
+          }
+          w_sq[w][r] = WaveSum32Cpu(sq_lane);
+        }
+        pss[(kc * kStreams + s) * kPersistentHcQ8Rows + r] = (w_sq[0][r] + w_sq[1][r]) + (w_sq[2][r] + w_sq[3][r]);
+      }
+
+      for (int tile = 0; tile < tiles; ++tile) {
+        float partial[4][16][kPersistentHcQ8MaxRows] = {};
+        for (int w = 0; w < 4; ++w) {
+          const int j_base = s * 128 + kc * 32 + w * 8;
+          const uint8_t* qp = fnq + ((size_t)tile * (kWide / 16) + j_base) * 256;
+          for (int row = 0; row < 16; ++row) {
+            const int m = tile * 16 + row;
+            if (m >= M) continue;
+            const _Float16* sp = scales_base + size_t(m) * (kWide / kHc8FnGroup) + (j_base >> 2);
+            const _Float16 sc[2] = {sp[0], sp[1]};
+            float acc_half[2][kPersistentHcQ8MaxRows] = {};
+            for (int half = 0; half < 2; ++half) {
+              const int lane = half * 16 + row;
+              for (int step_local = 0; step_local < 4; ++step_local) {
+                const uint8_t* qb = qp + (size_t(step_local * 2) * 16 + lane) * 16;
+                const _Float16 cur_s = (step_local < 2) ? sc[0] : sc[1];
+                const int base = w * 128 + (step_local * 2 + half) * 16;
+                for (int r = 0; r < R; ++r) {
+                  for (int i = 0; i < 16; ++i) {
+                    const float wf =
+                        static_cast<float>(static_cast<_Float16>(float(int(qb[i]) - 128) * float(cur_s)));
+                    acc_half[half][r] = std::fmaf(wf, hs[size_t(r) * 512 + base + i], acc_half[half][r]);
+                  }
+                }
+              }
+            }
+            for (int r = 0; r < R; ++r) partial[w][row][r] = acc_half[0][r] + acc_half[1][r];
+          }
+        }
+        for (int row = 0; row < 16; ++row) {
+          const int m = tile * 16 + row;
+          if (m < M) {
+            for (int r = 0; r < R; ++r) {
+              part[((size_t)(kc * kStreams + s) * kPersistentHcQ8Rows + r) * kPersistentHcQ8Pad + m] =
+                  (partial[0][row][r] + partial[1][row][r]) + (partial[2][row][r] + partial[3][row][r]);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+inline void HcQ8DotsR1CpuRef(const uint8_t* fnq, int M, const float* H, float* part, float* pss) {
+  HcQ8DotsCpuRef(fnq, M, H, 1, part, pss);
+}
+
+// Exact CPU model of HcQ8MixKernel<R_MAX> (engine/layers/qwen4_kernels.h) for R in 1..8.
+inline void HcQ8MixCpuRef(const uint8_t* upq, const float* w1, const float* part, const float* pss, int M,
+                          const float* H, int R, float* x, float* post) {
+  float inv[kPersistentHcQ8MaxRows][kStreams] = {};
+  for (int r = 0; r < R; ++r) {
+    for (int st = 0; st < kStreams; ++st) {
+      float a = 0.0f;
+      for (int kc = 0; kc < 4; ++kc) a += pss[(kc * kStreams + st) * kPersistentHcQ8Rows + r];
+      inv[r][st] = 1.0f / std::sqrt(a / float(kHidden) + kEps);
+    }
+  }
+  float ts[kPersistentHcQ8MaxRows][kRank] = {};
+  for (int r = 0; r < R; ++r) {
+    for (int m = 0; m < kRank; ++m) {
+      float a = 0.0f;
+      for (int st = 0; st < kStreams; ++st) {
+        float sum = 0.0f;
+        for (int kc = 0; kc < 4; ++kc)
+          sum += part[((size_t)(kc * kStreams + st) * kPersistentHcQ8Rows + r) * kPersistentHcQ8Pad + m];
+        a += inv[r][st] * sum;
+      }
+      ts[r][m] = CpuSilu(a * 0.25f);
+    }
+  }
+  if (post != nullptr && M >= kRank + kStreams) {
+    for (int r = 0; r < R; ++r) {
+      for (int st = 0; st < kStreams; ++st) {
+        const int m_inj = kRank + st;
+        float a = 0.0f;
+        for (int s2 = 0; s2 < kStreams; ++s2) {
+          float sum = 0.0f;
+          for (int kc = 0; kc < 4; ++kc)
+            sum += part[((size_t)(kc * kStreams + s2) * kPersistentHcQ8Rows + r) * kPersistentHcQ8Pad + m_inj];
+          a += inv[r][s2] * sum;
+        }
+        post[r * kStreams + st] = 2.0f * CpuSigmoid(a * 0.25f);
+      }
+    }
+  }
+  const _Float16* scales_base = reinterpret_cast<const _Float16*>(upq + Hc8ScaleOffset(kWide, kRank));
+  for (int b = 0; b < kHidden / 16; ++b) {
+    float g_part[2][kStreams][16][kPersistentHcQ8MaxRows] = {};
+    for (int kh = 0; kh < 2; ++kh) {
+      for (int s = 0; s < kStreams; ++s) {
+        const int ut = s * (kHidden / 16) + b;
+        const uint8_t* qp = upq + ((size_t)ut * (kRank / 16) + kh * 8) * 256;
+        for (int row = 0; row < 16; ++row) {
+          const _Float16* sp = scales_base + size_t(ut * 16 + row) * (kRank / kHc8UpGroup) + kh * 4;
+          float acc_half[2][kPersistentHcQ8MaxRows] = {};
+          for (int half = 0; half < 2; ++half) {
+            const int lane = half * 16 + row;
+            for (int p = 0; p < 4; ++p) {
+              const uint8_t* qb = qp + (size_t(p * 2) * 16 + lane) * 16;
+              const int base = kh * 128 + (p * 2 + half) * 16;
+              for (int r = 0; r < R; ++r) {
+                for (int i = 0; i < 16; ++i) {
+                  const float wf = static_cast<float>(static_cast<_Float16>(float(int(qb[i]) - 128) * float(sp[p])));
+                  acc_half[half][r] = std::fmaf(wf, ts[r][base + i], acc_half[half][r]);
+                }
+              }
+            }
+          }
+          for (int r = 0; r < R; ++r) g_part[kh][s][row][r] = acc_half[0][r] + acc_half[1][r];
+        }
+      }
+    }
+    for (int row = 0; row < 16; ++row) {
+      const int d = b * 16 + row;
+      for (int r = 0; r < R; ++r) {
+        float sum = 0.0f;
+        for (int st = 0; st < kStreams; ++st) {
+          const float g = g_part[0][st][row][r] + g_part[1][st][row][r];
+          sum += CpuSigmoid(g) * H[(size_t(r) * kStreams + st) * kHidden + d] * inv[r][st] *
+                 w1[size_t(st) * kHidden + d];
+        }
+        x[size_t(r) * kHidden + d] = CpuRoundH(sum * 0.25f);
+      }
+    }
+  }
+}
+
+inline void HcQ8MixR1CpuRef(const uint8_t* upq, const float* w1, const float* part, const float* pss, int M,
+                            const float* H, float* x, float* post) {
+  HcQ8MixCpuRef(upq, w1, part, pss, M, H, 1, x, post);
+}
+
+// Exact CPU simulation of the generalized grid_wgs (16/32/36/40-WG) PersistentHcQ8Kernel<R_MAX>:
+//   Phase 1: WGs 0..15 own primary (kc, s) groups (all tile pairs when grid_wgs <= 16, else first 3 tile pairs,
+//            plus tail tile 16 with m < M skip + pss); WGs 16..grid_wgs-1 split remaining tile pairs evenly.
+//   Grid barrier: publishes part + pss across all grid_wgs WGs.
+//   Phase 2: Each WG computes inv + ts once and loops over strided output blocks b = bid, bid + grid_wgs, ...
+inline void PersistentHcQ8CpuRef(const uint8_t* fnq, const uint8_t* upq, const float* w1, int M, const float* H,
+                                 int R, float* x, float* post, int grid_wgs = 36) {
+  std::vector<float> part(size_t(4 * kStreams * kPersistentHcQ8Rows) * kPersistentHcQ8Pad, 0.0f);
+  std::vector<float> pss(size_t(4 * kStreams * kPersistentHcQ8Rows), 0.0f);
+  const int tiles = (M + 15) / 16;
+  const int full_pairs = tiles / 2;
+  const bool has_tail = (tiles & 1) != 0;
+  const int first_pairs = (grid_wgs <= 16 || full_pairs < 3) ? full_pairs : 3;
+  const int per_ks_rem = full_pairs - first_pairs;
+  const int total_rem = 16 * per_ks_rem;
+  const _Float16* fn_scales = reinterpret_cast<const _Float16*>(fnq + Hc8ScaleOffset(M, kWide));
+
+  auto run_tile = [&](int ks, int tile, const std::vector<float>& hs) {
+    if (tile < 0 || tile >= tiles) return;
+    const int s = ks & 3;
+    const int kc = ks >> 2;
+    float partial[4][16][kPersistentHcQ8MaxRows] = {};
+    for (int w = 0; w < 4; ++w) {
+      const int j_base = s * 128 + kc * 32 + w * 8;
+      const uint8_t* qp = fnq + ((size_t)tile * (kWide / 16) + j_base) * 256;
+      for (int row = 0; row < 16; ++row) {
+        const int m = tile * 16 + row;
+        if (m >= M) continue;
+        const _Float16* sp = fn_scales + size_t(m) * (kWide / kHc8FnGroup) + (j_base >> 2);
+        const _Float16 sc[2] = {sp[0], sp[1]};
+        float acc_half[2][kPersistentHcQ8MaxRows] = {};
+        for (int half = 0; half < 2; ++half) {
+          const int lane = half * 16 + row;
+          for (int step_local = 0; step_local < 4; ++step_local) {
+            const uint8_t* qb = qp + (size_t(step_local * 2) * 16 + lane) * 16;
+            const _Float16 cur_s = (step_local < 2) ? sc[0] : sc[1];
+            const int base = w * 128 + (step_local * 2 + half) * 16;
+            for (int r = 0; r < R; ++r) {
+              for (int i = 0; i < 16; ++i) {
+                const float wf = static_cast<float>(static_cast<_Float16>(float(int(qb[i]) - 128) * float(cur_s)));
+                acc_half[half][r] = std::fmaf(wf, hs[size_t(r) * 512 + base + i], acc_half[half][r]);
+              }
+            }
+          }
+        }
+        for (int r = 0; r < R; ++r) partial[w][row][r] = acc_half[0][r] + acc_half[1][r];
+      }
+    }
+    for (int row = 0; row < 16; ++row) {
+      const int m = tile * 16 + row;
+      if (m < M) {
+        for (int r = 0; r < R; ++r) {
+          part[((size_t)(kc * kStreams + s) * kPersistentHcQ8Rows + r) * kPersistentHcQ8Pad + m] =
+              (partial[0][row][r] + partial[1][row][r]) + (partial[2][row][r] + partial[3][row][r]);
+        }
+      }
+    }
+  };
+
+  auto stage_hs = [&](int ks, bool write_pss, std::vector<float>& hs) {
+    const int s = ks & 3;
+    const int kc = ks >> 2;
+    const int k0 = kc * 512;
+    float w_sq[4][kPersistentHcQ8MaxRows] = {};
+    for (int r = 0; r < R; ++r) {
+      for (int w = 0; w < 4; ++w) {
+        float sq_lane[32];
+        for (int lane = 0; lane < 32; ++lane) {
+          const int t = w * 32 + lane;
+          const float* src = H + (size_t(r) * kStreams + s) * kHidden + k0 + t * 4;
+          hs[size_t(r) * 512 + t * 4 + 0] = src[0];
+          hs[size_t(r) * 512 + t * 4 + 1] = src[1];
+          hs[size_t(r) * 512 + t * 4 + 2] = src[2];
+          hs[size_t(r) * 512 + t * 4 + 3] = src[3];
+          sq_lane[lane] = src[0] * src[0] + src[1] * src[1] + src[2] * src[2] + src[3] * src[3];
+        }
+        w_sq[w][r] = WaveSum32Cpu(sq_lane);
+      }
+      if (write_pss) {
+        pss[(kc * kStreams + s) * kPersistentHcQ8Rows + r] = (w_sq[0][r] + w_sq[1][r]) + (w_sq[2][r] + w_sq[3][r]);
+      }
+    }
+  };
+
+  // Phase 1 across grid_wgs resident WGs.
+  for (int bid = 0; bid < grid_wgs; ++bid) {
+    std::vector<float> hs(size_t(R) * 512, 0.0f);
+    if (bid < 16) {
+      stage_hs(bid, true, hs);
+      for (int p = 0; p < first_pairs; ++p) {
+        run_tile(bid, 2 * p, hs);
+        run_tile(bid, 2 * p + 1, hs);
+      }
+      if (has_tail) run_tile(bid, tiles - 1, hs);
+    } else if (total_rem > 0) {
+      const int rem_wgs = grid_wgs - 16;
+      const int rem_id = bid - 16;
+      const int start = (rem_id * total_rem) / rem_wgs;
+      const int end = ((rem_id + 1) * total_rem) / rem_wgs;
+      int cur_ks = -1;
+      for (int idx = start; idx < end; ++idx) {
+        const int ks = idx / per_ks_rem;
+        const int p = first_pairs + (idx % per_ks_rem);
+        if (ks != cur_ks) {
+          stage_hs(ks, false, hs);
+          cur_ks = ks;
+        }
+        run_tile(ks, 2 * p, hs);
+        run_tile(ks, 2 * p + 1, hs);
+      }
+    }
+  }
+
+  // Grid barrier complete -> Phase 2 across grid_wgs resident WGs (strided output blocks).
+  const _Float16* up_scales = reinterpret_cast<const _Float16*>(upq + Hc8ScaleOffset(kWide, kRank));
+  for (int bid = 0; bid < grid_wgs; ++bid) {
+    float inv[kPersistentHcQ8MaxRows][kStreams] = {};
+    for (int r = 0; r < R; ++r) {
+      for (int st = 0; st < kStreams; ++st) {
+        float a = 0.0f;
+        for (int kc = 0; kc < 4; ++kc) a += pss[(kc * kStreams + st) * kPersistentHcQ8Rows + r];
+        inv[r][st] = 1.0f / std::sqrt(a / float(kHidden) + kEps);
+      }
+    }
+    float ts[kPersistentHcQ8MaxRows][kRank] = {};
+    for (int r = 0; r < R; ++r) {
+      for (int m = 0; m < kRank; ++m) {
+        float a = 0.0f;
+        for (int st = 0; st < kStreams; ++st) {
+          float sum = 0.0f;
+          for (int kc = 0; kc < 4; ++kc)
+            sum += part[((size_t)(kc * kStreams + st) * kPersistentHcQ8Rows + r) * kPersistentHcQ8Pad + m];
+          a += inv[r][st] * sum;
+        }
+        ts[r][m] = CpuSilu(a * 0.25f);
+      }
+    }
+    if (bid == 0 && post != nullptr && M >= kRank + kStreams) {
+      for (int r = 0; r < R; ++r) {
+        for (int st = 0; st < kStreams; ++st) {
+          const int m_inj = kRank + st;
+          float a = 0.0f;
+          for (int s2 = 0; s2 < kStreams; ++s2) {
+            float sum = 0.0f;
+            for (int kc = 0; kc < 4; ++kc)
+              sum += part[((size_t)(kc * kStreams + s2) * kPersistentHcQ8Rows + r) * kPersistentHcQ8Pad + m_inj];
+            a += inv[r][s2] * sum;
+          }
+          post[r * kStreams + st] = 2.0f * CpuSigmoid(a * 0.25f);
+        }
+      }
+    }
+    for (int b = bid; b < kHidden / 16; b += grid_wgs) {
+      float g_part[2][kStreams][16][kPersistentHcQ8MaxRows] = {};
+      for (int kh = 0; kh < 2; ++kh) {
+        for (int s = 0; s < kStreams; ++s) {
+          const int ut = s * (kHidden / 16) + b;
+          const uint8_t* qp = upq + ((size_t)ut * (kRank / 16) + kh * 8) * 256;
+          for (int row = 0; row < 16; ++row) {
+            const _Float16* sp = up_scales + size_t(ut * 16 + row) * (kRank / kHc8UpGroup) + kh * 4;
+            float acc_half[2][kPersistentHcQ8MaxRows] = {};
+            for (int half = 0; half < 2; ++half) {
+              const int lane = half * 16 + row;
+              for (int p = 0; p < 4; ++p) {
+                const uint8_t* qb = qp + (size_t(p * 2) * 16 + lane) * 16;
+                const int base = kh * 128 + (p * 2 + half) * 16;
+                for (int r = 0; r < R; ++r) {
+                  for (int i = 0; i < 16; ++i) {
+                    const float wf =
+                        static_cast<float>(static_cast<_Float16>(float(int(qb[i]) - 128) * float(sp[p])));
+                    acc_half[half][r] = std::fmaf(wf, ts[r][base + i], acc_half[half][r]);
+                  }
+                }
+              }
+            }
+            for (int r = 0; r < R; ++r) g_part[kh][s][row][r] = acc_half[0][r] + acc_half[1][r];
+          }
+        }
+      }
+      for (int row = 0; row < 16; ++row) {
+        const int d = b * 16 + row;
+        for (int r = 0; r < R; ++r) {
+          float sum = 0.0f;
+          for (int st = 0; st < kStreams; ++st) {
+            const float g = g_part[0][st][row][r] + g_part[1][st][row][r];
+            sum += CpuSigmoid(g) * H[(size_t(r) * kStreams + st) * kHidden + d] * inv[r][st] *
+                   w1[size_t(st) * kHidden + d];
+          }
+          x[size_t(r) * kHidden + d] = CpuRoundH(sum * 0.25f);
+        }
+      }
+    }
+  }
+}
+
+inline void PersistentHcQ8R1CpuRef(const uint8_t* fnq, const uint8_t* upq, const float* w1, int M, const float* H,
+                                   float* x, float* post) {
+  PersistentHcQ8CpuRef(fnq, upq, w1, M, H, 1, x, post, 36);
 }
 
 #ifdef __HIPCC__
@@ -503,7 +912,16 @@ __global__ void __launch_bounds__(kPersistentThreadsPerWg, 2) PersistentDecodeHc
 using persistent_decode::BindPersistentDecodeScratch;
 using persistent_decode::ComputePersistentDecodeScratchLayout;
 using persistent_decode::GenerationReached;
+using persistent_decode::HcQ8DotsCpuRef;
+using persistent_decode::HcQ8DotsR1CpuRef;
+using persistent_decode::HcQ8MixCpuRef;
+using persistent_decode::HcQ8MixR1CpuRef;
 using persistent_decode::kPersistentChannelsPerWg;
+using persistent_decode::kPersistentHcQ8MaxRows;
+using persistent_decode::kPersistentHcQ8Pad;
+using persistent_decode::kPersistentHcQ8Rows;
+using persistent_decode::kPersistentHcQ8Tiles;
+using persistent_decode::kPersistentMaxResidentWgs;
 using persistent_decode::kPersistentMaxWorkgroups;
 using persistent_decode::kPersistentThreadsPerWg;
 using persistent_decode::PersistentDecodeConfig;
@@ -513,6 +931,11 @@ using persistent_decode::PersistentDecodeScratchBytes;
 using persistent_decode::PersistentDecodeScratchLayout;
 using persistent_decode::PersistentDecodeScratchViews;
 using persistent_decode::PersistentDecodeStatus;
+using persistent_decode::PersistentDecodeSwitchOn;
+using persistent_decode::PersistentHcQ8CpuRef;
+using persistent_decode::PersistentHcQ8Eligible;
+using persistent_decode::PersistentHcQ8GridWgs;
+using persistent_decode::PersistentHcQ8R1CpuRef;
 #if defined(__HIPCC__) && !defined(MODULAR_SKIP_SHARED_GLOBALS)
 using persistent_decode::PersistentDecodeHcBlockKernel;
 #endif

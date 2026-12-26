@@ -244,8 +244,10 @@ __global__ void __launch_bounds__(256) Bf16DraftQChoiceKernel(const float* __res
 
 class Bf16DraftQuantHead {
  public:
-  Bf16DraftQuantHead(const uint16_t* W_bf16, const int* dev_ids, int blocks, int cap_blocks, int bits)
-      : W_bf16_(W_bf16), bits_(bits), blocks_(blocks), cap_blocks_(std::min(cap_blocks, kDraftQMaxBlocks)) {
+  Bf16DraftQuantHead(const uint16_t* W_bf16, const int* dev_ids, int blocks, int cap_blocks, int bits,
+                     ::crucible::huff_bf16::Bf16HuffmanDeviceView W_huff = {})
+      : W_bf16_(W_bf16), W_huff_(W_huff), bits_(bits), blocks_(blocks),
+        cap_blocks_(std::min(cap_blocks, kDraftQMaxBlocks)) {
     if ((bits != 4 && bits != 2) || blocks < 1 || blocks > cap_blocks_) {
       std::fprintf(stderr, "BF16 low-bit draft head needs 2 or 4 bits and 1..%d blocks\n", cap_blocks_);
       std::exit(2);
@@ -261,7 +263,7 @@ class Bf16DraftQuantHead {
 
   ~Bf16DraftQuantHead() {
     for (void* p : {(void*)words_, (void*)scales_, (void*)maxima_, (void*)chosen_, (void*)rescored_})
-      if (p) HIP_OK(hipFree(p));
+      if (p) HIP_OK_CLEANUP(hipFree(p));
   }
   Bf16DraftQuantHead(const Bf16DraftQuantHead&) = delete;
   Bf16DraftQuantHead& operator=(const Bf16DraftQuantHead&) = delete;
@@ -276,16 +278,27 @@ class Bf16DraftQuantHead {
 
   void Score(const float* x, __half* xh_scratch, int n, float* logits, const int* ids, DraftChoice* choice,
              hipStream_t stream = nullptr) const {
-    if (n < 1 || n > kDraftQMaxRows) std::abort();
+    if (n < 1 || n > kMaxStreams) std::abort();
     const int V = blocks_ * 128;
-    const int pack_blocks = (n * (kHidden / 8) + 255) / 256;
-    Bf16DraftPackXKernel<<<pack_blocks, 256, 0, stream>>>(x, xh_scratch, n);
-    if (bits_ == 4) LaunchCoarse<4>(xh_scratch, n, V, logits, stream);
-    else LaunchCoarse<2>(xh_scratch, n, V, logits, stream);
-    Bf16DraftQTopKKernel<<<n, 32, 0, stream>>>(maxima_, blocks_, chosen_);
-    Bf16DraftQRescoreKernel<<<dim3(16, kDraftQBlocks, n), 256, 0, stream>>>(W_bf16_, xh_scratch, ids, chosen_, V,
-                                                                            logits, rescored_);
-    Bf16DraftQChoiceKernel<<<n, 256, 0, stream>>>(rescored_, chosen_, ids, choice);
+    for (int r0 = 0; r0 < n; r0 += kDraftQMaxRows) {
+      const int chunk = std::min(kDraftQMaxRows, n - r0);
+      const float* x_c = x + (size_t)r0 * kHidden;
+      float* log_c = logits + (size_t)r0 * V;
+      DraftChoice* ch_c = choice ? choice + r0 : nullptr;
+      const int pack_blocks = (chunk * (kHidden / 8) + 255) / 256;
+      Bf16DraftPackXKernel<<<pack_blocks, 256, 0, stream>>>(x_c, xh_scratch, chunk);
+      if (bits_ == 4) LaunchCoarse<4>(xh_scratch, chunk, V, log_c, stream);
+      else LaunchCoarse<2>(xh_scratch, chunk, V, log_c, stream);
+      Bf16DraftQTopKKernel<<<chunk, 32, 0, stream>>>(maxima_, blocks_, chosen_);
+      if (!W_bf16_ && W_huff_.Valid()) {
+        ::crucible::huff_bf16::Bf16HuffmanDraftQRescoreKernel<<<dim3(32, kDraftQBlocks, chunk), 128, 0, stream>>>(
+            W_huff_, xh_scratch, ids, chosen_, kDraftQBlocks, V, log_c, rescored_);
+      } else {
+        Bf16DraftQRescoreKernel<<<dim3(16, kDraftQBlocks, chunk), 256, 0, stream>>>(W_bf16_, xh_scratch, ids, chosen_, V,
+                                                                                    log_c, rescored_);
+      }
+      if (ch_c) Bf16DraftQChoiceKernel<<<chunk, 256, 0, stream>>>(rescored_, chosen_, ids, ch_c);
+    }
   }
 
   int Bits() const { return bits_; }
@@ -299,6 +312,31 @@ class Bf16DraftQuantHead {
  private:
   void QuantizeRange(const int* dev_ids, int dst_block0, int count, hipStream_t stream = nullptr) {
     const int grid = count * 128;
+    if (!W_bf16_ && W_huff_.Valid()) {
+      struct TmpGuard {
+        uint16_t* w = nullptr;
+        int* ids = nullptr;
+        ~TmpGuard() {
+          if (ids) (void)hipFree(ids);
+          if (w) (void)hipFree(w);
+        }
+      } tmp;
+      HIP_OK(hipMalloc(&tmp.w, static_cast<size_t>(count) * 128 * kHidden * sizeof(uint16_t)));
+      HIP_OK(hipMalloc(&tmp.ids, static_cast<size_t>(count) * sizeof(int)));
+      std::vector<int> seq_ids(static_cast<size_t>(count));
+      for (int i = 0; i < count; ++i) seq_ids[static_cast<size_t>(i)] = i;
+      HIP_OK(hipMemcpyAsync(tmp.ids, seq_ids.data(), static_cast<size_t>(count) * sizeof(int), hipMemcpyHostToDevice,
+                            stream));
+      ::crucible::huff_bf16::LaunchBf16HuffmanUnpackBlocks(W_huff_, dev_ids, count, tmp.w, stream);
+      if (bits_ == 4)
+        Bf16DraftQuantizeBlocksKernel<4><<<grid, DraftQLoads(kHidden, 4), 0, stream>>>(tmp.w, tmp.ids, dst_block0,
+                                                                                       words_, scales_);
+      else
+        Bf16DraftQuantizeBlocksKernel<2><<<grid, DraftQLoads(kHidden, 2), 0, stream>>>(tmp.w, tmp.ids, dst_block0,
+                                                                                       words_, scales_);
+      HIP_OK(hipStreamSynchronize(stream));
+      return;
+    }
     if (bits_ == 4)
       Bf16DraftQuantizeBlocksKernel<4><<<grid, DraftQLoads(kHidden, 4), 0, stream>>>(W_bf16_, dev_ids, dst_block0,
                                                                                      words_, scales_);
@@ -310,15 +348,23 @@ class Bf16DraftQuantHead {
   template <int BITS>
   void LaunchCoarse(const __half* xh, int n, int V, float* logits, hipStream_t stream) const {
     const auto* w = reinterpret_cast<const uint4*>(words_);
-    const int rows = n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : 8;
-    const size_t lds = (size_t)rows * kHidden * sizeof(__half);
-    if (rows == 1) DraftQGemvKernel<BITS, 1><<<blocks_, 256, lds, stream>>>(w, scales_, xh, n, V, logits, maxima_);
-    else if (rows == 2) DraftQGemvKernel<BITS, 2><<<blocks_, 256, lds, stream>>>(w, scales_, xh, n, V, logits, maxima_);
-    else if (rows == 4) DraftQGemvKernel<BITS, 4><<<blocks_, 256, lds, stream>>>(w, scales_, xh, n, V, logits, maxima_);
-    else DraftQGemvKernel<BITS, 8><<<blocks_, 256, lds, stream>>>(w, scales_, xh, n, V, logits, maxima_);
+    // DraftQGemvKernel supports NR <= 8, so chunk n > 8 cleanly in steps of 8 rows (matches DraftQuantHead::Launch).
+    for (int r0 = 0; r0 < n; r0 += 8) {
+      const int cn = std::min(8, n - r0);
+      const __half* xh_c = xh + (size_t)r0 * kHidden;
+      float* log_c = logits + (size_t)r0 * V;
+      float* max_c = maxima_ + (size_t)r0 * blocks_;
+      const int rows = cn <= 1 ? 1 : cn <= 2 ? 2 : cn <= 4 ? 4 : 8;
+      const size_t lds = (size_t)rows * kHidden * sizeof(__half);
+      if (rows == 1) DraftQGemvKernel<BITS, 1><<<blocks_, 256, lds, stream>>>(w, scales_, xh_c, cn, V, log_c, max_c);
+      else if (rows == 2) DraftQGemvKernel<BITS, 2><<<blocks_, 256, lds, stream>>>(w, scales_, xh_c, cn, V, log_c, max_c);
+      else if (rows == 4) DraftQGemvKernel<BITS, 4><<<blocks_, 256, lds, stream>>>(w, scales_, xh_c, cn, V, log_c, max_c);
+      else DraftQGemvKernel<BITS, 8><<<blocks_, 256, lds, stream>>>(w, scales_, xh_c, cn, V, log_c, max_c);
+    }
   }
 
   const uint16_t* W_bf16_;
+  ::crucible::huff_bf16::Bf16HuffmanDeviceView W_huff_;
   int bits_, blocks_, cap_blocks_;
   uint32_t* words_ = nullptr;
   __half* scales_ = nullptr;

@@ -7,7 +7,6 @@ was, the service was not touched, and nothing from the download ran.
 """
 import errno
 import fcntl
-import gzip
 import json
 import os
 import re
@@ -17,10 +16,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from bundle_fakes import FAMILIES, FIVE_FAMILIES, FOUR_FAMILIES, PLUGINS, SEVEN_FAMILIES, SIX_FAMILIES, bundle_source
 from crucible_cli_fakes import TIMER_CGROUP  # noqa: E402
 from crucible_update_fakes import CANARY, EMAIL, GIT, GIT_ENV, NEW, OLD, STEM, World, git, sha256_bytes, sha256_file, snapshot  # noqa: E402
 
-from crucible_cli import cli, release, update  # noqa: E402
+from crucible_cli import bundle, cli, release, update  # noqa: E402
 
 
 class Crash(BaseException):
@@ -59,6 +59,7 @@ class Base(unittest.TestCase):
         self.assertEqual(self.w.unit.read_text(), "unit 0.1.0\n")
         self.assertEqual((self.w.dir / ".crucible/serve.sh").read_text(), "serve 0.1.0\n")
         self.assertEqual(sha256_file(self.w.dir / "build/engine/crucible"), self.w.old_engine_sha)
+        self.assertEqual((self.w.dir / "build/engine/crucible-qwen4").read_bytes(), b"old qwen4")
         self.assertEqual((self.w.pack / "weights.safetensors").read_text(), "WEIGHTS\n")
         self.assertEqual(self.w.leftovers(), [])
 
@@ -118,8 +119,10 @@ class UpdateSuccessTest(Base):
         self.assertEqual((d / "VERSION").read_text(), "0.2.0\n")
         self.assertEqual(git(d, "rev-parse", "HEAD"), w.new_commit)
         self.assertEqual(git(d, "describe", "--tags", "--exact-match"), NEW)
-        self.assertEqual(sha256_file(d / "build/engine/crucible"), w.new_engine_sha)
-        self.assertTrue(os.access(d / "build/engine/crucible", os.X_OK))
+        self.assertEqual(sha256_file(d / "build/crucible"), w.new_engine_sha)
+        self.assertTrue(os.access(d / "build/crucible", os.X_OK))
+        self.assertFalse((d / "build/engine/crucible").exists())
+        self.assertFalse((d / "build/engine/crucible-qwen4").exists())
         rec = release.engine_release(d)
         self.assertIsNotNone(rec, "release.json must prove the engine")
         self.assertEqual((rec["tag"], rec["commit"]), (NEW, w.new_commit))
@@ -482,11 +485,12 @@ class BadReleaseTest(Base):
         gz.write_bytes(gz.read_bytes()[: gz.stat().st_size // 2])
         self.check_refused(r"does not match")
 
-    def test_a_partial_manifest(self):
+    def test_a_truncated_gzip_trailer_with_updated_sums(self):
         w = self.world()
-        n = w.asset("needs")
-        n.write_text(n.read_text()[:30])
-        self.check_refused(r"does not match")
+        archive = w.asset("gz")
+        archive.write_bytes(archive.read_bytes()[:-4])
+        w.write_sums()
+        self.check_refused("Cannot unpack")
 
     def test_an_empty_download(self):
         w = self.world()
@@ -496,22 +500,22 @@ class BadReleaseTest(Base):
     def test_a_file_that_the_sums_do_not_list(self):
         w = self.world()
         w.write_sums(skip=(STEM.format(tag=NEW) + ".gz",))
-        self.check_refused(r"not listed")
+        self.check_refused("SHA256SUMS")
 
     def test_two_different_hashes_for_one_file(self):
         w = self.world()
         w.write_sums(extra=[f"{'0' * 64}  {STEM.format(tag=NEW)}.gz"])
-        self.check_refused(r"(?i)different hashes")
+        self.check_refused("SHA256SUMS")
 
     def test_a_malformed_hash_line(self):
         w = self.world()
         w.write_sums(skip=(STEM.format(tag=NEW) + ".gz",), extra=[f"zzzz  {STEM.format(tag=NEW)}.gz"])
-        self.check_refused(r"(?i)bad line|not listed")
+        self.check_refused("SHA256SUMS")
 
     def test_the_unpacked_engine_must_match_the_manifest(self):
         w = self.world()
-        w.make_release(binary_sha="1" * 64)
-        self.check_refused(r"(?i)unpacked engine")
+        w.make_release(change=lambda entries, m: m["members"]["crucible"].update(sha256="1" * 64))
+        self.check_refused(r"(?i)SHA-256")
 
     def test_the_manifest_commit_must_be_the_tag_commit(self):
         w = self.world()
@@ -520,14 +524,11 @@ class BadReleaseTest(Base):
 
     def test_the_manifest_must_be_for_this_tag(self):
         w = self.world()
-        w.make_release(tag=NEW)
-        text = w.asset("needs").read_text().replace(f"tag {NEW}", "tag v9.9.9")
-        w.asset("needs").write_text(text)
-        w.write_sums()
-        self.check_refused(r"(?i)another release")
+        w.make_release(change=lambda entries, m: m.update(tag="v9.9.9"))
+        self.check_refused("manifest tag")
 
     def test_the_manifest_must_be_for_this_gpu_and_rocm(self):
-        for kw, pattern in (({"arch": "gfx1100"}, r"(?i)GPU"), ({"rocm": "6.4"}, r"(?i)ROCm")):
+        for kw, pattern in (({"arch": "gfx1100"}, r"(?i)arch"), ({"rocm": "6.4"}, r"(?i)ROCm")):
             with self.subTest(kw=kw):
                 w = self.world()
                 w.make_release(**kw)
@@ -547,6 +548,16 @@ class BadReleaseTest(Base):
         w.make_release(needs=("libnotthere.so.1",))
         self.check_refused(r"libnotthere\.so\.1")
         self.assertNotIn("sudo ", self.out)
+
+    def test_unverified_libc_does_not_install_the_bundle(self):
+        self.world()
+        with mock.patch.object(os, "confstr", return_value=None):
+            self.check_refused("glibc")
+
+    def test_a_glibcxx_that_is_too_old(self):
+        w = self.world()
+        w.make_release(glibcxx_min="3.4.999")
+        self.check_refused("GLIBCXX")
 
     def test_a_glibc_that_is_too_old(self):
         w = self.world()
@@ -582,11 +593,8 @@ class BadReleaseTest(Base):
 
     def test_a_decompression_bomb_is_refused(self):
         w = self.world()
-        bomb = gzip.compress(b"\0" * (1 << 20))
-        w.make_release(engine=b"x")
-        w.asset("gz").write_bytes(bomb)
-        w.write_sums()
-        with mock.patch.object(update, "MAX_ENGINE_BYTES", 1 << 10):
+        w.make_release(engine=bytes(1 << 20))
+        with mock.patch.object(bundle, "MAX_UNPACKED", 1 << 10):
             self.assertEqual(self.update("--yes"), 1, self.out)
         self.assertRegex(self.out, r"(?i)too (big|large)")
         self.assertUntouched()
@@ -692,7 +700,8 @@ class SourceBuildTest(Base):
         self.assertEqual(len(w.machine.make_calls), 1)
         argv, cwd = w.machine.make_calls[0]
         self.assertNotEqual(Path(cwd).resolve(), w.dir.resolve(), "the build must not touch the live tree")
-        self.assertEqual((w.dir / "build/engine/crucible").read_text(), "#!/bin/sh\necho built\n")
+        self.assertEqual((w.dir / "build/lib/libcrucible_flashnext.so").read_text(), "built-plugin\n")
+        self.assertEqual((w.dir / "build/crucible").read_text(), "#!/bin/sh\necho built-crucible\n")
         self.assertFalse((w.dir / "build/engine/release.json").exists())
         self.assertEqual((w.dir / "VERSION").read_text(), "0.2.0\n")
 
@@ -1079,73 +1088,18 @@ class ExchangeTest(unittest.TestCase):
 
 
 class SumsParserTest(unittest.TestCase):
-    def good(self, name="f.gz"):
-        return f"{'a' * 64}  {name}\n"
-
-    def test_a_star_before_the_name_is_allowed(self):
-        self.assertEqual(update.sums_hash(f"{'a' * 64} *f.gz\n", "f.gz"), "a" * 64)
-
-    def test_a_name_with_a_folder_part_does_not_match(self):
-        self.assertRaises(update.CheckFailed, update.sums_hash, self.good("../f.gz"), "f.gz")
-        self.assertRaises(update.CheckFailed, update.sums_hash, self.good("sub/f.gz"), "f.gz")
-
-    def test_the_same_hash_twice_is_fine_and_two_hashes_are_not(self):
-        self.assertEqual(update.sums_hash(self.good() * 2, "f.gz"), "a" * 64)
-        self.assertRaises(update.CheckFailed, update.sums_hash, self.good() + f"{'b' * 64}  f.gz\n", "f.gz")
-
-    def test_an_upper_case_or_short_hash_is_refused(self):
-        self.assertRaises(update.CheckFailed, update.sums_hash, f"{'A' * 64}  f.gz\n", "f.gz")
-        self.assertRaises(update.CheckFailed, update.sums_hash, f"{'a' * 63}  f.gz\n", "f.gz")
+    def test_only_one_exact_asset_name_and_hash(self):
+        digest = b"a" * 64
+        for sep in (b"  ", b" *"):
+            line = digest + sep + b"f.gz\n"
+            self.assertEqual(bundle.sums_hash(line, "f.gz"), digest.decode())
+            for bad in (line * 2, line.upper(), line[1:], line.replace(b"f.gz", b"../f.gz"), line + b"junk"):
+                self.assertRaises(ValueError, bundle.sums_hash, bad, "f.gz")
 
     def test_the_names_of_the_asset_files_match_the_release_tool(self):
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
         import release_engine
-        self.assertEqual((update.ARCH, update.ROCM_SERIES), (release_engine.ARCH, release_engine.ROCM_SERIES))
-        self.assertEqual(update.asset_stem("v1.2.3"), STEM.format(tag="v1.2.3"))
-
-
-class SeriesTest(Base):
-    """v0.37.2: the release engine is a ROCm 7.2.4 build again, under the rocm7.2 name. update.py takes the series from the
-    names in SHA256SUMS and the manifest, prefers 7.2, and still accepts a release that has only the rocm10.1 name."""
-
-    def test_a_release_with_only_the_10_1_name_updates(self):
-        w = self.world()
-        w.make_release(rocm="10.1")
-        self.assertEqual(self.update("--yes"), 0, self.out)
-        rec = release.engine_release(w.dir)
-        self.assertEqual((rec["rocm"], rec["asset"]), ("10.1", STEM.replace("rocm7.2", "rocm10.1").format(tag=NEW) + ".gz"))
-        self.assertEqual(sha256_file(w.dir / "build/engine/crucible"), w.new_engine_sha)
-
-    def test_with_both_names_the_7_2_files_are_used(self):
-        w = self.world()
-        w.make_release(rocm="10.1", engine=b"#!/bin/sh\necho ten\n")
-        w.make_release(rocm="7.2", keep=True)
-        self.assertEqual(self.update("--yes"), 0, self.out)
-        rec = release.engine_release(w.dir)
-        self.assertEqual((rec["rocm"], rec["asset"]), ("7.2", STEM.format(tag=NEW) + ".gz"))
-        self.assertEqual(sha256_file(w.dir / "build/engine/crucible"), w.new_engine_sha)
-
-    def test_a_manifest_word_that_differs_from_its_file_name_is_refused(self):
-        w = self.world()
-        w.make_release(rocm="10.1", series="7.2")
-        self.assertEqual(self.update("--yes"), 1, self.out)
-        self.assertIn("ROCm 10.1", self.out)
-        self.assertUntouched()
-
-    def test_a_series_that_is_not_known_is_refused(self):
-        w = self.world()
-        w.make_release(rocm="6.4")
-        self.assertEqual(self.update("--yes"), 1, self.out)
-        self.assertUntouched()
-
-    def test_a_binary_mode_star_in_sha256sums_does_not_hide_the_other_name(self):
-        # sha256sum -b writes `HASH *NAME`; sums_hash strips the star, so pick_series must strip it too.
-        other = STEM.replace("rocm7.2", "rocm10.1").format(tag=NEW)
-        sums = f"{'a' * 64} *{other}.gz\n{'b' * 64} *{other}.needs\n"
-        self.assertEqual(update.pick_series(sums, NEW), "10.1")
-        new = STEM.format(tag=NEW)
-        both = sums + f"{'c' * 64} *{new}.gz\n{'d' * 64} *{new}.needs\n"
-        self.assertEqual(update.pick_series(both, NEW), "7.2")
+        self.assertEqual((bundle.ARCH, bundle.ROCM_SERIES), (release_engine.ARCH, release_engine.ROCM_SERIES))
+        self.assertEqual(bundle.asset_name("v1.2.3"), STEM.format(tag="v1.2.3") + ".gz")
 
 
 class TagTest(unittest.TestCase):
@@ -1411,6 +1365,280 @@ class UninstallTest(Base):
         self.assertFalse((w.parent / ".crucible.update.json").exists())
         self.assertFalse((w.dir / "crucible").exists())
         self.assertEqual((w.pack / "weights.safetensors").read_text(), "WEIGHTS\n")
+
+
+class CrossVersionBundleTest(Base):
+    """An older updater delegates staging to the verified target tag's bundle.py."""
+
+    FUTURE_FAMILY = "nextgen"
+    FUTURE_PLUGIN = f"libcrucible_{FUTURE_FAMILY}.so"
+
+    def _future_bundle_source(self):
+        return bundle_source((*FAMILIES, self.FUTURE_FAMILY))
+
+    def _load_bundle_module(self, name, src, tmp_dir):
+        import importlib.util
+
+        path = Path(tmp_dir) / f"{name}.py"
+        path.write_text(src)
+        spec = importlib.util.spec_from_file_location(name, path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def _write_plugin_release(self, w, plugins, tag=NEW, commit=None, server=b"#!/bin/sh\necho server-rel\n"):
+        from bundle_fakes import write_bundle
+
+        for p in w.release.iterdir():
+            p.unlink()
+        write_bundle(w.release, tag, commit or w.new_commit, server, plugins=plugins)
+        return {"crucible": server, **{name: name.encode() for name in plugins}}
+
+    def _make_format2_install(self, w, plugins, bundle_mod):
+        from bundle_fakes import write_bundle
+
+        shutil_rm = __import__("shutil").rmtree
+        shutil_rm(w.dir / "build")
+        (w.dir / "build/lib").mkdir(parents=True)
+        (w.dir / "build/engine").mkdir(parents=True)
+        tmp_rel = w.t / f"old-release-{len(plugins)}"
+        tmp_rel.mkdir(exist_ok=True)
+        archive = write_bundle(tmp_rel, OLD, w.old_src_commit, b"#!/bin/sh\necho old-server\n", plugins=plugins)
+        manifest = bundle_mod.verify(archive, OLD, w.old_src_commit,
+                                     lambda name: (w.dir / "build" / (name if name == "crucible" else f"lib/{name}")).open("wb"))
+        for name in bundle_mod.FILES:
+            bundle_mod.installed_path(w.dir / "build", name).chmod(0o755)
+        (w.dir / "build/engine/release.json").write_text(json.dumps({**manifest, "format": 2, "asset": archive.name}) + "\n")
+
+    def _commit_stage_bundle(self, w, bundle_text=None, *, symlink_target=None):
+        git(w.src, "checkout", "-q", "main")
+        dest = w.src / "tools/crucible_cli/bundle.py"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists() or dest.is_symlink():
+            dest.unlink()
+        if symlink_target is not None:
+            dest.symlink_to(symlink_target)
+        else:
+            dest.write_text(bundle_text if bundle_text is not None else self._future_bundle_source())
+        git(w.src, "add", "-A")
+        git(w.src, "commit", "-q", "-m", "stage bundle")
+        git(w.src, "tag", "-f", NEW)
+        w.new_commit = git(w.src, "rev-parse", "HEAD")
+
+    def _check_transition(self, old_families, new_families, *, bad_health=False):
+        w = self.world(bad_health=bad_health)
+        old = self._load_bundle_module("old_bundle", bundle_source(old_families), w.t)
+        target = bundle if new_families == FAMILIES else self._load_bundle_module(
+            "target_bundle", bundle_source(new_families), w.t)
+        self.assertEqual(target.FAMILIES, new_families)
+        self._make_format2_install(w, old.FILES[1:], old)
+        self._commit_stage_bundle(w, bundle_text=Path(target.__file__).read_text())
+        payload = self._write_plugin_release(w, [f"libcrucible_{family}.so" for family in new_families])
+        self.before = snapshot(w.dir)
+
+        with mock.patch.object(update, "bundle", old), mock.patch.object(release, "bundle", old):
+            self.assertEqual(release.engine_release(w.dir)["tag"], OLD)
+            self.assertEqual(self.update("--yes"), 4 if bad_health else 0, self.out)
+            self.assertIn(f"{len(new_families)} plugins", self.out)
+            if bad_health:
+                self.assertEqual(release.engine_release(w.dir)["tag"], OLD)
+                snap = snapshot(w.dir)
+                snap.pop(".crucible/update-hold")
+                self.assertEqual(snap, self.before)
+                self.assertEqual((w.dir / ".crucible/update-hold").read_text().strip(), NEW)
+                self.assertTrue(w.machine.active)
+                self.assertEqual(w.leftovers(), [])
+                return
+
+        self.assertEqual((w.dir / "VERSION").read_text(), "0.2.0\n")
+        self.assertEqual(git(w.dir, "rev-parse", "HEAD"), w.new_commit)
+        for name, data in payload.items():
+            dst = (w.dir / "build/crucible") if name == "crucible" else (w.dir / "build/lib" / name)
+            self.assertTrue(dst.is_file(), f"missing {dst}")
+            self.assertTrue(os.access(dst, os.X_OK), f"not executable: {dst}")
+            self.assertEqual(dst.read_bytes(), data)
+        record = json.loads((w.dir / "build/engine/release.json").read_text())
+        self.assertEqual(set(record["members"]), set(payload))
+        target.check_install(w.dir / "build", record, NEW)
+        with mock.patch.object(release, "bundle", target):
+            self.assertEqual(release.engine_release(w.dir)["tag"], NEW)
+
+    def test_four_plugin_v04426_upgrades_to_five_plugin_deepseekv41_release(self):
+        self._check_transition(FOUR_FAMILIES, FIVE_FAMILIES)
+
+    def test_four_plugin_v04426_to_five_plugin_rolls_back_cleanly_on_health_failure(self):
+        self._check_transition(FOUR_FAMILIES, FIVE_FAMILIES, bad_health=True)
+
+    def test_five_plugin_v0451_upgrades_to_six_plugin_nemochonk_release(self):
+        self._check_transition(FIVE_FAMILIES, SIX_FAMILIES)
+
+    def test_five_plugin_v0451_to_six_plugin_rolls_back_cleanly_on_health_failure(self):
+        self._check_transition(FIVE_FAMILIES, SIX_FAMILIES, bad_health=True)
+
+    def test_six_plugin_v0550_upgrades_to_seven_plugin_muse_glimmer_release(self):
+        self._check_transition(SIX_FAMILIES, SEVEN_FAMILIES)
+
+    def test_six_plugin_v0550_to_seven_plugin_rolls_back_cleanly_on_health_failure(self):
+        self._check_transition(SIX_FAMILIES, SEVEN_FAMILIES, bad_health=True)
+
+    def test_seven_plugins_upgrade_to_hy4flash_and_roll_back_on_health_failure(self):
+        for bad_health in (False, True):
+            with self.subTest(bad_health=bad_health):
+                self._check_transition(SEVEN_FAMILIES, FAMILIES, bad_health=bad_health)
+
+    def test_five_plugin_updater_rejects_an_old_member_set_for_the_new_tag(self):
+        w = self.world()
+        old = self._load_bundle_module("old_bundle", bundle_source(FIVE_FAMILIES), w.t)
+        self._make_format2_install(w, old.FILES[1:], old)
+        self._commit_stage_bundle(w, bundle_text=Path(bundle.__file__).read_text())
+        self._write_plugin_release(w, old.FILES[1:])
+        self.before = snapshot(w.dir)
+        with mock.patch.object(update, "bundle", old), mock.patch.object(release, "bundle", old):
+            self.assertEqual(self.update("--yes"), 1, self.out)
+            self.assertIn("all 8 plugins", self.out)
+            self.assertUntouched()
+
+    def test_current_updater_upgrades_to_future_plugin_release(self):
+        import importlib.util
+
+        w = self.world()
+        self._make_format2_install(w, PLUGINS, bundle)
+        self.assertEqual(release.engine_release(w.dir)["tag"], OLD)
+        self._commit_stage_bundle(w)
+        payload = self._write_plugin_release(w, (*PLUGINS, self.FUTURE_PLUGIN))
+        self.before = snapshot(w.dir)
+
+        self.assertEqual(self.update("--yes"), 0, self.out)
+        self.assertEqual((w.dir / "VERSION").read_text(), "0.2.0\n")
+        self.assertEqual(git(w.dir, "rev-parse", "HEAD"), w.new_commit)
+        for name, data in payload.items():
+            dst = (w.dir / "build/crucible") if name == "crucible" else (w.dir / "build/lib" / name)
+            self.assertTrue(dst.is_file(), f"missing {dst}")
+            self.assertTrue(os.access(dst, os.X_OK), f"not executable: {dst}")
+            self.assertEqual(dst.read_bytes(), data)
+        record = json.loads((w.dir / "build/engine/release.json").read_text())
+        self.assertEqual(set(record["members"]), set(payload))
+        self.assertIn(f"{len(PLUGINS) + 1} plugins", self.out)
+        spec = importlib.util.spec_from_file_location("installed_future_bundle", w.dir / "tools/crucible_cli/bundle.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.check_install(w.dir / "build", record, NEW)
+
+    def test_future_plugin_upgrade_rolls_back_cleanly_on_health_failure(self):
+        w = self.world(bad_health=True)
+        self._make_format2_install(w, PLUGINS, bundle)
+        self.assertEqual(release.engine_release(w.dir)["tag"], OLD)
+        self._commit_stage_bundle(w)
+        self._write_plugin_release(w, (*PLUGINS, self.FUTURE_PLUGIN))
+        self.before = snapshot(w.dir)
+
+        self.assertEqual(self.update("--yes"), 4, self.out)
+        self.assertFalse((w.dir / "build/lib" / self.FUTURE_PLUGIN).exists())
+        snap = snapshot(w.dir)
+        snap.pop(".crucible/update-hold")
+        self.assertEqual(snap, self.before)
+        self.assertEqual(release.engine_release(w.dir)["tag"], OLD)
+        self.assertEqual((w.dir / ".crucible/update-hold").read_text().strip(), NEW)
+        self.assertTrue(w.machine.active)
+        self.assertEqual(w.leftovers(), [])
+
+    def test_stage_bundle_symlink_is_refused(self):
+        w = self.world()
+        outside = w.t / "outside_bundle.py"
+        outside.write_text(self._future_bundle_source())
+        self._commit_stage_bundle(w, symlink_target=str(outside))
+        self._write_plugin_release(w, (*PLUGINS, self.FUTURE_PLUGIN))
+        self.before = snapshot(w.dir)
+
+        self.assertEqual(self.update("--yes"), 1, self.out)
+        self.assertRegex(self.out, r"(?i)link|symlink")
+        self.assertUntouched()
+
+    def test_stage_bundle_path_traversal_is_refused(self):
+        base_src = self._future_bundle_source()
+        cases = (
+            ("installed_path_escape", base_src.replace(
+                'return build / name if name == "crucible" else build / "lib" / name',
+                'return build / "../escaped" if name == "crucible" else build / "lib" / name')),
+            ("bad_file_name", base_src.replace(
+                'FILES = ("crucible", *(f"libcrucible_{family}.so" for family in FAMILIES))',
+                'FILES = ("../escaped",)')),
+            ("bad_asset_name", base_src.replace(
+                'return f"crucible-{tag}-linux-x86_64-{ARCH}.tar.gz"',
+                'return "../evil.tar.gz"')),
+        )
+        for label, bad_src in cases:
+            with self.subTest(case=label):
+                w = self.world()
+                self._commit_stage_bundle(w, bundle_text=bad_src)
+                self._write_plugin_release(w, (*PLUGINS, self.FUTURE_PLUGIN))
+                self.before = snapshot(w.dir)
+                self.assertEqual(self.update("--yes"), 1, self.out)
+                self.assertRegex(self.out, r"(?i)invalid|leaves build")
+                self.assertUntouched()
+                self.assertFalse((w.parent / "escaped").exists())
+                self.assertFalse((w.t / "escaped").exists())
+
+    def test_failed_release_download_suggests_install_sh_bridge_and_source_build(self):
+        w = self.world()
+        w.asset("gz").unlink()
+        self.assertEqual(self.update("--yes"), 1, self.out)
+        self.assertIn("install.sh", self.out)
+        self.assertIn("update --dir", self.out)
+        self.assertIn(str(w.dir.resolve()), self.out)
+        self.assertIn("--source-build", self.out)
+        self.assertUntouched()
+
+    def test_update_refreshes_serve_sh_across_format_and_source_build_transitions(self):
+        # Format 1 -> Format 2 in non-service mode drops dead --engine build/engine/crucible from serve.sh.
+        w = self.world()
+        w.unit.unlink()
+        w.machine.active = False
+        (w.dir / ".crucible/serve.sh").write_text(f"#!/bin/sh\nexec {w.dir}/build/crucible serve x --engine {w.dir}/build/engine/crucible\n")
+        self.assertEqual(self.update("--yes"), 0, self.out)
+        serve_v2 = (w.dir / ".crucible/serve.sh").read_text()
+        self.assertIn("build/crucible", serve_v2)
+        self.assertNotIn("--engine", serve_v2)
+        # Format 2 -> --source-build builds the family plugin and keeps plugin serve.sh (no dead --engine).
+        self.assertEqual(self.update("--yes", "--tag", OLD, "--source-build"), 0, self.out)
+        serve_src = (w.dir / ".crucible/serve.sh").read_text()
+        self.assertIn("build/crucible", serve_src)
+        self.assertNotIn("--engine", serve_src)
+        self.assertTrue((w.dir / "build/lib/libcrucible_flashnext.so").is_file())
+
+    def test_tty_prompt_works_on_non_seekable_pty_without_fd_leak(self):
+        import pty
+        import threading
+        from crucible_cli import host as hostmod
+
+        master, slave = pty.openpty()
+        try:
+            slave_path = os.ttyname(slave)
+            before_fds = len(os.listdir("/proc/self/fd"))
+            ask = hostmod._tty_prompt(slave_path)
+            self.assertIsNotNone(ask)
+
+            def respond():
+                buf = b""
+                while b":" not in buf:
+                    chunk = os.read(master, 256)
+                    if not chunk:
+                        break
+                    buf += chunk
+                os.write(master, b"yes\n")
+
+            t = threading.Thread(target=respond)
+            t.start()
+            try:
+                answer = ask("Update now?", "y")
+            finally:
+                t.join(timeout=5)
+            self.assertEqual(answer, "yes")
+            after_fds = len(os.listdir("/proc/self/fd"))
+            self.assertEqual(after_fds, before_fds, "tty_prompt leaked a file descriptor")
+        finally:
+            os.close(master)
+            os.close(slave)
 
 
 if __name__ == "__main__":

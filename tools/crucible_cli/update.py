@@ -4,11 +4,9 @@
 
   1. Name the release once. The tag comes from --tag or from the newest `vX.Y.Z` tag of the repository list. The commit of
      that tag is read at the same time and pinned: the clone and the release manifest must show the same commit.
-  2. Download SHA256SUMS, the manifest and the engine. Check the sha256 of every file against SHA256SUMS. Unpack the engine
-     with a size limit and check its sha256 against the manifest. The engine is never run. Nothing of the new release runs
-     before every check passed, and a bad or partial file ends the update with no change.
-  3. Clone the tag into a staging folder next to the install folder (same file system). A release engine goes in place with
-     its release.json; a source build install runs make in the staging folder. The live tree is not touched.
+  2. Clone the tag next to the install folder. Check its commit and history before staging any release files.
+  3. For a release install, check SHA256SUMS and verify the archive and all bundle files in private staging.
+     For a source install, run make in the staging folder. The live tree is not touched.
   4. Only then stop the server. A journal file records what must be undone. The folders that are not in git (the work folder,
      the venv, the models, your own files) move to the staging tree, and one atomic exchange (renameat2 RENAME_EXCHANGE)
      puts the new tree in place. The old tree is then in the staging folder.
@@ -25,38 +23,35 @@ Exit codes of uninstall: 0 done or nothing removed, 1 the service did not stop (
 import ctypes
 import errno
 import fcntl
-import gzip
 import hashlib
 import http.client
+import importlib.util
+import io
 import json
 import os
 import re
+import shlex
 import signal
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import packs, release, rocm, service, settings as settings_mod, state_root, steps
+from . import bundle, launch, packs, release, rocm, service, settings as settings_mod, state_root, steps
 from .files import SYSTEM_PREFIXES, OutsideRoots, Sandbox
 
-ARCH = "gfx1151"
-ROCM_SERIES = "7.2"
-SERIES = (ROCM_SERIES, "10.1")  # the series words that update accepts, the preferred one first (v0.37.2: built with 7.2.4)
 REPO_URL_DEFAULT = "https://github.com/jaedync/crucible-strix-halo.git"
 RELEASE_BASE_DEFAULT = "https://github.com/jaedync/crucible-strix-halo/releases/download"
+INSTALL_SH_URL = "https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh"
 TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+\Z")
 HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
-HEX64 = re.compile(r"^[0-9a-f]{64}\Z")
-VERSION_RE = re.compile(r"^([0-9]+(\.[0-9]+)*)?$")
-LIB_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
-MAX_SMALL_BYTES = 1 << 20        # SHA256SUMS and the manifest
-MAX_DOWNLOAD_BYTES = 3 << 30     # the compressed engine
-MAX_ENGINE_BYTES = 4 << 30       # the unpacked engine
+MAX_DOWNLOAD_BYTES = 3 << 30
 MIN_FREE_BYTES = 2 << 30
 FLUSH_SECONDS = 85               # the longest save of conversation states at a stop
 KEEP_OUT = frozenset({".git", "build", "__pycache__"})   # top-level names that never move to the new tree
 CACHE_NAMES = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})   # made by tools; never yours
 GENERATED_PATHS = ("ref/fixtures/",   # made by ref/make_fixtures.py, listed in .gitignore, made again on demand; never yours
+                   "rust/target/",    # Cargo release/dev build directory; made again on demand
+                   "rust/target-asan/",   # Cargo ASan/UBSan build directory; made again on demand
                    "/tools/rival/q2/tokenizer.json")   # a staged copy of a public tokenizer file (private tree only, not exported)
 PIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9,._-]*\])?==[A-Za-z0-9._+!-]+$")
 WORK_PREFIX = ".{name}-update-"
@@ -89,30 +84,6 @@ def crash_point(name):
     """A seam for the tests: they raise here to simulate a kill. It does nothing in a real run."""
 
 
-def asset_stem(tag, series=ROCM_SERIES):
-    return f"crucible-engine-{tag}-{ARCH}-rocm{series}-linux-x86_64"
-
-
-def qwen4_asset_stem(tag, series=ROCM_SERIES):
-    return f"crucible-qwen4-{tag}-{ARCH}-rocm{series}-linux-x86_64"
-
-
-def sums_has(text, name):
-    for line in text.splitlines():
-        parts = line.split()
-        if len(parts) == 2 and parts[1].removeprefix("*") == name:
-            return True
-    return False
-
-
-def pick_series(sums_text, tag):
-    """The ROCm series of the engine files of TAG: the first word of SERIES whose manifest name SHA256SUMS lists, else
-    ROCM_SERIES (the download then names the missing file). The release engine of v0.37.2 is a 7.2.4 build under the
-    rocm7.2 name; a release with only the rocm10.1 name (a ROCm 10.1 build) is accepted too."""
-    names = {line.split()[-1].removeprefix("*") for line in sums_text.splitlines() if len(line.split()) == 2}
-    return next((s for s in SERIES if f"{asset_stem(tag, s)}.needs" in names), ROCM_SERIES)
-
-
 def vkey(tag):
     return tuple(int(x) for x in tag[1:].split("."))
 
@@ -134,26 +105,6 @@ def parse_tags(text):
             tags[name] = sha
     newest = max(tags, key=vkey) if tags else None
     return {"tags": tags, "newest": newest}
-
-
-def sums_hash(text, name):
-    """The sha256 that SHA256SUMS lists for NAME. Refuses a missing name, two different hashes and a bad hash."""
-    found = set()
-    for line in text.splitlines():
-        parts = line.split()
-        if len(parts) != 2:
-            continue
-        file = parts[1][1:] if parts[1].startswith("*") else parts[1]
-        if file == name:
-            found.add(parts[0])
-    if not found:
-        raise CheckFailed(f"{name} is not listed in SHA256SUMS.")
-    if len(found) > 1:
-        raise CheckFailed(f"SHA256SUMS lists {name} with different hashes.")
-    want = found.pop()
-    if not HEX64.match(want):
-        raise CheckFailed(f"SHA256SUMS has a bad line for {name}.")
-    return want
 
 
 def sha256_file(path):
@@ -383,7 +334,14 @@ class Update:
                               f"{MIN_FREE_BYTES >> 20} MiB needed).")
         if not os.access(self.parent, os.W_OK | os.X_OK):
             raise CheckFailed(f"Cannot write next to the install folder: {self.parent}. The new release is staged there.")
-        release_mode = (not args.source_build) and release.engine_release(self.real) is not None
+        has_local_build = (
+            (self.real / "build/engine/crucible").exists()
+            or (self.real / "build/crucible").exists()
+        )
+        release_mode = (not args.source_build) and (
+            release.engine_release(self.real, allow_prior_bundle=True) is not None
+            or not has_local_build
+        )
         work = self.box.mkdtemp(WORK_PREFIX.format(name=self.name), self.parent)
         self.box.chmod(work, 0o700)
         keep_work = False
@@ -394,10 +352,9 @@ class Update:
             if verdict:
                 say(verdict)
                 return EXIT_OK
-            engine = self.get_release(work, target, target_commit) if release_mode else None
             carry = self.carry_list(stage, target)
-            if engine:
-                self.place_engine(stage, engine, target)
+            if release_mode:
+                self.stage_release(work, stage, target, target_commit)
             else:
                 self.build(stage, work)
             pip_req = self.python_change(stage)
@@ -408,7 +365,7 @@ class Update:
                     return EXIT_OK
             self.refuse_own_files()
             keep_work = True
-            return self.swap_in(work, stage, carry, target, shown, pip_req)
+            return self.swap_in(work, stage, carry, target, shown, pip_req, release_mode=release_mode)
         finally:
             if not keep_work or not self.journal_path.exists():
                 self.box.rmtree(work, ignore_errors=True)
@@ -457,99 +414,102 @@ class Update:
     def release_base(self, tag):
         return (self.base_override or f"{RELEASE_BASE_DEFAULT}/{tag}").rstrip("/")
 
-    def get_release(self, work, tag, pinned):
-        """Download and check the release engine of TAG. Returns the unpacked engine path and the manifest."""
-        say = self.say
+    def _bridge_command(self):
+        return f"curl -fsSL {INSTALL_SH_URL} | bash -s -- update --dir {shlex.quote(str(self.real))}"
+
+    def _load_stage_bundle(self, stage):
+        """Load bundle.py from the verified staging clone, or fall back to the local module when absent."""
+        cur = stage
+        for part in ("tools", "crucible_cli", "bundle.py"):
+            cur = cur / part
+            if cur.is_symlink():
+                raise CheckFailed(f"The release checkout has a linked bundle verifier ({cur.relative_to(stage)}).")
+            if not cur.exists():
+                return bundle
+        if not cur.is_file():
+            raise CheckFailed("The release checkout bundle verifier is not a regular file.")
+        stage_real = os.path.realpath(stage)
+        file_real = os.path.realpath(cur)
+        if not file_real.startswith(stage_real + os.sep):
+            raise CheckFailed("The release checkout bundle verifier resolves outside the staging folder.")
+        spec = importlib.util.spec_from_file_location("_crucible_stage_bundle", cur)
+        if spec is None or spec.loader is None:
+            raise CheckFailed("Could not load the release bundle verifier from the staging checkout.")
+        mod = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(mod)
+        except Exception as exc:  # noqa: BLE001 - report bad target verifier cleanly without traceback
+            raise CheckFailed(f"Could not load the release bundle verifier ({type(exc).__name__}: {exc}).") from None
+        for attr in ("asset_name", "sums_hash", "verify", "installed_path"):
+            if not callable(getattr(mod, attr, None)):
+                raise CheckFailed(f"The release bundle verifier lacks required function {attr}.")
+        files = getattr(mod, "FILES", None)
+        if (not isinstance(files, (tuple, list)) or not files
+                or not all(_safe_member_name(n) for n in files)
+                or len(set(files)) != len(files)):
+            raise CheckFailed("The release bundle verifier has an invalid FILES list.")
+        return mod
+
+    def stage_release(self, work, stage, tag, pinned):
+        stage_bundle = self._load_stage_bundle(stage)
         dl = work / "dl"
-        dl.mkdir()
+        self.box.mkdir(dl)
         base = self.release_base(tag)
-        say(f"Downloading the release files of {tag} ...")
-        try:
-            fetch(f"{base}/SHA256SUMS", dl / "SHA256SUMS", MAX_SMALL_BYTES, self.box)
-            sums_text = (dl / "SHA256SUMS").read_text(errors="replace")
-            series = pick_series(sums_text, tag)
-            stem = asset_stem(tag, series)
-            gz, needs = f"{stem}.gz", f"{stem}.needs"
-            qwen4_gz = f"{qwen4_asset_stem(tag, series)}.gz"
-            has_qwen4 = sums_has(sums_text, qwen4_gz)
-            fetch(f"{base}/{needs}", dl / needs, MAX_SMALL_BYTES, self.box)
-            fetch(f"{base}/{gz}", dl / gz, MAX_DOWNLOAD_BYTES, self.box)
-            if has_qwen4:
-                fetch(f"{base}/{qwen4_gz}", dl / qwen4_gz, MAX_DOWNLOAD_BYTES, self.box)
-        except CheckFailed as exc:
-            raise CheckFailed(f"{exc} To build the engine from source instead, run: ./crucible update --source-build") from None
         sums = dl / "SHA256SUMS"
-        if self.sums_pin and sha256_file(sums) != self.sums_pin:
-            raise CheckFailed("SHA256SUMS does not match the hash that you pinned with CRUCIBLE_SUMS_SHA256.")
-        text = sums.read_text(errors="replace")
-        check_names = (gz, needs, qwen4_gz) if has_qwen4 else (gz, needs)
-        for name in check_names:
-            want, have = sums_hash(text, name), sha256_file(dl / name)
-            if want != have:
-                raise CheckFailed(f"The sha256 of {name} does not match SHA256SUMS (expected {want}, got {have}). "
-                                  "The download is bad or partial.")
-            say(f"  sha256 ok: {name}")
-        manifest = self.read_manifest(dl / needs, tag, series)
-        if manifest["commit"] != pinned:
-            raise CheckFailed(f"The commit in the release manifest ({manifest['commit']}) is not the commit of tag {tag} ({pinned}).")
-        engine = self.unpack(dl / gz, dl / "engine", manifest["binary_sha256"])
-        say("  engine sha256 ok after unpacking")
-        result = {"path": engine, "manifest": manifest, "asset": gz, "series": series}
-        if has_qwen4:
-            qwen4_want = manifest.get("qwen4_binary_sha256")
-            qwen4_engine = self.unpack(dl / qwen4_gz, dl / "engine-qwen4", qwen4_want)
-            qwen4_sha = qwen4_want or sha256_file(qwen4_engine)
-            say("  qwen4 engine sha256 ok after unpacking")
-            result.update({"qwen4_path": qwen4_engine, "qwen4_asset": qwen4_gz, "qwen4_sha256": qwen4_sha})
-        self.check_target(manifest)
-        return result
 
-    def read_manifest(self, path, tag, series=ROCM_SERIES):
-        keys, libs = {}, []
-        for line in path.read_text(errors="replace").splitlines():
-            parts = line.split()
-            if len(parts) == 2 and parts[0] == "need":
-                libs.append(parts[1])
-            elif len(parts) == 2:
-                keys.setdefault(parts[0], parts[1])
-        if keys.get("format") != "1":
-            raise CheckFailed("The release manifest has an unknown format.")
-        if keys.get("tag") != tag:
-            raise CheckFailed(f"The release manifest is for another release ({keys.get('tag')}), not {tag}.")
-        if keys.get("arch") != ARCH:
-            raise CheckFailed(f"The release manifest is for another GPU ({keys.get('arch')}), not {ARCH}.")
-        if keys.get("rocm") != series:   # the word of the manifest must be the series of its file name
-            raise CheckFailed(f"The release manifest is for ROCm {keys.get('rocm')}, not {series}.")
-        if not HEX40.match(keys.get("commit", "")):
-            raise CheckFailed("The release manifest has a bad commit.")
-        if not HEX64.match(keys.get("binary_sha256", "")):
-            raise CheckFailed("The release manifest has a bad engine hash.")
-        if "qwen4_binary_sha256" in keys and not HEX64.match(keys["qwen4_binary_sha256"]):
-            raise CheckFailed("The release manifest has a bad qwen4 engine hash.")
-        for key in ("glibc_min", "glibcxx_min"):
-            if not VERSION_RE.match(keys.get(key, "")):
-                raise CheckFailed(f"The release manifest has a bad {key}.")
-        if any(not LIB_RE.match(lib) for lib in libs):
-            raise CheckFailed("The release manifest names a library with a bad name.")
-        return {**keys, "needs": libs}
+        def open_member(name):
+            if not _safe_member_name(name):
+                raise ValueError(f"Invalid archive member name: {name!r}.")
+            return self.box.open_out(dl / name, "xb")
 
-    def unpack(self, gz_path, out_path, want_sha=None):
-        h = hashlib.sha256()
-        total = 0
         try:
-            with gzip.open(gz_path, "rb") as src, self.box.open_out(out_path, "wb") as dst:
-                for block in iter(lambda: src.read(1 << 20), b""):
-                    total += len(block)
-                    if total > MAX_ENGINE_BYTES:
-                        raise CheckFailed(f"The unpacked engine is too large (more than {MAX_ENGINE_BYTES} bytes).")
-                    h.update(block)
-                    dst.write(block)
-        except (OSError, EOFError) as exc:
-            raise CheckFailed(f"The engine file could not be unpacked ({exc}).") from None
-        if want_sha is not None and h.hexdigest() != want_sha:
-            raise CheckFailed("The unpacked engine does not match the sha256 in the release manifest.")
-        self.box.chmod(out_path, 0o700)
-        return out_path
+            archive_name = stage_bundle.asset_name(tag)
+            if not _safe_member_name(archive_name):
+                raise CheckFailed(f"Invalid release archive name: {archive_name!r}.")
+            archive = dl / archive_name
+            self.say(f"Downloading the release files of {tag} ...")
+            fetch(f"{base}/SHA256SUMS", sums, 1024, self.box)
+            if self.sums_pin and sha256_file(sums) != self.sums_pin:
+                raise CheckFailed("SHA256SUMS does not match the hash that you pinned with CRUCIBLE_SUMS_SHA256.")
+            digest = stage_bundle.sums_hash(sums.read_bytes(), archive.name)
+            fetch(f"{base}/{archive.name}", archive, MAX_DOWNLOAD_BYTES, self.box)
+            if sha256_file(archive) != digest:
+                raise CheckFailed(f"The SHA-256 of {archive.name} does not match SHA256SUMS.")
+            manifest = stage_bundle.verify(archive, tag, pinned, open_member)
+            if not isinstance(manifest, dict) or manifest.get("tag") != tag or manifest.get("commit") != pinned:
+                raise ValueError("The release manifest does not match the checked tag commit.")
+        except (CheckFailed, ValueError, KeyError, TypeError) as exc:
+            raise CheckFailed(
+                f"{exc} If the release format changed, update once with: {self._bridge_command()}. "
+                "To build from source instead, run: ./crucible update --source-build"
+            ) from None
+        self.check_target(manifest)
+        build = stage / "build"
+        if build.exists() or build.is_symlink():
+            raise CheckFailed("The release checkout already contains a build folder.")
+        self.box.mkdir(build / "lib")
+        destinations = []
+        try:
+            for name in stage_bundle.FILES:
+                src = dl / name
+                if src.is_symlink() or not src.is_file():
+                    raise CheckFailed(f"The release archive did not unpack {name}.")
+                dst = _safe_install_dest(build, stage_bundle.installed_path(build, name))
+                destinations.append((src, dst))
+        except (CheckFailed, ValueError, KeyError, TypeError) as exc:
+            raise CheckFailed(
+                f"{exc} If the release format changed, update once with: {self._bridge_command()}. "
+                "To build from source instead, run: ./crucible update --source-build"
+            ) from None
+        for src, dst in destinations:
+            self.box.mkdir(dst.parent)
+            self.box.chmod(src, 0o755)
+            self.box.replace(src, dst)
+        record = {**manifest, "format": 2, "asset": archive.name}
+        self.box.write_json(stage / release.RECORD, record)
+        plugin_count = sum(1 for n in stage_bundle.FILES if n != "crucible")
+        noun = "plugin" if plugin_count == 1 else "plugins"
+        self.say(f"  Verified {archive.name} (server and {plugin_count} {noun}).")
 
     def check_target(self, manifest):
         """The libraries and the C library that the engine needs. The engine file is never run; ldd is not used."""
@@ -558,28 +518,42 @@ class Update:
         except (ValueError, OSError):
             libc = ""
         m = re.match(r"glibc ([0-9]+(?:\.[0-9]+)*)", libc)
-        floor = manifest.get("glibc_min", "")
-        if m and floor and tuple(map(int, m.group(1).split("."))) < tuple(map(int, floor.split("."))):
+        floor = manifest["glibc_floor"]
+        if floor and not m:
+            raise CheckFailed(f"Cannot verify glibc on this system. The release needs glibc {floor} or newer.")
+        if floor and tuple(map(int, m.group(1).split("."))) < tuple(map(int, floor.split("."))):
             raise CheckFailed(f"This system has glibc {m.group(1)}. The release engine needs glibc {floor} or newer. "
                               "To build the engine from source instead, run: ./crucible update --source-build")
-        missing = [lib for lib in manifest["needs"] if not self.lib_present(lib)]
+        listing = self.library_list()
+        floor = manifest["glibcxx_floor"]
+        if floor:
+            path = self.find_library("libstdc++.so.6", listing)
+            if not path or b"GLIBCXX_" + floor.encode() + b"\0" not in path.read_bytes():
+                raise CheckFailed(f"The release needs libstdc++ with GLIBCXX_{floor}. Install a newer libstdc++.")
+        missing = [lib for lib in manifest["needs_extra"] if not self.find_library(lib, listing)]
         if missing:
             raise CheckFailed(f"These libraries are missing: {' '.join(missing)}. Install the packages that hold them "
                               "(the install page of your system lists them), then run this again.")
 
-    def lib_present(self, name):
-        listing = ""
+    def library_list(self):
+        # Runner.out contains only the last 400 lines. A normal ldconfig cache can have thousands.
         for exe in (self.host.which("ldconfig"), "/sbin/ldconfig", "/usr/sbin/ldconfig"):
-            if exe and (os.path.exists(exe) or exe == self.host.which("ldconfig")):
-                listing = self.host.runner.run([exe, "-p"], env=dict(self.env)).out
-                break
-        if re.search(r"(?m)^\s*" + re.escape(name) + r"\s", listing):
-            return True
-        rocm = Path(self.host.env.get("ROCM_PATH") or self.host.rocm)
-        dirs = [rocm / "lib", rocm / "lib64"]
+            if exe and os.path.exists(exe):
+                log = io.BytesIO()
+                result = self.host.runner.run([exe, "-p"], env=dict(self.env), log=log)
+                if result.rc == 0:
+                    return log.getvalue().decode(errors="replace")
+        return ""
+
+    def find_library(self, name, listing):
+        hit = re.search(r"(?m)^\s*" + re.escape(name) + r"\s+\(.*?\) => (.+)$", listing)
+        if hit and Path(hit[1]).is_file():
+            return Path(hit[1])
+        rocm_root = Path(self.host.env.get("ROCM_PATH") or self.host.rocm)
+        dirs = [rocm_root / "lib", rocm_root / "lib64"]
         if not listing:
             dirs += [Path(p) for p in ("/usr/lib", "/usr/lib64", "/lib64", "/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu")]
-        return any((d / name).exists() for d in dirs)
+        return next((d / name for d in dirs if (d / name).is_file()), None)
 
     # staging ----------------------------------------------------------------------------------------------------
     def clone(self, stage, tag, pinned):
@@ -630,42 +604,29 @@ class Update:
                               "same names. Move your files away, then run this again.")
         return carry
 
-    def place_engine(self, stage, engine, tag):
-        eng = stage / "build/engine"
-        eng.mkdir(parents=True, exist_ok=True)
-        self.box.copyfile(engine["path"], eng / "crucible.tmp")
-        self.box.chmod(eng / "crucible.tmp", 0o755)
-        self.box.replace(eng / "crucible.tmp", eng / "crucible")
-        m = engine["manifest"]
-        record = {"format": 1, "tag": tag, "commit": m["commit"], "engine_sha256": m["binary_sha256"], "arch": ARCH,
-                  "rocm": engine.get("series", ROCM_SERIES), "asset": engine["asset"], "glibc_min": m.get("glibc_min", ""),
-                  "glibcxx_min": m.get("glibcxx_min", "")}
-        if engine.get("qwen4_path"):
-            self.box.copyfile(engine["qwen4_path"], eng / "crucible-qwen4.tmp")
-            self.box.chmod(eng / "crucible-qwen4.tmp", 0o755)
-            self.box.replace(eng / "crucible-qwen4.tmp", eng / "crucible-qwen4")
-            record["qwen4_asset"] = engine["qwen4_asset"]
-            record["qwen4_sha256"] = engine["qwen4_sha256"]
-        self.box.write_text(eng / "release.json", json.dumps(record) + "\n")
-
     def build(self, stage, work):
         """Source build install: make in the staging folder. The live tree and the running server are not touched."""
         h, say = self.host, self.say
         make = h.env.get("CRUCIBLE_MAKE") or h.which("make") or "make"
-        argv = [make, f"-j{self.s.jobs}"]
+        use_plugin = self.s.entry is not None
+        targets = ["crucible", f"build/lib/libcrucible_{self.s.family}.so"] if use_plugin else ["crucible"]
+        argv = [make, f"-j{self.s.jobs}", *targets]
         if h.which("nice"):
             argv = ["nice", "-n", "19", *argv]
         if h.which("systemd-run") and service.manager_ok(h):
             argv = ["systemd-run", "--user", "--scope", "--quiet", "-p", "MemoryMax=4G", *argv]
         env = dict(self.env)
-        say("Building the engine from source in the staging folder (about 16 minutes with the ROCm 7.2.4 compiler). "
+        say("Building the engine from source in the staging folder with the ROCm 10.2+ compiler. "
             "The server keeps running.")
         with self.box.open_log(work / "build.log") as log:
             res = h.runner.run(argv, cwd=str(stage), env=env, log=log)
-            if res.rc != 0 and "argument facts drift" in res.out:
-                say("The build stopped with 'argument facts drift'. Building again with SPLIT=0 (slower).")
-                res = h.runner.run(argv + ["SPLIT=0"], cwd=str(stage), env=env, log=log)
-        if res.rc != 0 or not (stage / "build/engine/crucible").is_file():
+        srv_bin = stage / "build/crucible"
+        eng_bin = stage / f"build/lib/libcrucible_{self.s.family}.so" if use_plugin else None
+        if (
+            res.rc != 0
+            or srv_bin.is_symlink() or not srv_bin.is_file()
+            or (eng_bin is not None and (eng_bin.is_symlink() or not eng_bin.is_file()))
+        ):
             raise CheckFailed("The build of the new release failed. " + res.out[-300:].strip())
 
     def python_change(self, stage):
@@ -918,7 +879,7 @@ class Update:
                 out[rel] = [None, 0]
         return out
 
-    def swap_in(self, work, stage, carry, target, shown, pip_req=None):
+    def swap_in(self, work, stage, carry, target, shown, pip_req=None, release_mode=True):
         host, say = self.host, self.say
         mode = self.detect_mode()
         unit = None
@@ -965,7 +926,7 @@ class Update:
                 crash_point("carried")
                 swap_dirs(self.real, stage)
                 crash_point("swapped")
-                reason = self.start_new(mode, target)
+                reason = self.start_new(mode, target, release_mode=release_mode)
                 if not reason:
                     crash_point("started")
                     return self.commit(work, j, target)
@@ -992,11 +953,12 @@ class Update:
         say("The rollback failed. Look at: ./crucible service status    and: ./crucible service logs")
         return EXIT_ROLLBACK_FAILED
 
-    def start_new(self, mode, target):
+    def start_new(self, mode, target, release_mode=True):
         """Refresh the unit with the new code, start the server and prove it. Returns "" or the sentence that says what failed."""
         host = self.host
         self.s = settings_mod.build(self.real, host)
         base = self.s.base_url
+        refreshed_serve = False
         if mode.startswith("service") and service.installed(host, service.KILN_UNIT):
             # service install refuses next to Kiln's unit; the unit file names only paths that the swap keeps.
             self.say(f"The unit {service.UNIT} stays as it was ({service.KILN_UNIT} exists).")
@@ -1004,6 +966,11 @@ class Update:
             res = self.run_new("service", "install", "--no-start")
             if res.rc != 0:
                 return "The new release could not write its service unit (service install failed): " + res.out[-200:].strip()
+            refreshed_serve = True
+        serve_path = self.real / ".crucible/serve.sh"
+        if not refreshed_serve and self.s.entry is not None and not serve_path.is_symlink() and serve_path.is_file() and (self.real / ".crucible/config.json").is_file():
+            # Keep serve.sh aligned with plugin vs standalone layout in non-service and Kiln modes.
+            self.box.write_text(serve_path, launch.serve_script(self.s, self.s.launch_python, is_plugin_bundle=None), executable=True)
         crash_point("refreshed")
         if mode == "service-active":
             if service.start(host, self.s, restart=True) != 0:
@@ -1052,6 +1019,44 @@ def in_timer_unit(host):
     if not any(p.startswith("/") for p in paths):
         return True
     return any(p.split("/")[-1] == TIMER_UNIT for p in paths)
+
+
+def _safe_member_name(name):
+    return (
+        isinstance(name, str)
+        and bool(name)
+        and name not in (".", "..")
+        and "/" not in name
+        and "\\" not in name
+        and "\0" not in name
+    )
+
+
+def _safe_install_dest(build, dest):
+    """Validate that DEST is a non-symlink path strictly inside BUILD with no symlinked ancestors under BUILD."""
+    build_real = Path(os.path.realpath(build))
+    p = Path(dest)
+    if not p.is_absolute():
+        p = build_real / p
+    if ".." in p.parts:
+        raise CheckFailed(f"Invalid release install destination: {dest}")
+    try:
+        rel = p.relative_to(build)
+    except ValueError:
+        try:
+            rel = p.relative_to(build_real)
+        except ValueError:
+            raise CheckFailed(f"Release install destination leaves build/: {dest}") from None
+    if not rel.parts:
+        raise CheckFailed(f"Invalid release install destination: {dest}")
+    cur = build
+    for part in rel.parts:
+        if not _safe_member_name(part):
+            raise CheckFailed(f"Invalid release install destination: {dest}")
+        cur = cur / part
+        if cur.is_symlink():
+            raise CheckFailed(f"Linked release install destination: {cur}")
+    return build / rel
 
 
 def rel_path(root, rel):
@@ -1171,11 +1176,9 @@ def _uninstall(host, real, home, args, ask, box):
     pack_dirs = [p for p in pack_dirs if p.exists() or p.is_symlink()]
     state = Path(s.state_dir) if s.state_dir else None
     state_ok = state is not None and (state.exists() or state.is_symlink())
-    # --remove-models removes a state folder only when setup made it (the record in the work folder names this path).
+    # --remove-models removes a state folder only when setup made it and it holds only engine files (including kv_pages_v1).
     state_owned = state_ok and settings_mod.state_owned(real, state)
-    # Setup may record a folder that did not exist yet (for example ~/.cache), and other programs fill it later. Look inside:
-    # the folder is removed only when it holds nothing but what the engine writes there.
-    state_why = settings_mod.state_dir_problem(home, real, state, look_inside=True) if state_owned else None
+    state_why = _state_remove_problem(home, real, state, check_owned=False) if state_owned else None
     if state_why:
         state_owned = False
     models = Path(s.models_dir)
@@ -1205,6 +1208,8 @@ def _uninstall(host, real, home, args, ask, box):
     key = s.api_key_file
     if key is not None and Path(key).exists():
         say(f"  Keep:    {key} (the API key)")
+    if s.entry is not None and s.model_path and Path(s.model_path).is_dir():
+        say(f"  Keep:    the model files in the Hugging Face cache {s.model_folder} (other programs can use them): {s.model_path}")
     say("  Keep:    the install log of the installer")
     if not args.yes:
         answer = ask("Remove these now?", "n")
@@ -1222,17 +1227,20 @@ def _uninstall(host, real, home, args, ask, box):
             say("The server did not stop. Nothing was removed. Wait a minute, then run this again.")
             return EXIT_FAILED
     removed_outside = []
+    kept = set(keep_names)
     if remove_models:
         for p in removable:
             if p == state:
                 if _drop_state(home, real, state, say):
                     removed_outside.append(p)
+                elif _within(state, real):
+                    extra, _ = _keep_names(real, [state])
+                    kept.update(extra)
                 continue
             _drop(box, p, say)
             removed_outside.append(p)
         if models.is_dir() and not models.is_symlink() and not any(models.iterdir()) and _within(models, real):
             box.rmdir(models)
-    kept = set(keep_names)
     entries = sorted(os.listdir(real), key=lambda n: (n in ("crucible", ".git"), n))
     for n in entries:
         if n in kept:
@@ -1252,19 +1260,28 @@ def _uninstall(host, real, home, args, ask, box):
     return EXIT_OK
 
 
+def _state_remove_problem(home, repo, state, check_owned=True):
+    """Reason not to remove STATE (ownership, state root contents, and kv_pages_v1 contents), or None."""
+    why = None if (not check_owned or settings_mod.state_owned(repo, state)) else "setup did not make this folder"
+    why = why or settings_mod.state_dir_problem(home, repo, state, look_inside=True)
+    paged_dir = Path(state) / state_root.PAGED_DIR
+    if not why and os.path.lexists(paged_dir):
+        why = state_root.paged_dir_problem(paged_dir)
+    return why
+
+
 def _drop_state(home, repo, state, say):
     """Remove the state folder that setup made (inside or outside the home folder): only the names that the engine writes
     there, then the empty folder. Never its parent folder. The check runs again first, so a file that came after the plan
     (or a link, or a parent that other users can now write) keeps the folder. True when the folder is gone."""
-    why = None if settings_mod.state_owned(repo, state) else "setup did not make this folder"
-    why = why or settings_mod.state_dir_problem(home, repo, state, look_inside=True)
+    why = _state_remove_problem(home, repo, state)
     if why:
         say(f"Not removed: {state} ({why}). Remove it yourself if you want.")
         return False
     try:
         box = Sandbox([state])
         for name in sorted(os.listdir(state)):
-            if name == state_root.LEDGER or state_root.IDENTITY.match(name):
+            if name in (state_root.LEDGER, state_root.PAGED_DIR) or state_root.IDENTITY.match(name):
                 box.rmtree(Path(state) / name)
         box.rmdir(state)
     except (OSError, ValueError, OutsideRoots) as exc:

@@ -2,7 +2,7 @@
 
 The library tests compile tiny ELF files with the system C compiler and skip when there is none.
 """
-import gzip
+import tarfile
 import hashlib
 import json
 import os
@@ -13,6 +13,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+from bundle_fakes import FAMILIES
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -25,7 +27,7 @@ CC = shutil.which("cc") or shutil.which("gcc")
 READELF = shutil.which("readelf")
 TAG = "v9.9.9"
 COMMIT = "a" * 40
-STEM = f"crucible-engine-{TAG}-gfx1151-rocm7.2-linux-x86_64"
+ASSET = f"crucible-{TAG}-linux-x86_64-gfx1151.tar.gz"
 
 
 def sha256_file(p):
@@ -47,18 +49,27 @@ class Fixture(unittest.TestCase):
     def tool(self, *args, **kw):
         return sh([sys.executable, "-I", str(TOOL), *args], **kw)
 
-    def stamp(self, binary, commit=COMMIT, dirty=0, sha=None, flags=None, drop=()):
+    def stamp(self, binary, commit=COMMIT, dirty=0, sha=None, flags=None, drop=(), kind=None):
         """The build-info file that the engine recipe writes next to the binary (tools/release_engine.py stamp)."""
         binary = Path(binary)
         if binary.exists():
             sha = sha or sha256_file(binary)
-            values = {**release_engine.DEFAULT_FLAGS, "hipcc_version": "HIP version: 7.2.0", **(flags or {})}
-            lines = [f"commit {commit}", f"dirty {dirty}", f"binary_sha256 {sha}"] + [f"{k} {v}" for k, v in values.items() if k not in drop]
+            lines = [f"commit {commit}", f"dirty {dirty}", f"binary_sha256 {sha}"]
+            if kind is not None:
+                lines.append(f"kind {kind}")
+            else:
+                values = {**release_engine.DEFAULT_FLAGS, "hipcc_version": "HIP version: 7.2.0", **(flags or {})}
+                lines += [f"{k} {v}" for k, v in values.items() if k not in drop]
             Path(str(binary) + ".build-info").write_text("\n".join(lines) + "\n")
 
-    def release_args(self, binary, out, *more):
-        self.stamp(binary)
-        return ["release", "--binary", str(binary), "--tag", TAG, "--commit", COMMIT, "--out", str(out),
+    def release_args(self, binary, out, *more, commit=COMMIT):
+        # A release server holds its commit (CRUCIBLE_GIT_SHA). Bytes after the end of an ELF file change nothing.
+        if Path(binary).exists() and commit.encode() not in Path(binary).read_bytes():
+            with open(binary, "ab") as f:
+                f.write(commit.encode())
+        self.stamp(binary, commit=commit)
+        plugins = [arg for family in FAMILIES for arg in (f"--{family}-plugin", str(binary))]
+        return ["release", "--server-binary", str(binary), *plugins, "--tag", TAG, "--commit", commit, "--out", str(out),
                 "--version-file", str(self.t / "VERSION"), "--install-sh", str(self.t / "install.sh"), *more]
 
 
@@ -75,11 +86,13 @@ class LibraryListTest(Fixture):
         r = sh([CC, *self.compiler_default, str(c), "-Wl,--no-as-needed", *flags, "-o", str(out)])
         self.assertEqual(r.returncode, 0, r.stderr)
 
-    def world(self, hip_needs="-lz", register_needs=None, with_register=True, engine_needs=()):
+    def world(self, hip_needs="-lz", register_needs=None, with_register=True, engine_needs=(), with_rpath=True):
         rocm = self.t / "rocm"
-        (rocm / "lib").mkdir(parents=True)
+        (rocm / "lib").mkdir(parents=True, exist_ok=True)
+        (rocm / ".info").mkdir(parents=True, exist_ok=True)
+        (rocm / ".info/version").write_text("10.2.0\n")
         extra = self.t / "extra"
-        extra.mkdir()
+        extra.mkdir(exist_ok=True)
         # a stand-in for libamdhip64: needs a system library, and (optionally) another ROCm library
         flags = ["-shared", "-fPIC", "-Wl,-soname,libamdhip64.so.7", hip_needs]
         if with_register:
@@ -90,8 +103,9 @@ class LibraryListTest(Fixture):
         hip = rocm / "lib/libamdhip64.so.7"
         self.cc(hip, "int hip_f(void){return 2;}", *flags)
         binary = self.t / "engine"
+        rpath_flags = [f"-Wl,-rpath,{rocm / 'lib'}"] if with_rpath else []
         self.cc(binary, "int hip_f(void); int main(void){return hip_f()>9;}", f"-L{rocm / 'lib'}", f"-l:{hip.name}",
-                "-lm", f"-Wl,-rpath,{rocm / 'lib'}", *(["-Wl,--no-as-needed", *engine_needs] if engine_needs else []))
+                "-lm", *rpath_flags, *(["-Wl,--no-as-needed", *engine_needs] if engine_needs else []))
         return binary, rocm
 
     def needs(self, binary, rocm, *more):
@@ -185,32 +199,165 @@ class LibraryListTest(Fixture):
         self.assertEqual(r.returncode, 2)
         self.assertIn("ELF", r.stderr)
 
-    def test_release_writes_three_files_that_agree(self):
-        binary, rocm = self.world()
+    def test_release_writes_two_files_that_agree(self):
+        binary, rocm = self.world(with_rpath=False)
         out = self.t / "dist"
-        r = self.tool(*self.release_args(binary, out, "--rocm-path", str(rocm)))
+        args = self.release_args(binary, out, "--rocm-path", str(rocm))
+        plugin = self.t / "qwen4.so"
+        self.cc(plugin, "int q(void){return 0;}", "-shared", "-fPIC")
+        self.stamp(plugin, commit=COMMIT, dirty=0, kind="plugin")
+        args[args.index("--qwen4-plugin") + 1] = str(plugin)
+        dsv41_plugin = self.t / "deepseekv41.so"
+        self.cc(dsv41_plugin, "int dsv41(void){return 41;}", "-shared", "-fPIC")
+        self.stamp(dsv41_plugin, commit=COMMIT, dirty=0, kind="plugin")
+        args[args.index("--deepseekv41-plugin") + 1] = str(dsv41_plugin)
+        nemo_plugin = self.t / "nemochonk.so"
+        self.cc(nemo_plugin, "int nemo(void){return 5;}", "-shared", "-fPIC")
+        self.stamp(nemo_plugin, commit=COMMIT, dirty=0, kind="plugin")
+        args[args.index("--nemochonk-plugin") + 1] = str(nemo_plugin)
+        muse_plugin = self.t / "muse_glimmer.so"
+        self.cc(muse_plugin, "int muse(void){return 7;}", "-shared", "-fPIC")
+        self.stamp(muse_plugin, commit=COMMIT, dirty=0, kind="plugin")
+        args[args.index("--muse_glimmer-plugin") + 1] = str(muse_plugin)
+        r = self.tool(*args)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(sorted(p.name for p in out.iterdir()), sorted(["SHA256SUMS", f"{STEM}.gz", f"{STEM}.needs"]))
-        sums = dict(reversed(line.split("  ", 1)) for line in (out / "SHA256SUMS").read_text().splitlines())
-        self.assertEqual(sums[f"{STEM}.gz"], sha256_file(out / f"{STEM}.gz"))
-        self.assertEqual(sums[f"{STEM}.needs"], sha256_file(out / f"{STEM}.needs"))
-        self.assertEqual(len(sums), 2)
-        manifest = dict(line.split(" ", 1) for line in (out / f"{STEM}.needs").read_text().splitlines() if not line.startswith(("need ", "rocm_external ")))
-        self.assertEqual(manifest["tag"], TAG)
-        self.assertEqual(manifest["commit"], COMMIT)
-        self.assertEqual(manifest["arch"], "gfx1151")
-        self.assertEqual(manifest["format"], "1")
-        self.assertEqual(manifest["binary_sha256"], sha256_file(binary))
-        self.assertEqual(hashlib.sha256(gzip.decompress((out / f"{STEM}.gz").read_bytes())).hexdigest(), manifest["binary_sha256"])
-        lines = (out / f"{STEM}.needs").read_text().splitlines()
-        needs = [line.split(" ", 1)[1] for line in lines if line.startswith("need ")]
-        self.assertEqual(needs, [])  # install.sh requires only these
-        info = sorted(line.split(" ", 1)[1] for line in lines if line.startswith("rocm_external "))
-        self.assertEqual(info, ["libz.so.1", "libzstd.so.1"])  # information: the build host ROCm needs them, the target ROCm may not
-        self.assertTrue(sh(["sha256sum", "-c", "SHA256SUMS"], cwd=out).returncode == 0)
+        self.assertEqual({p.name for p in out.iterdir()}, {"SHA256SUMS", ASSET})
+        self.assertEqual((out / "SHA256SUMS").read_text(), f"{sha256_file(out / ASSET)}  {ASSET}\n")
+        self.assertEqual(sh(["sha256sum", "-c", "SHA256SUMS"], cwd=out).returncode, 0)
+        self.assertEqual((out / ASSET).read_bytes()[4:8], bytes(4))
+        names = {"crucible", *(f"libcrucible_{family}.so" for family in FAMILIES)}
+        with tarfile.open(out / ASSET) as tar:
+            self.assertEqual(tar.getnames(), sorted(names | {"manifest.json"}))
+            for item in tar:
+                self.assertTrue(item.isfile())
+                self.assertEqual((item.uid, item.gid, item.mtime, item.uname, item.gname), (0, 0, 0, "", ""))
+            manifest = json.load(tar.extractfile("manifest.json"))
+            self.assertEqual(set(manifest["members"]), names)
+            distinct = {"libcrucible_qwen4.so": plugin, "libcrucible_deepseekv41.so": dsv41_plugin,
+                        "libcrucible_nemochonk.so": nemo_plugin, "libcrucible_muse_glimmer.so": muse_plugin}
+            for name in names:
+                expected = distinct.get(name, binary)
+                self.assertEqual(tar.extractfile(name).read(), expected.read_bytes())
+                self.assertEqual(manifest["members"][name], {"sha256": sha256_file(expected), "size": expected.stat().st_size})
+        self.assertEqual((manifest["tag"], manifest["commit"], manifest["schema_version"]), (TAG, COMMIT, 2))
+        self.assertEqual((manifest["arch"], manifest["rocm_series"]), ("gfx1151", "10.2"))
+        self.assertEqual(manifest["build_info"]["commit"], COMMIT)
+        self.assertEqual(manifest["glibc_floor"], release_engine.version_floors(binary)["glibc_min"])
+        self.assertIn("glibcxx_floor", manifest)
+        self.assertEqual(manifest["needs_extra"], [])
+        self.assertEqual(manifest["rocm_needs"], ["libz.so.1", "libzstd.so.1"])
+
+    def test_release_refuses_dirty_missing_or_wrong_build_info_on_any_plugin_or_server(self):
+        binary, rocm = self.world(with_rpath=False)
+        plugin = self.t / "qwen4_checked.so"
+        self.cc(plugin, "int q(void){return 0;}", "-shared", "-fPIC")
+        args = self.release_args(binary, self.t / "dist_missing_qwen4", "--rocm-path", str(rocm))
+        args[args.index("--qwen4-plugin") + 1] = str(plugin)
+        # Missing qwen4 build-info must fail.
+        r = self.tool(*args)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("build-info", r.stderr)
+        # Dirty qwen4 build-info must fail.
+        self.stamp(plugin, commit=COMMIT, dirty=1, kind="plugin")
+        r = self.tool(*args)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("local changes", r.stderr)
+        # Clean qwen4 passes plugin check, then missing server build-info must fail.
+        self.stamp(plugin, commit=COMMIT, dirty=0, kind="plugin")
+        server = self.t / "server_checked"
+        shutil.copy2(binary, server)
+        args[args.index("--server-binary") + 1] = str(server)
+        r = self.tool(*args)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("build-info", r.stderr)
+        # Clean server stamp allows release to succeed.
+        self.stamp(server, commit=COMMIT, dirty=0, kind="server")
+        r = self.tool(*args)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_release_fails_closed_on_missing_rocm_version_and_supports_core_fallback(self):
+        binary, rocm = self.world(with_rpath=False)
+        (rocm / ".info/version").unlink()
+        # Missing .info/version must fail closed.
+        r = self.tool(*self.release_args(binary, self.t / "dist_no_rocm_ver", "--rocm-path", str(rocm)))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("ROCm", r.stderr)
+        # core-10.2/.info/version fallback with wrong version must fail.
+        core_info = rocm / "core-10.2/.info"
+        core_info.mkdir(parents=True)
+        (core_info / "version").write_text("7.2.0\n")
+        r = self.tool(*self.release_args(binary, self.t / "dist_bad_core_ver", "--rocm-path", str(rocm)))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("7.2.0", r.stderr)
+        # core-10.2/.info/version fallback with 10.2.0 passes.
+        (core_info / "version").write_text("10.2.0\n")
+        r = self.tool(*self.release_args(binary, self.t / "dist_ok_core_ver", "--rocm-path", str(rocm)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_needs_prefers_matching_core_rocm_series_over_older_core_dir(self):
+        rocm = self.t / "rocm_multi"
+        old_lib = rocm / "core-10.1/lib"
+        new_lib = rocm / "core-10.2/lib"
+        old_lib.mkdir(parents=True)
+        new_lib.mkdir(parents=True)
+        old_hip = old_lib / "libamdhip64.so.7"
+        new_hip = new_lib / "libamdhip64.so.7"
+        self.cc(old_hip, "int hip_f(void){return 1;}", "-shared", "-fPIC", "-Wl,-soname,libamdhip64.so.7", "-lz")
+        self.cc(new_hip, "int hip_f(void){return 2;}", "-shared", "-fPIC", "-Wl,-soname,libamdhip64.so.7", "-lzstd")
+        binary = self.t / "engine_multi_core"
+        self.cc(binary, "int hip_f(void); int main(void){return hip_f()>9;}", f"-L{new_lib}", f"-l:{new_hip.name}", "-lm")
+        r, data = self.needs(binary, rocm)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(data["rocm_external"], ["libzstd.so.1"])
+        self.assertNotIn("libz.so.1", data["rocm_external"])
+
+    def test_release_refuses_rpath_needs_extra_and_elf_ceiling_violations(self):
+        # 1. Embedded RPATH must be refused during release.
+        binary_rpath, rocm = self.world(with_rpath=True)
+        r = self.tool(*self.release_args(binary_rpath, self.t / "dist_rpath", "--rocm-path", str(rocm)))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertRegex(r.stderr, r"RPATH|RUNPATH")
+        # 2. Non-empty needs_extra must be refused during release.
+        binary, rocm2 = self.world(with_rpath=False)
+        extra_plugin = self.t / "extra_z.so"
+        self.cc(extra_plugin, "int z(void){return 0;}", "-shared", "-fPIC", "-lz")
+        self.stamp(extra_plugin, commit=COMMIT, dirty=0, kind="plugin")
+        args = self.release_args(binary, self.t / "dist_extra", "--rocm-path", str(rocm2))
+        args[args.index("--qwen4-plugin") + 1] = str(extra_plugin)
+        r = self.tool(*args)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("libz.so.1", r.stderr)
+        # 3. Direct ceiling check for glibc > 2.36, GLIBC_PRIVATE, GLIBC_3.0, GLIBCXX > 3.4.30, CXXABI > 1.3.13.
+        release_engine.check_elf_ceilings(
+            "ok.so",
+            {"glibc_min": "2.36", "glibcxx_min": "3.4.30", "cxxabi_min": "1.3.13", "forbidden_glibc": []},
+        )
+        for bad in (
+            {"glibc_min": "2.37", "glibcxx_min": "3.4.30", "cxxabi_min": "1.3.13", "forbidden_glibc": []},
+            {"glibc_min": "2.34", "glibcxx_min": "3.4.31", "cxxabi_min": "1.3.13", "forbidden_glibc": []},
+            {"glibc_min": "2.34", "glibcxx_min": "3.4.30", "cxxabi_min": "1.3.14", "forbidden_glibc": []},
+            {"glibc_min": "2.34", "glibcxx_min": "", "cxxabi_min": "", "forbidden_glibc": ["GLIBC_PRIVATE"]},
+            {"glibc_min": "2.34", "glibcxx_min": "", "cxxabi_min": "", "forbidden_glibc": ["GLIBC_3.0"]},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(release_engine.Refusal):
+                    release_engine.check_elf_ceilings("bad.so", bad)
+
+    def test_release_requires_every_plugin_argument(self):
+        binary, rocm = self.world()
+        for family in FAMILIES:
+            with self.subTest(family=family):
+                args = self.release_args(binary, self.t / "dist", "--rocm-path", str(rocm))
+                flag = f"--{family}-plugin"
+                idx = args.index(flag)
+                del args[idx:idx + 2]
+                r = self.tool(*args)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn(flag, r.stderr)
+                self.assertFalse((self.t / "dist").exists())
 
     def test_release_is_reproducible(self):
-        binary, rocm = self.world()
+        binary, rocm = self.world(with_rpath=False)
         a, b = self.t / "a", self.t / "b"
         for d in (a, b):
             self.assertEqual(self.tool(*self.release_args(binary, d, "--rocm-path", str(rocm))).returncode, 0)
@@ -236,7 +383,7 @@ class LibraryListTest(Fixture):
         return proc, sys_dir, shims
 
     def test_the_release_files_install_with_install_sh(self):
-        binary, rocm = self.world()
+        binary, rocm = self.world(with_rpath=False)
         out = self.t / "dist"
         self.assertEqual(self.tool(*self.release_args(binary, out, "--rocm-path", str(rocm))).returncode, 0)
         src = self.t / "src"
@@ -253,9 +400,7 @@ class LibraryListTest(Fixture):
         commit = sh([git, "-C", str(src), "rev-parse", "HEAD"], env=env).stdout.strip()
         # the manifest names the real commit of the test repo
         out2 = self.t / "dist2"
-        args = self.release_args(binary, out2, "--rocm-path", str(rocm))
-        args[args.index("--commit") + 1] = commit
-        self.stamp(binary, commit=commit)
+        args = self.release_args(binary, out2, "--rocm-path", str(rocm), commit=commit)
         self.assertEqual(self.tool(*args).returncode, 0)
         home = self.t / "home"
         home.mkdir()
@@ -263,12 +408,15 @@ class LibraryListTest(Fixture):
         tty.write_text("")
         proc, sys_dir, shims = self.strix_machine()
         r = sh(["bash", str(ROOT / "install.sh"), "--yes"], stdin=subprocess.DEVNULL, start_new_session=True, env={
-            "HOME": str(home), "PATH": f"{shims}:{os.environ['PATH']}", "CRUCIBLE_RELEASE_BASE": f"file://{out2}",
+            "HOME": str(home), "TMPDIR": str(self.t), "PATH": f"{shims}:{os.environ['PATH']}",
+            "CRUCIBLE_RELEASE_BASE": f"file://{out2}",
             "CRUCIBLE_REPO_URL": f"file://{src}", "CRUCIBLE_TAG": TAG, "CRUCIBLE_DIR": str(home / "c"),
             "CRUCIBLE_TTY": str(tty), "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
             "CRUCIBLE_PROC": str(proc), "CRUCIBLE_SYS": str(sys_dir)})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(sha256_file(home / "c/build/engine/crucible"), sha256_file(binary))
+        self.assertEqual(sha256_file(home / "c/build/crucible"), sha256_file(binary))
+        for family in FAMILIES:
+            self.assertEqual(sha256_file(home / f"c/build/lib/libcrucible_{family}.so"), sha256_file(binary))
         self.assertIn("Libraries: all", r.stdout)
 
 
@@ -280,7 +428,7 @@ REAL_LIBDIR = os.environ.get("CRUCIBLE_TEST_LIBDIR")
 @unittest.skipUnless(REAL_ENGINE and REAL_ROCM and Path(REAL_ENGINE).is_file() and READELF,
                      "set CRUCIBLE_TEST_ENGINE and CRUCIBLE_TEST_ROCM (and CRUCIBLE_TEST_LIBDIR) to check a real engine build")
 class RealEngineTest(Fixture):
-    """The soname check on a real engine build: fmt 12 must be in the list, so install.sh checks it on the target."""
+    """Distinguish the bundled SDK dependencies from the host libraries of a system ROCm build."""
 
     def test_real_engine_lists_the_libraries_that_are_not_rocm(self):
         args = ["needs", "--binary", REAL_ENGINE, "--rocm-path", REAL_ROCM, "--json"]
@@ -292,8 +440,16 @@ class RealEngineTest(Fixture):
             return
         self.assertEqual(r.returncode, 0, r.stderr)
         data = json.loads(r.stdout)
-        self.assertIn("libfmt.so.12", data["rocm_external"])  # ROCm of the build host needs it; install.sh does not require it
-        self.assertIn("libnuma.so.1", data["rocm_external"])
+        # The ROCm 10.2 wheel uses namespaced libraries instead of the host's fmt and NUMA packages.
+        if (Path(REAL_ROCM) / "lib/rocm_sysdeps/lib/librocm_sysdeps_numa.so.1").is_file():
+            pin = json.loads((ROOT / "tools/crucible_cli/runtime-pin.json").read_text())
+            bundled = {Path(m["to"]).name for m in pin["members"] if m["to"].startswith("lib/rocm_sysdeps/lib/")}
+            self.assertIn("librocm_sysdeps_numa.so.1", bundled)
+            self.assertEqual({name for name in data["rocm"] if name.startswith("librocm_sysdeps_")}, bundled)
+            self.assertEqual(data["rocm_external"], [])
+        else:
+            self.assertIn("libfmt.so.12", data["rocm_external"])
+            self.assertIn("libnuma.so.1", data["rocm_external"])
         self.assertNotIn("libfmt.so.12", data["external"])
         for rocm_lib in ("libamdhip64.so.7", "libhsa-runtime64.so.1"):
             self.assertIn(rocm_lib, data["rocm"])
@@ -327,7 +483,7 @@ class BuildInfoTest(Fixture):
 
     def test_a_binary_that_changed_after_the_build_is_refused(self):
         args = self.release_args(self.binary, self.t / "dist")
-        self.binary.write_bytes(b"\x7fELF-other")
+        self.binary.write_bytes(b"\x7fELF-other" + COMMIT.encode())
         r = self.tool(*args)
         self.assertEqual(r.returncode, 2)
         self.assertIn("does not match the binary", r.stderr)
@@ -338,6 +494,17 @@ class BuildInfoTest(Fixture):
         r = self.tool(*args)
         self.assertEqual(r.returncode, 2)
         self.assertIn("another commit", r.stderr)
+
+    def test_a_server_without_its_commit_is_refused(self):
+        args = self.release_args(self.binary, self.t / "dist")
+        server = self.t / "server"
+        for data in (b"\x7fELF-not-real", b"\x7fELF-not-real" + b"b" * 40):
+            server.write_bytes(data)
+            args[args.index("--server-binary") + 1] = str(server)
+            r = self.tool(*args)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("CRUCIBLE_GIT_SHA", r.stderr)
+            self.assertFalse((self.t / "dist").exists())
 
     def test_a_build_of_a_dirty_tree_is_refused(self):
         args = self.release_args(self.binary, self.t / "dist")
@@ -395,6 +562,34 @@ class StampTest(Fixture):
 
     def info(self):
         return dict(line.split(" ", 1) for line in Path(str(self.binary) + ".build-info").read_text().splitlines())
+
+    def test_release_accepts_a_clean_plugin_stamp_without_make_linker_flags(self):
+        plugin = self.repo / "libcrucible_flashnext.so"
+        info = Path(str(plugin) + ".build-info")
+        for phase in ("begin", "end"):
+            if phase == "end":
+                plugin.write_bytes(b"plugin")
+            result = self.tool("stamp", phase, "--plugin", str(plugin), "--repo", str(self.repo))
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(release_engine.check_build_info(plugin, info, self.head)["binary_sha256"], sha256_file(plugin))
+        plugin.write_bytes(b"changed")
+        with self.assertRaises(release_engine.Refusal):
+            release_engine.check_build_info(plugin, info, self.head)
+
+    def test_stamp_server_cli_writes_kind_server_and_passes_check_build_info(self):
+        server = self.repo / "crucible"
+        info = Path(str(server) + ".build-info")
+        r_begin = self.tool("stamp", "begin", "--server", str(server), "--repo", str(self.repo))
+        self.assertEqual(r_begin.returncode, 0, r_begin.stderr)
+        server.write_bytes(b"server-binary")
+        r_end = self.tool("stamp", "end", "--server", str(server), "--repo", str(self.repo))
+        self.assertEqual(r_end.returncode, 0, r_end.stderr)
+        parsed = dict(line.split(" ", 1) for line in info.read_text().splitlines())
+        self.assertEqual(parsed, {"commit": self.head, "dirty": "0", "binary_sha256": sha256_file(server), "kind": "server"})
+        self.assertEqual(release_engine.check_build_info(server, info, self.head)["binary_sha256"], sha256_file(server))
+        server.write_bytes(b"tampered")
+        with self.assertRaises(release_engine.Refusal):
+            release_engine.check_build_info(server, info, self.head)
 
     def test_end_writes_commit_clean_and_the_hash_of_the_binary(self):
         self.assertEqual(self.stamp("begin").returncode, 0)
@@ -534,6 +729,13 @@ class PinTest(Fixture):
         self.assertEqual(r.returncode, 2)
         self.assertTrue((out / "keep").exists())
 
+    def test_compat_series_option_is_removed(self):
+        eng = self.make_elf()
+        for bad in ("7.2", "10.2", "../7.2", "rocm7.2", ""):
+            r = self.tool(*self.release_args(eng, self.t / f"bad-{abs(hash(bad))}"), "--compat-series", bad)
+            self.assertEqual(r.returncode, 2, (bad, r.stderr))
+            self.assertIn("--compat-series", r.stderr)
+
 
 class EngineReleaseRecordTest(unittest.TestCase):
     def setUp(self):
@@ -578,6 +780,72 @@ class EngineReleaseRecordTest(unittest.TestCase):
         self.engine.unlink()
         self.engine.symlink_to(real)
         self.assertIsNone(release.engine_release(self.repo))
+
+    def _write_four_plugin_format2(self, bundle_text=None):
+        self.engine.unlink()
+        (self.repo / "build/lib").mkdir(parents=True, exist_ok=True)
+        cli_dir = self.repo / "tools/crucible_cli"
+        cli_dir.mkdir(parents=True, exist_ok=True)
+        four_families = ("flashnext", "glm5next", "inkling2", "qwen4")
+        if bundle_text is None:
+            bundle_text = (
+                'ARCH = "gfx1151"\n'
+                'ROCM_SERIES = "10.2"\n'
+                f"FAMILIES = {four_families!r}\n"
+            )
+        (cli_dir / "bundle.py").write_text(bundle_text)
+        members = {}
+        srv = self.repo / "build/crucible"
+        srv.write_bytes(b"server-v4425")
+        members["crucible"] = {"size": srv.stat().st_size, "sha256": hashlib.sha256(srv.read_bytes()).hexdigest()}
+        for family in four_families:
+            name = f"libcrucible_{family}.so"
+            p = self.repo / "build/lib" / name
+            data = f"plugin-{family}".encode()
+            p.write_bytes(data)
+            members[name] = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        rec = {
+            "schema_version": 2,
+            "format": 2,
+            "tag": "v0.44.25",
+            "commit": "c" * 40,
+            "arch": "gfx1151",
+            "rocm_series": "10.2",
+            "asset": "crucible-v0.44.25-linux-x86_64-gfx1151.tar.gz",
+            "glibc_floor": "",
+            "glibcxx_floor": "",
+            "needs_extra": [],
+            "rocm_needs": ["libamdhip64.so.7"],
+            "build_info": {
+                "commit": "c" * 40,
+                "dirty": "0",
+                "binary_sha256": members["libcrucible_flashnext.so"]["sha256"],
+            },
+            "members": members,
+        }
+        self.write(rec)
+
+    def test_prior_four_plugin_format2_requires_opt_in_and_checks_hashes(self):
+        self._write_four_plugin_format2()
+        self.assertIsNone(release.engine_release(self.repo))
+        info = release.engine_release(self.repo, allow_prior_bundle=True)
+        self.assertIsNotNone(info)
+        self.assertEqual(info["tag"], "v0.44.25")
+        (self.repo / "build/crucible").write_bytes(b"locally-rebuilt")
+        self.assertIsNone(release.engine_release(self.repo, allow_prior_bundle=True))
+
+    def test_prior_format2_refuses_symlink_and_unsafe_family_names(self):
+        self._write_four_plugin_format2()
+        bundle_path = self.repo / "tools/crucible_cli/bundle.py"
+        real_bundle = self.repo / "real_bundle.py"
+        bundle_path.rename(real_bundle)
+        bundle_path.symlink_to(real_bundle)
+        self.assertIsNone(release.engine_release(self.repo, allow_prior_bundle=True))
+        bundle_path.unlink()
+        bundle_path.write_text('ARCH = "gfx1151"\nROCM_SERIES = "10.2"\nFAMILIES = ("../evil",)\n')
+        self.assertIsNone(release.engine_release(self.repo, allow_prior_bundle=True))
+        bundle_path.write_text('ARCH = "gfx1151"\nROCM_SERIES = "10.2"\nFAMILIES = ([],)\n')
+        self.assertIsNone(release.engine_release(self.repo, allow_prior_bundle=True))
 
 
 if __name__ == "__main__":

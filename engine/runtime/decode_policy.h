@@ -8,7 +8,11 @@ namespace crucible {
 inline constexpr int kDefaultSpecDepth = 7;
 inline constexpr float kDefaultDraftQ = 0.3f;
 inline constexpr const char* kDefaultDraftHead = "64k";
-inline constexpr int kDefaultMtpPrefix = 256;
+#ifdef QWEN4_MODEL_TARGET
+inline constexpr int kDefaultMtpPrefix = 0;
+#else
+inline constexpr int kDefaultMtpPrefix = 4096;
+#endif
 // Prompt lookup (batched serve): copy up to `lookup` history tokens after the longest suffix match of at least
 // `lookup_min` tokens. Verification commits only target tokens, so the output does not depend on it.
 inline constexpr int kDefaultLookup = 0;
@@ -22,8 +26,12 @@ struct DecodePolicy {
   int draft_adapt = -1;  // -1 selects the built-in head's automatic adaptive policy.
   int lookup = kDefaultLookup;
   int lookup_min = kDefaultLookupMin;
-  // 1: batched serve sizes each draft chain by expected tokens per ms (draft_value.h) instead of draft_q.
+  // 1: size each draft chain by expected tokens per ms (draft_value.h) instead of draft_q.
+#ifdef QWEN4_MODEL_TARGET
+  int draft_value = 1;
+#else
   int draft_value = 0;
+#endif
 };
 
 inline void CheckDecodePolicy(const DecodePolicy& policy) {

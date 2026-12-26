@@ -1,5 +1,7 @@
 // The real cache and snapshot code must preserve pinned compact rings at every wrap boundary.
+#include "../engine/gfx1151/limits.h"
 #include "../engine/model/flashnext/geometry.h"
+#include "../engine/runtime/draft_policy.h"
 #include "../engine/model/flashnext/fixed_state.h"
 #include "../engine/runtime/retained_prefix.h"
 #include "../engine/runtime/bounds.h"
@@ -47,6 +49,7 @@ int hipHostFree(void* pointer) {
 // Save fences the default stream since 070d45e; the stub copies synchronously.
 int hipStreamSynchronize(int stream) { assert(stream == 0); return 0; }
 #define HIP_OK(expression) assert((expression) == 0)
+#define HIP_OK_CLEANUP(x) HIP_OK(x)  // the destructor form (engine/gfx1151/common.h)
 struct QsaCache { __half* k; __half* v; float* ik_raw; float* ik_pool; int raw_slots = 0; };
 struct CacheValues {
   std::vector<__half> k, v;
@@ -91,6 +94,9 @@ struct Engine {
   std::vector<std::unique_ptr<SequenceState>> sequences_;
   std::vector<float> logits = std::vector<float>(kVocab);
   float* logits_ = logits.data();
+  OverlapLogitsState overlap_logits_;
+  struct { bool active = false; } head_screen_ws_;
+  const void* head_screen_plan_ = nullptr;
   bool fail_mtp = false;
   void EnsureMtpCache(SequenceState& state, int position) {
     if (fail_mtp || position != 0) throw std::runtime_error("MTP allocation failed");

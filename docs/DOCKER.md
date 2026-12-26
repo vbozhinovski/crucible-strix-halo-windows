@@ -3,6 +3,59 @@
 The [Dockerfile](../Dockerfile) builds the engine for gfx1151 from a pinned release tag and installs the HTTP server.
 The image holds no model. Mount an EXL3 pack as a volume.
 
+## Prebuilt image from GHCR
+
+Pull a prebuilt runtime image for gfx1151 from GitHub Container Registry instead of building from source:
+
+```sh
+podman pull ghcr.io/jaedync/crucible-strix-halo:v0.59.0
+```
+
+[Dockerfile.ghcr](../Dockerfile.ghcr) packages the verified release archive (`crucible` and all eight gfx1151 plugins) on `ubuntu:24.04` with `amdrocm-runtime10.2` (ROCm 10.2).
+The image holds no model weights.
+Mount a local model folder at `/models` as read-only (`:ro`).
+The GitHub Actions workflow publishes `ghcr.io/jaedync/crucible-strix-halo:<tag>` for each release tag.
+It also updates `ghcr.io/jaedync/crucible-strix-halo:latest` for the newest non-prerelease release.
+
+### Rootless Podman
+
+```sh
+podman run --rm --name crucible \
+  --device /dev/kfd --device /dev/dri \
+  --group-add keep-groups \
+  --ipc=host --ulimit memlock=-1:-1 \
+  --security-opt seccomp=unconfined \
+  -v "$CKPT":/models:ro \
+  -p 127.0.0.1:8790:8790 \
+  ghcr.io/jaedync/crucible-strix-halo:v0.59.0 \
+  /models --host 0.0.0.0 --port 8790 --ctx 262144
+```
+
+### Docker
+
+```sh
+docker run --rm --name crucible \
+  --device /dev/kfd --device /dev/dri \
+  --group-add "$(getent group video | cut -d: -f3)" \
+  --group-add "$(getent group render | cut -d: -f3)" \
+  --ipc=host --ulimit memlock=-1:-1 \
+  --security-opt seccomp=unconfined \
+  -v "$CKPT":/models:ro \
+  -p 127.0.0.1:8790:8790 \
+  ghcr.io/jaedync/crucible-strix-halo:v0.59.0 \
+  /models --host 0.0.0.0 --port 8790 --ctx 262144
+```
+
+### User, group, and GPU device permissions
+
+- The image sets no `USER` instruction, matching [Dockerfile](../Dockerfile).
+- With rootless Podman, container UID 0 maps to your host user. Pass `--group-add keep-groups` to carry your host `video` and `render` groups to `/dev/kfd` and `/dev/dri`.
+- Omit `--user` with rootless Podman so mounted model folders and `--api-key-file` keep your host user ownership.
+- With Docker, pass numeric `--group-add` IDs for the host `video` and `render` groups.
+- Add `--user "$(id -u):$(id -g)"` with Docker to run as your non-root host user.
+- All files under `/opt/crucible` are world-readable, and the binary and plugins are world-executable. Non-root runs need no write access to `/opt/crucible`.
+- For the Flash-Next speed-table options, see [Run](#run). Replace `crucible:v0.59.0` with `ghcr.io/jaedync/crucible-strix-halo:v0.59.0`.
+
 ## Tested setup
 
 | Item | Version |
@@ -10,34 +63,57 @@ The image holds no model. Mount an EXL3 pack as a volume.
 | Machine | Framework Desktop, Ryzen AI Max+ 395, Radeon 8060S (gfx1151), 128 GB |
 | Host | Ubuntu 26.04.1 LTS, kernel 7.0.0-42-generic, in-tree amdgpu driver |
 | Host ROCm | None. ROCm is only in the image. |
-| Image ROCm | 7.2.4 (`rocm/dev-ubuntu-24.04:7.2.4`) |
+| Image ROCm | 10.2 (build: `rocm/dev-ubuntu-24.04:10.2.0-full`, run: `ubuntu:24.04` with `amdrocm-runtime`) |
 | Docker | 29.1.3 |
 | Crucible | v0.32.0, pack 4.05bpw_h6_ng6 |
 
-Other kernels and ROCm versions are not tested.
+Verified on the host, kernel, and ROCm versions listed above.
 
 ## Build
 
 ```sh
-docker build -t crucible:v0.42.12 .
+docker build -t crucible:v0.59.0 .
 ```
 
-The build needs no GPU. It clones the tag in `CRUCIBLE_VERSION` and builds two engines for gfx1151: the Flash-Next
-engine with `make engine`, and the [Qwen4](QWEN4.md) engine with the CMake/Ninja modular build, matching the release
-binary. The server selects the engine from the `config.json` of the mounted model.
+The Docker build uses the tag in `CRUCIBLE_VERSION`. You can build the image on a CPU.
+The runtime image contains native C++/HIP and Rust code: the `crucible` server and eight gfx1151 plugins.
+CMake and Ninja build the plugins:
+
+- Flash-Next: `libcrucible_flashnext.so`
+- [Qwen4](QWEN4.md): `libcrucible_qwen4.so`
+- [GLM-5.3-Flash](GLM5.md): `libcrucible_glm5next.so`
+- Inkling-2-Mini: `libcrucible_inkling2.so`
+- [DeepSeek-V4.1-Flash](DEEPSEEK_V41_DESIGN.md): `libcrucible_deepseekv41.so`
+- [NemoChonk-Nano-95B-A7B](NEMOCHONK_DESIGN.md): `libcrucible_nemochonk.so`
+- Muse-Glimmer-1.5-30B: `libcrucible_muse_glimmer.so`
+- [Hy4.1-flash](HY4_FLASH_DESIGN.md): `libcrucible_hy4flash.so`
+
+The server uses `config.json` (or `params.json` for NemoChonk) from the mounted model to select the plugin.
+
 These build arguments change the defaults:
 
 | Argument | Default | Content |
 |---|---|---|
-| `CRUCIBLE_VERSION` | `v0.42.12` | The release tag to build |
+| `CRUCIBLE_VERSION` | `v0.59.0` | The release tag to build |
 | `BUILD_JOBS` | `1` | Parallel HIP compiles. Each compile needs some GB of RAM. |
-| `ROCM_IMAGE` | `docker.io/rocm/dev-ubuntu-24.04:7.2.4` | The base image of the build and the run |
+| `ROCM_IMAGE` | `docker.io/rocm/dev-ubuntu-24.04:10.2.0-full` | The base image of the engine build; its AMD apt repository also serves the runtime stage |
+| `RUNTIME_IMAGE` | `docker.io/library/ubuntu:24.04` | The base image of the run, plus only the HIP runtime (`amdrocm-runtime`) |
 
-Example: `docker build --build-arg BUILD_JOBS=2 -t crucible:v0.42.12 .`
+Example: `docker build --build-arg BUILD_JOBS=2 -t crucible:v0.59.0 .`
 
 ## Model
 
-Download a pack as in [step 5 of the setup guide](QUICKSTART.md#step-5-download-the-405-pack). Read the model license note first.
+Read the [model license note](THIRD_PARTY.md#model-weights) first.
+Download a self-contained pack directory into `$CKPT` (for example, the 4.05 bpw Flash-Next pack, ~107 GB):
+
+```sh
+PACK=4.05bpw_h6_ng6
+CKPT="$PWD/models/Qwen3.8-Flash-Next-exl3-$PACK"
+hf download turboderp/Qwen3.8-Flash-Next-exl3 --revision "$PACK" --local-dir "$CKPT"
+```
+
+Do not bind-mount a single `snapshots/<commit>` folder from `~/.cache/huggingface/hub` alone, because Hugging Face cache snapshots use relative symlinks (`../../blobs/...`) that break outside the repo cache directory.
+For other models and packs, see [Choose a model](QUICKSTART.md#choose-a-model) and [Qwen 3.8 Flash Next](models/flash-next.md).
 
 ## Run
 
@@ -55,35 +131,34 @@ docker run --rm --name crucible \
   -e CRUCIBLE_EXACT_RESUME=1 -e CRUCIBLE_TWIN=1 \
   -v "$CKPT":/models/pack:ro \
   -p 127.0.0.1:8790:8790 \
-  crucible:v0.42.12 \
+  crucible:v0.59.0 \
   /models/pack --host 0.0.0.0 --port 8790 --streams 4 --ctx 262144 --prefill 4096 \
   --conversation-cache-mib 9700 --host-reserve-mib 11264 --vision
 ```
 
-- The image runs `python -m server`, not `./crucible start`. The `-e` words and the options after the image name are the ones
+- The image runs `crucible serve`, not `./crucible start`. The `-e` words and the options after the image name are the ones
   that `./crucible start` sets. The service also sets `--default-thinking on` and a state folder; add them if you want them.
   `--clamp-max-tokens` is on by default (`--no-clamp-max-tokens` turns it off).
 - The line is the layout of the speed table: the 4.05 pack, 4 sessions of 262,144 tokens, images on. For less memory, lower `--streams` or `--ctx` and keep the other words.
-- Without `--ctx` and `--conversation-cache-mib`, the server uses the values of this line: a context of 262,144 tokens and a
-  9,700 MiB conversation cache with `--host-reserve-mib 11264`. With `--conversation-cache-mib 0`, the server keeps no
-  conversation state and prefills the whole conversation again on every follow-up turn. It prints a notice at start in that case.
+- The example explicitly sets a 9,700 MiB cache budget. Qwen4 and Flash-Next normally share prefixes in the paged KV pool.
+  Their separate host cache defaults to 0 MiB, or 2,048 MiB with serial execution, fixed short slots or a loop adapter.
 - `CRUCIBLE_DRAFT_HEAD` and `CRUCIBLE_DRAFT_CHAIN` change the drafts only. The verify pass checks every draft, so the tokens do not change.
 - `CRUCIBLE_TWIN=1` (it needs `CRUCIBLE_EXACT_RESUME=1`): when several sessions send the same new prompt, one session prefills it
   and the others copy its state. Each session gets the tokens of the prompt alone.
 - `--device /dev/kfd --device /dev/dri` give the container access to the GPU.
 - `--group-add` adds the numeric IDs of the host groups `video` and `render`. The names in the image can have other IDs.
 - `--security-opt seccomp=unconfined` is the setting that we tested. The ROCm container documentation uses it.
-- With `--vision`, the server writes the pixels of each request to `/dev/shm`: 11.1 MB for each 2560x1440 image. The
+- When vision is active (the default for multimodal checkpoints; disable with `--no-vision`), the server writes the pixels of each request to `/dev/shm`: 11.1 MB for each 2560x1440 image. The
   default 64 MB holds 4 such images and `--shm-size=1g` holds 95; a larger request uses the temp folder of the container.
-- The arguments after the image name go to `python -m server`. The first argument is the pack directory in the container.
+- The arguments after the image name go to `crucible serve`. The first argument is the pack directory in the container.
 - `--host 0.0.0.0` is necessary in the container, because Docker forwards the port to the container address.
 - `-p 127.0.0.1:8790:8790` publishes the port to your own machine only. Keep this form.
 - `--name crucible` gives the container a name for the stop command (see [Stop](#stop)).
 
-Without Docker, run the server from the install folder with `.venv/bin/python -m server`.
-Pass the model folder, `--engine build/engine/crucible`, and the server options to that command, not to the engine.
+Without Docker, run the server from the install folder with `build/crucible serve`.
+Pass the model folder and the server options to that command (add `--engine build/engine/crucible` only for a standalone source build).
 Set `CRUCIBLE_PLE_HOST=1` first to keep the n-gram table on the host.
-Or use the launcher: `./crucible setup --bind 0.0.0.0`.
+Or use the launcher: `./crucible api-key`, then `./crucible setup --bind 0.0.0.0 --api-key`.
 
 ### The key rule in the image
 
@@ -131,7 +206,7 @@ docker run --rm \
   -v ~/.config/crucible/api-key:/run/crucible-api-key:ro \
   --user "$(id -u):$(id -g)" \
   -p 8790:8790 \
-  crucible:v0.42.12 \
+  crucible:v0.59.0 \
   /models/pack --host 0.0.0.0 --port 8790 --ctx 32768 --api-key-file /run/crucible-api-key
 ```
 
@@ -152,8 +227,8 @@ curl -sS http://127.0.0.1:8790/v1/chat/completions -H 'Content-Type: application
 ## Qwen4
 
 The same image serves `Qwen/Qwen4-35B-A3B-FP8` and the Qwen4 EXL3 checkpoint (see [Qwen4](QWEN4.md)). Mount the
-checkpoint directory in place of the pack. The server finds Qwen4 in its `config.json`, runs
-`build/engine/crucible-qwen4` and serves the model ID `qwen4-35b-a3b`. The image sets `CRUCIBLE_PLE_HOST=1`, so the
+checkpoint directory in place of the pack. The server finds Qwen4 in its `config.json`, loads
+`libcrucible_qwen4.so` in-process, and serves the model ID `qwen4-35b-a3b`. The image sets `CRUCIBLE_PLE_HOST=1`, so the
 n-gram table stays on the host.
 
 ```sh
@@ -164,12 +239,12 @@ docker run --rm --name crucible \
   --security-opt seccomp=unconfined \
   -v "$QWEN4_CKPT":/models/qwen4:ro \
   -p 127.0.0.1:8790:8790 \
-  crucible:v0.42.12 \
+  crucible:v0.59.0 \
   /models/qwen4 --host 0.0.0.0 --port 8790 --ctx 262144
 ```
 
-- Without `--ctx`, the server uses 32,768 tokens. The model's native limit is 1,048,576.
-- The Flash-Next options above (`--vision`, the draft words) are for Flash-Next packs.
+- Without `--ctx`, the server defaults to 262,144 tokens (auto-fitted down when UMA memory is tight). The model's native limit is 1,048,576.
+- The draft environment variables above are for Flash-Next packs. Vision is enabled by default on Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, and Mistral 5 Nano. Pass `--no-vision` to disable vision, or pass `--vision` to require it.
 
 ## Stop
 
@@ -182,5 +257,5 @@ docker run --rm --name crucible \
 
 ## Updates
 
-The image sets `CRUCIBLE_NO_UPDATE_CHECK=1`, because a container does not update itself.
-For a new release, build again with a new `CRUCIBLE_VERSION`. `make update` does not apply to the image.
+The image sets `CRUCIBLE_NO_UPDATE_CHECK=1` and `CRUCIBLE_CONTAINER_OPEN_BIND=1`. Both settings suppress startup release checks.
+For a new release, pull the new GHCR tag or build the image again with a new `CRUCIBLE_VERSION`. Host `./crucible update` does not apply inside a container image.

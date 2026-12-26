@@ -5,19 +5,21 @@
 #include <span>
 #include <vector>
 
+#include "dflash_accept.h"
+#include "draft_accept.h"
 #include "draft_policy.h"
 #include "draft_stop.h"
 
 namespace crucible {
 
 template <class EngineT, class OptsT, class ResT, class StepsT, class PublishFn>
-inline void RunGreedyDFlashLookupLoop(EngineT& eng, const OptsT& o, ResT& res, StepsT& st,
+inline int RunGreedyDFlashLookupLoop(EngineT& eng, const OptsT& o, ResT& res, StepsT& st,
                                       LookupIndex& history, int ctx, int spec, int lookup,
                                       int max_dflash_proposals, int dflash_block,
-                                      long& forwards, long& accepted, PublishFn&& publish) {
+                                      long& forwards, long& accepted, PublishFn&& publish, int initial_replay = 0) {
   std::vector<int>& gen = res.gen;
   const int n = o.n;
-  int replay = 0;
+  int replay = initial_replay;
   while (static_cast<int>(gen.size()) < n && !res.stopped) {
     const size_t base = eng.Length();
     const int room = DraftRoom(size_t(n) - gen.size());
@@ -36,7 +38,7 @@ inline void RunGreedyDFlashLookupLoop(EngineT& eng, const OptsT& o, ResT& res, S
     std::vector<int> drafts;
     bool use_lookup = false;
     if (max_lu > 1) {
-      std::vector<int> copied = history.Draft(max_lu);
+      std::vector<int> copied = history.StackedDraft(max_lu);
       if (copied.size() > 1) {
         drafts = std::move(copied);
         use_lookup = true;
@@ -49,10 +51,24 @@ inline void RunGreedyDFlashLookupLoop(EngineT& eng, const OptsT& o, ResT& res, S
       const bool full_head = (o.draft_head == "full");
       const auto props = eng.DFlashDraft(gen.back(), static_cast<int>(base), full_head);
       st.End(StepsT::kMtpFirst, dflash_block);
-      // Cut at the first negative id (NaN drafter row): zero drafts run a plain one-row verify step.
-      int usable = 0;
-      while (usable < static_cast<int>(props.size()) && props[usable] >= 0) ++usable;
-      drafts.assign(props.begin(), props.begin() + std::min(max_df, usable));
+      // Cut at the first negative id (NaN drafter row) and apply calibrated adaptive verify depth
+      // (default kDFlashDefaultDraftQ = 0.15f; explicit --draft-q 0 disables trimming).
+      if constexpr (requires { props.tokens; props.margins; }) {
+        float dq = 0.f, dm = 0.f;
+        if constexpr (requires { o.draft_margin; }) dm = static_cast<float>(o.draft_margin);
+        if constexpr (requires { o.draft_q_set; o.draft_q; })
+          dq = o.draft_q_set ? static_cast<float>(o.draft_q) : (dm > 0.f ? 0.f : kDFlashDefaultDraftQ);
+        else if constexpr (requires { o.draft_q; })
+          dq = static_cast<float>(o.draft_q);
+        const int keep = DFlashAdaptiveProposalCount(
+            props.tokens.data(), props.margins.data(), static_cast<int>(props.tokens.size()), dq, dm);
+        const int kept = std::min(max_df, keep);
+        for (int e = 0; e < kept; ++e) st.Margin(e, props.margins[size_t(e)]);
+        drafts.assign(props.tokens.begin(), props.tokens.begin() + kept);
+      } else {
+        const int usable = DFlashProposalCount(props.data(), static_cast<int>(props.size()));
+        drafts.assign(props.begin(), props.begin() + std::min(max_df, usable));
+      }
     }
     TrimDrafts(drafts, o.stop_ids, room);
     const int depth = static_cast<int>(drafts.size());
@@ -62,8 +78,8 @@ inline void RunGreedyDFlashLookupLoop(EngineT& eng, const OptsT& o, ResT& res, S
     st.Begin();
     const std::vector<int> ys = eng.Forward(rows.data(), depth + 1, replay, 1);
     st.End(StepsT::kVerify, depth + 1);
-    int a = 0;
-    while (a < depth && drafts[a] == ys[a]) ++a;
+    const int a = dflash::Walk(dflash::Linear{drafts}, [&](int row, int) { return ys[row]; },
+                               [](int, bool) { return false; });
     eng.Truncate(base + a + 1);
     if (depth > 0) eng.DFlashCommit(static_cast<int>(base), a + 1, 0);
     const size_t first = gen.size();
@@ -72,13 +88,17 @@ inline void RunGreedyDFlashLookupLoop(EngineT& eng, const OptsT& o, ResT& res, S
     eng.ObserveDraft(ys.data(), a + 1);
     replay = a;
     accepted += a;
-    if (use_lookup) res.lookup_accepted += a;
+    if (use_lookup) {
+      res.lookup_accepted += a;
+      history.ObserveCopy(depth, a);
+    }
     ++forwards;
     st.Accepted(depth, a);
     st.StepDone();
     publish(o, res, first);
   }
   if (!res.stopped) gen.resize(n);
+  return replay;  // Unsettled target rows, not the length of the next proposal.
 }
 
 }  // namespace crucible

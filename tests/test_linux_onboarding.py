@@ -20,7 +20,7 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from crucible_cli_fakes import FakeHttp, FakePrompt, FakeRunner, ModesNo, ROOT, make_repo, wire
+from crucible_cli_fakes import FakeHttp, FakePrompt, FakeRunner, ModesNo, ROOT, add_engine, flash_build, flash_next, make_repo, wire
 
 import make_runtime_pin  # noqa: E402
 from crucible_cli import cli, doctor, hostcheck, kernelparams, rocm, runtime  # noqa: E402
@@ -35,7 +35,7 @@ OS_RELEASES = {
     "silverblue": 'NAME="Fedora Linux"\nPRETTY_NAME="Fedora Linux 42 (Silverblue)"\nID=fedora\nVARIANT_ID=silverblue\nVERSION_ID=42\n',
 }
 
-URL = "https://example.invalid/whl/rocm_sdk_core-10.1.0-py3-none-linux_x86_64.whl"
+URL = "https://example.invalid/whl/rocm_sdk_core-10.2.0-py3-none-linux_x86_64.whl"
 HIP = "_rocm_sdk_core/lib/libamdhip64.so.7"
 WHEEL_FILES = {
     HIP: b"HIPLIB" * 4000,
@@ -44,15 +44,8 @@ WHEEL_FILES = {
 }
 WANT = [(n, n.replace("_rocm_sdk_core/", "", 1)) for n in list(WHEEL_FILES)[:2]]
 LICENSES = [("_rocm_sdk_core/share/doc/rocr/LICENSE.md", "licenses/rocr-LICENSE.md")]
-REL = {
-    "format": 1,
-    "tag": "v0.41.0",
-    "commit": "a" * 40,
-    "engine_sha256": "b" * 64,
-    "arch": "gfx1151",
-    "rocm": "7.2",
-    "asset": "crucible-engine-v0.41.0-gfx1151-rocm7.2-linux-x86_64.gz",
-}
+REL = {"format": 2, "tag": "v0.41.0", "commit": "a" * 40, "arch": "gfx1151", "rocm_series": "10.2",
+       "asset": "crucible-v0.41.0-linux-x86_64-gfx1151.tar.gz"}
 
 
 def _make_wheel():
@@ -100,7 +93,7 @@ class OnboardingBase(unittest.TestCase):
         self.t = Path(self.tmp.name)
         self.repo = make_repo(self.t)
         self.pin = make_runtime_pin.build_pin(
-            make_runtime_pin.BytesSource(WHEEL), URL, rocm="10.1", hip="7.16.26385", want=WANT, licenses=LICENSES
+            make_runtime_pin.BytesSource(WHEEL), URL, rocm="10.2", hip="7.17.26434", want=WANT, licenses=LICENSES
         )
         self.pin_file = self.t / "pin.json"
         self.pin_file.write_text(json.dumps(self.pin))
@@ -119,7 +112,7 @@ class OnboardingBase(unittest.TestCase):
             _set_distro(host, distro, ostree=ostree)
         if max_map_count is not None:
             _set_max_map_count(host, max_map_count)
-        return {r.id: r for r in doctor.run_checks(host, settings_mod.build(self.repo, host))}, host
+        return {r.id: r for r in doctor.run_checks(host, flash_build(self.repo, host))}, host
 
 
 class DistroDetectionTest(OnboardingBase):
@@ -157,8 +150,8 @@ class PrivateRocmSteeringTest(OnboardingBase):
         self.assertIn("--private-runtime yes", r.fix)
         self.assertIn("rocm-runtime", r.fix)
 
-    def test_doctor_steers_unsupported_system_rocm_6x_and_unknown_to_private_runtime(self):
-        for kwargs in (dict(version="6.4.0"), dict(rocm=False, libs=("libamdhip64.so.7.99.1",), hipcc=False)):
+    def test_doctor_steers_unsupported_system_rocm_6x_7x_and_unknown_to_private_runtime(self):
+        for kwargs in (dict(version="6.4.0"), dict(version="7.2.4"), dict(rocm=False, libs=("libamdhip64.so.7.99.1",), hipcc=False)):
             with self.subTest(kwargs=kwargs):
                 res, _ = self.checks(distro="arch", **kwargs)
                 r = res["rocm-version"]
@@ -168,12 +161,12 @@ class PrivateRocmSteeringTest(OnboardingBase):
                 self.assertNotIn("—", r.detail + r.fix)
 
     def test_installed_private_runtime_wins_over_unsupported_system_rocm(self):
-        host = wire(self.t, http=FakeRangeHttp(), version="6.4.0")
-        s = settings_mod.build(self.repo, host)
+        host = wire(self.t, http=FakeRangeHttp(), version="7.2.4")
+        s = flash_build(self.repo, host)
         runtime.install(host, s, self.pin)
         rt = rocm.detect(host, s.work)
-        self.assertEqual((rt.source, rt.version, rt.state), ("private", "10.1", "current"))
-        s2 = settings_mod.build(self.repo, host)
+        self.assertEqual((rt.source, rt.version, rt.state), ("private", "10.2", "current"))
+        s2 = flash_build(self.repo, host)
         self.assertEqual(s2.runtime_lib, s.work / "rocm-runtime/lib")
         res = {r.id: r for r in doctor.run_checks(host, s2)}
         self.assertEqual(res["rocm-version"].status, "pass")
@@ -185,6 +178,7 @@ class PrivateRocmSteeringTest(OnboardingBase):
         self.addCleanup(setattr, doctor, "release_engine", old_rel)
         host = wire(self.t, http=FakeRangeHttp(), prompt=ModesNo(), version="6.4.0", hipcc=False)
         host.is_tty = True
+        add_engine(self.repo)
         code = cli.main(
             [
                 "setup",
@@ -219,9 +213,9 @@ class FiveHostBlockersAcrossDistrosTest(OnboardingBase):
                     self.assertIn("/usr/lib/group", r.fix)
                 # setup stops before download
                 repo = self.fresh_repo(f"repo-grp-{distro}")
-                code = cli.main(["setup", "--yes"], host=host, repo=repo)
+                code = cli.main(["setup", *flash_next(["--yes"], repo, host)], host=host, repo=repo)
                 self.assertEqual(code, 1)
-                self.assertFalse([c for c in host.runner.calls if Path(c[0]).name == "hf"])
+                self.assertFalse(host.runner.pulls)
 
     def test_blocker2_low_vm_max_map_count_fails_and_blocks_download_across_distros(self):
         for distro in ("arch", "ubuntu", "debian", "fedora", "bazzite"):
@@ -235,9 +229,9 @@ class FiveHostBlockersAcrossDistrosTest(OnboardingBase):
                 self.assertIn("sudo sysctl --system", r.fix)
                 self.assertIn("1048576", r.fix)
                 repo = self.fresh_repo(f"repo-mmap-{distro}")
-                code = cli.main(["setup", "--yes"], host=host, repo=repo)
+                code = cli.main(["setup", *flash_next(["--yes"], repo, host)], host=host, repo=repo)
                 self.assertEqual(code, 1)
-                self.assertFalse([c for c in host.runner.calls if Path(c[0]).name == "hf"])
+                self.assertFalse(host.runner.pulls)
         # High enough passes
         res_ok, _ = self.checks(distro="arch", max_map_count=1048576)
         self.assertEqual(res_ok["max-map-count"].status, "pass")
@@ -262,7 +256,7 @@ class FiveHostBlockersAcrossDistrosTest(OnboardingBase):
                 (host.proc / "meminfo").write_text(
                     "MemTotal: 127098440 kB\nMemAvailable: 100000000 kB\nCmaTotal: 0 kB\nCmaFree: 13771364 kB\n"
                 )
-                res_cma = {x.id: x for x in doctor.run_checks(host, settings_mod.build(self.repo, host))}
+                res_cma = {x.id: x for x in doctor.run_checks(host, flash_build(self.repo, host))}
                 cma = res_cma["memory-cma"]
                 self.assertEqual(cma.status, "warn")
                 self.assertIn("kho=off", cma.fix)
@@ -279,7 +273,7 @@ class FiveHostBlockersAcrossDistrosTest(OnboardingBase):
             gtt=60_000_000_000,
             cmdline="root=/dev/nvme0n1p2 amdgpu.gttsize=126976 amdttm.pages_limit=32505856",
         )
-        res = {r.id: r for r in doctor.run_checks(host, settings_mod.build(self.repo, host))}
+        res = {r.id: r for r in doctor.run_checks(host, flash_build(self.repo, host))}
         self.assertIn("on the command line already", res["gtt"].detail)
 
         # Immutable Bazzite must NOT attempt direct /etc/default/grub editing
@@ -306,9 +300,9 @@ class FiveHostBlockersAcrossDistrosTest(OnboardingBase):
                 self.assertIn("3.12", r.fix)
                 self.assertIn("uv", r.fix)
                 repo = self.fresh_repo(f"repo-py-{distro}")
-                code = cli.main(["setup", "--yes"], host=host, repo=repo)
+                code = cli.main(["setup", *flash_next(["--yes"], repo, host)], host=host, repo=repo)
                 self.assertEqual(code, 1)
-                self.assertFalse([c for c in host.runner.calls if Path(c[0]).name == "hf"])
+                self.assertFalse(host.runner.pulls)
 
     def test_blocker5_missing_engine_binary_gives_clear_guidance_and_never_raises_file_not_found(self):
         # Before setup: skip with clear guidance
@@ -321,7 +315,7 @@ class FiveHostBlockersAcrossDistrosTest(OnboardingBase):
         (self.repo / ".crucible/config.json").write_text(json.dumps({"pack": "4.05"}))
         host = wire(self.t)
         _set_distro(host, "fedora")
-        res2 = {r.id: r for r in doctor.run_checks(host, settings_mod.build(self.repo, host))}
+        res2 = {r.id: r for r in doctor.run_checks(host, flash_build(self.repo, host))}
         self.assertEqual(res2["engine"].status, "fail")
         self.assertIn("start", res2["engine"].blocks)
         self.assertIn("install.sh", res2["engine"].fix)

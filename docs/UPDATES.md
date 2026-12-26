@@ -3,31 +3,96 @@
 Each release has a number `v0.<train>.<fix>`. The release notes are in [CHANGELOG.md](../CHANGELOG.md) and on the
 Releases page of this repository on GitHub. The file `VERSION` has the number of your
 checkout. The server shows it at start, in `GET /v1/crucible/version`, and in `GET /v1/models`
-(`crucible_version`). `build/engine/crucible --version` shows the number of the engine build.
+(`crucible_version`). `build/crucible --version` shows the server version.
 
-**Watch for releases.** On GitHub, select Watch, then Custom, then Releases. GitHub sends you a message for each
-new release.
+## Release numbering
 
-**Start notice.** The server asks GitHub once in 24 hours if a newer release exists. It sends one plain request and
-nothing else. If a newer release exists, the server prints two lines at start:
+Crucible releases use `v0.<train>.<fix>`.
 
-```text
-Crucible v0.32.0 is available (you run v0.31.0). Update: make update. Release notes: <link>
-Automatic updates are off unless you turned on the timer. See "Updates" in the README.
+- `<train>` increments (`v0.(N+1).0`) for a new model family or bundled plugin, a new public API capability, or a platform or ROCm floor change.
+- `<fix>` increments (`v0.N.(M+1)`) for bug fixes, hardening, single-family kernel speedups, small additive API fields, and documentation refreshes.
+
+## Native self-update
+
+The unified Rust binary updates release bundles directly without Python:
+
+```sh
+build/crucible update            # prompt and install the latest verified release
+build/crucible update --check    # check GitHub Releases without changing files
+build/crucible update --yes      # install without a confirmation prompt
+build/crucible update --tag v0.59.0
 ```
 
-The notice never changes anything. A failed check prints nothing. To turn the check off, set
-`CRUCIBLE_NO_UPDATE_CHECK=1` or start the server with `--no-update-check`.
+`build/crucible update` fetches `SHA256SUMS` and `crucible-<TAG>-linux-x86_64-gfx1151.tar.gz` over HTTPS from GitHub Releases.
+It verifies the archive SHA-256 hash, validates the flat USTAR `manifest.json` (schema v2) sizes and hashes, and runs a staged `--version` self-test before modifying installed files.
+It then swaps `build/crucible` and `build/lib/*` atomically with `.prev` backups and runs a post-swap self-test.
+If any check fails, it restores the `.prev` files automatically.
+In a source checkout without a release bundle, `build/crucible update` directs you to `./crucible update` or `make update`.
 
-**Update by hand.** Run this in your clone:
+## Upgrade to the release bundle
+
+Each bundle release has two files:
+
+- `crucible-<TAG>-linux-x86_64-gfx1151.tar.gz` contains the Rust server, the per-family plugins and `manifest.json`.
+- `SHA256SUMS` contains the SHA-256 hash of the archive.
+
+For installations through `v0.44.20`, run the current installer once.
+The installer also bridges older bundle installations when a newer release changes the bundle file list.
+Run this command from the parent folder of the installation, and replace `$HOME/crucible` if necessary.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash -s -- update --dir "$HOME/crucible"
+```
+
+Interactive piped runs prompt on `/dev/tty`. Add `--yes` to skip the confirmation prompt in scripts or non-interactive terminals.
+
+The installer verifies `SHA256SUMS`, the archive and the tag commit before it runs the updater from that tag.
+On `v0.44.26` and later, `./crucible update` loads the bundle verifier from the verified target tag, so future releases with new plugins update directly with `./crucible update`.
+The updater verifies each file's size and SHA-256 hash before it stops the service.
+It installs `build/crucible`, the per-family plugins in `build/lib/` and the record in `build/engine/release.json`.
+If the new service fails to start or answer a test request, the updater restores the previous installation automatically.
+This rollback restores both standalone binaries from an older release.
+
+To build from source during an update, run `./crucible update --source-build`.
+That builds `build/crucible` and the Flash-Next engine `build/engine/crucible`.
+To build per-family `.so` plugins locally from source, use CMake and Ninja (`CMakeLists.txt`) or `tools/build_release_plugins.sh`.
+
+## Release notifications
+
+**Startup check (off by default).** Use `--update-check` or `CRUCIBLE_UPDATE_CHECK=1` with `build/crucible serve`, `setup`, `models` or `list`.
+The CLI checks GitHub Releases at most once every 12 hours with a 3-second timeout. `--json` skips the check.
+The check caches the latest tag and timestamp in `~/.cache/crucible/update-check.json` (mode `0600`).
+In an interactive terminal, an available update prints the release URL and asks `Update now? [y/N]`.
+If you answer `y`, Crucible runs the verified self-update and starts the new binary directly.
+In non-interactive terminals, `--systemd`, or background runs, Crucible prints one notice line and continues without blocking.
+
+These settings override the opt-in:
+
+- `--no-update-check` (also accepted for compatibility) or `--offline` (`serve`, `setup`, and `pull`)
+- `CRUCIBLE_NO_UPDATE_CHECK=1`
+- `CI=1` (or `CI=true`)
+- `CRUCIBLE_CONTAINER_OPEN_BIND=1`
+
+**Manual check.** Check GitHub for a newer release without changing files:
+
+```sh
+build/crucible update --check
+./crucible update --check
+```
+
+**Watch on GitHub.** Select Watch, then Custom, then Releases on the repository page to receive release emails.
+
+## Source builds
+
+**Update by hand.** Run this in your source checkout:
 
 ```sh
 make update
 ```
 
-The command gets the newest release tag, builds it, and runs a short self-test. It stops and changes nothing when
+The command gets the newest release tag, builds `build/engine/crucible` and `build/crucible`, and runs a short self-test. It stops and changes nothing when
 you have local changes, or when your checkout is not on the release line. If the build or the self-test fails, the
-command restores the previous release by itself. It keeps the previous binary as `build/engine/crucible.prev`.
+command restores the previous release by itself. It keeps the previous engine binary as `build/engine/crucible.prev` and the previous server binary as `build/crucible.prev`.
 
 A kill or a power loss can stop an update half way. The next `make update` or `make rollback` finds the file
 `build/update-running` and restores the previous release and its binary first, and it says so. It does not build again:
@@ -48,15 +113,17 @@ make rollback
 ```
 
 `make rollback` undoes one update, once, and needs a clean tree. It then holds the release that you left. `make update`
-and the timer skip that release until a newer one exists. To install the held release anyway, delete the file
+skips that release until a newer one exists. To install the held release anyway, delete the file
 `build/update-hold` and run `make update`.
 
 The self-test checks the CPU part only. To add a short GPU test (a few greedy tokens against the stored token IDs),
 stop the server and run `make update CKPT="$CKPT"`. This release stores token IDs for the 3.05 and 4.05 packs. A pack
 with no stored token IDs is skipped, and the command says so.
 
-**Automatic updates (off by default).** Nothing in this repository turns them on. To turn them on, run these three
-commands in your clone. They install a systemd user timer that runs `make update` once a day at about 04:00:
+## Automatic updates
+
+Automatic updates are off by default. Nothing in this repository turns them on. To turn them on, run these three
+commands in your clone. They install a systemd user timer that runs `./crucible update --yes --unattended` once a day at about 04:00:
 
 ```sh
 mkdir -p ~/.config/systemd/user
@@ -67,23 +134,16 @@ systemctl --user enable --now crucible-update.timer
 A user timer runs only while you are logged in. To let it run when you are logged out, run
 `loginctl enable-linger "$USER"` once.
 
-The build runs next to your loaded model. A build with one job peaked at 1.4 GB of memory in a test. The service
-file limits the build to 4 GB (`MemoryMax`) and tells the kernel to stop the build first if memory runs out
+For source-build installations, the build runs next to your loaded model. A build with one job peaked at 1.4 GB of memory in a test. The service
+file limits the job to 4 GB (`MemoryMax`) and tells the kernel to stop the job first if memory runs out
 (`OOMScoreAdjust`).
 
-The 4 GB limit covers the split build, which is the default. If that build cannot run, the build falls back to the plain
-build, which can need more memory. If the plain build hits the limit, the kernel stops it, `make update` restores the
-previous release (`OOMPolicy=continue` in the service file lets it do so), and the timer tries again the next night.
+If a source build hits the limit, the kernel stops the build, `./crucible update` leaves the live release intact (`OOMPolicy=continue` lets it clean up), and the timer tries again the next night.
 
-To turn them off:
+To turn automatic updates off:
 
 ```sh
 systemctl --user disable --now crucible-update.timer
 ```
 
-After a good update, the timer job restarts the user unit `crucible-server.service` if that unit runs. A restart
-stops the requests that are in progress. The folder `deploy/user-systemd/` has a template for that unit. In the
-template, replace `/usr/bin/python3` with the `python` of your virtual environment if you installed
-`requirements-cpu.txt` in one.
-Use no restart if you start the server in another way: delete the `CRUCIBLE_RESTART_UNIT` line in the installed
-service file. The timer job does not run the GPU self-test.
+After a good update, `./crucible update --yes --unattended` restarts `crucible-server.service` if that unit runs, and rolls back automatically if the health check or test request fails. A restart stops the requests that are in progress. Run `./crucible service install` to write the unit from the current template in `deploy/user-systemd/`. When `kiln-crucible.service` exists, the unattended timer changes nothing; run `./crucible update` by hand to update a Kiln-managed engine.

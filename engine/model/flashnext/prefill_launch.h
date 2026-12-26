@@ -1,5 +1,6 @@
 // Bulk prefill launches that merge grid chunks (prefill-moe lesson 1).
 #pragma once
+#include "../../gfx1151/limits.h"
 #include "../../layers/kernels/qsa_union_lds.h"
 #include <algorithm>
 #include <cerrno>
@@ -10,10 +11,6 @@
 #include <vector>
 
 namespace crucible {
-// Most rows in one bulk prefill launch. Every layer's GDN and QSA kernels still
-// run in kPrefillCoreRows parts; the GEMMs (MoE experts, dense projections)
-// see all rows of the launch, so each decoded expert weight serves more rows.
-constexpr int kMaxPrefillLaunchRows = 32768;
 // Rows of one GDN or QSA core part inside a launch (engine.hip kPrefillCoreRows). A merge needs a grid of whole
 // parts: the core scratch holds min(grid, parts) rows, and a launch cuts its parts from its own start.
 constexpr int kPrefillLaunchCoreRows = 2048;
@@ -28,9 +25,12 @@ constexpr int kQsaUnionTileRows = 4;
 // was measured (a 2048-row grid keeps one chunk a launch unless the variable merges it).
 constexpr int kDefaultPrefillLaunchRows = 16384;
 // Join rows when CRUCIBLE_PF_LAUNCH_ROWS is unset (x4-tail): a cold prompt's last partial chunk
-// of up to this many rows joins the last launch ("16384+128"; the daily env pins its own value). A set value
+// of up to this many rows joins the last launch ("16384+3584"; the daily env pins its own value). A set value
 // without "+T" ("8192") has no join; "4096" turns the merge and the join off.
-constexpr int kDefaultPrefillJoinRows = 128;
+// Join tails up to 3,584 rows on both Qwen4 and Flash-Next (19,968 room rows):
+// 16K cold prompts (17,954 tok Qwen4 / 17,943 tok Flash-Next) run in 1 launch and 32K (35,863 tok)
+// in 2 launches, saving an entire cold routed-expert DRAM read per avoided tail launch.
+constexpr int kDefaultPrefillJoinRows = 3584;
 constexpr int kDefaultPrefillLaunchGrid = 4096;
 
 // A tail of at most this many rows runs the small-row kernels alone (Engine::Prefill: fp32 x, PleMixKernel), and in
@@ -38,6 +38,19 @@ constexpr int kDefaultPrefillLaunchGrid = 4096;
 // a launch, whatever the load (F3): it is its own small-row launch on an idle server and
 // with a ready decoder, as it is for a request that resumes from a cached 4,096 k point.
 constexpr int kPrefillJoinSmallRows = 8;
+
+// MTP warm-up stop for bulk launch merging. RunPrompt and BatchSpecHooks::Chunk warm MTP in PrefillGridPieces(R, step)
+// slices, so CopyPrefillStacks / PromptStacks() always stays <= step and a launch can pass the warm-up start. Qwen4
+// lifts the stop for every mtp_prefix (including full-prompt 0 and wide windows); Flash-Next lifts it for windows of 1
+// to step rows. JoinLaunch and the plan without joins (its ledger and cut window) must use this one rule.
+constexpr size_t PrefillWarmupStop(int mtp_prefix, int step, size_t warm_start) {
+#ifdef QWEN4_MODEL_TARGET
+  (void)mtp_prefix;
+  return step > 0 ? SIZE_MAX : warm_start;
+#else
+  return step > 0 && mtp_prefix > 0 && mtp_prefix <= step ? SIZE_MAX : warm_start;
+#endif
+}
 
 // Rows of the bulk launch at prompt position `at` (prompt end `end`). The grid
 // schedule takes min(step, end - at) rows a chunk. A launch merges whole grid
@@ -98,7 +111,7 @@ inline int PrefillLaunchSetting(const char* value, int grid) {
 }
 
 // x4-tail: the join rows of CRUCIBLE_PF_LAUNCH_ROWS="L+T": T, or 0 when the value has no "+T". Unset gives
-// kDefaultPrefillJoinRows for the grid kDefaultPrefillLaunchGrid, so the default launch is "16384+128". Only a valid
+// kDefaultPrefillJoinRows for the grid kDefaultPrefillLaunchGrid, so the default launch is "16384+3584". Only a valid
 // setting has join rows (PrefillLaunchSetting).
 inline int PrefillJoinSetting(const char* value, int grid) {
   if (!value) return grid == kDefaultPrefillLaunchGrid ? kDefaultPrefillJoinRows : 0;
@@ -193,7 +206,7 @@ inline constexpr size_t kQsaSelectBlockSteps[] = {512, 8192, 32768, 65536};
 // A cut inside a part runs the part's QSA and GDN calls as two pieces; that keeps the bits of the whole part when
 // both pieces start on the 4-row QSA tile grid, have more than 8 rows, pick the top-k kernels of the whole part, and
 // run the same QSA flash kernel.
-inline bool PrefillPreCutValid(size_t start, int rows, int cut) {
+inline bool PrefillPreCutValid(size_t start, int rows, int cut, bool exact = false) {
   if (cut < 16 || cut >= rows || cut % kQsaUnionTileRows || start % kQsaUnionTileRows) return false;
   const int part = cut / kPrefillLaunchCoreRows * kPrefillLaunchCoreRows;
   if (cut == part) return true;
@@ -201,13 +214,8 @@ inline bool PrefillPreCutValid(size_t start, int rows, int cut) {
   if (cut - part <= kPrefillJoinSmallRows || end - cut <= kPrefillJoinSmallRows) return false;
   for (const size_t blocks : kQsaSelectBlockSteps)
     if ((start + size_t(cut)) / 4 <= blocks && (start + size_t(end)) / 4 > blocks) return false;
-  // The flash kernel is the union one while the part fits the union LDS budget, else the per-row one, which is
-  // another arithmetic. The choice depends on the part's end only, so the first piece can land below the budget while
-  // the whole part lands above it: then the piece would run the union flash and the cold run the per-row flash. Piece 2
-  // ends at the part end, so it always agrees with the cold run.
-  if (prefill::QsaUnionFits(int(start) + part, cut - part) && !prefill::QsaUnionFits(int(start) + part, end - part))
-    return false;
-  return true;
+  // Only exact numerics changes the reduction when the bitmap stops fitting.
+  return !exact || prefill::QsaUnionUseBitmap(int(start) + cut) == prefill::QsaUnionUseBitmap(int(start) + end);
 }
 
 // the GDN and QSA calls of a launch: its core parts from the launch start, and the part that holds
@@ -234,11 +242,11 @@ inline std::vector<PrefillPiece> PrefillPieces(int rows, int cut) {
 // with copies; no cut, no copies.
 // Each copy names a distinct span of `spans` (the sequence's state spans) with its size, and has a target.
 inline bool PrefillJoinValid(const PrefillJoinSpec& spec, int rows, int grid,
-                             const std::vector<std::pair<const void*, size_t>>& spans) {
+                             const std::vector<std::pair<const void*, size_t>>& spans, bool exact = false) {
   if (grid <= 0 || rows <= 0 || spec.ledger < 0 || spec.ledger >= rows || spec.ledger % grid) return false;
   if (!spec.cut) return spec.copies.empty();
   if (spec.cut < 16 || spec.cut >= rows || spec.copies.empty()) return false;
-  if (spec.pre ? !PrefillPreCutValid(spec.start, rows, spec.cut) : spec.cut % kPrefillLaunchCoreRows != 0) return false;
+  if (spec.pre ? !PrefillPreCutValid(spec.start, rows, spec.cut, exact) : spec.cut % kPrefillLaunchCoreRows != 0) return false;
   for (size_t i = 0; i < spec.copies.size(); ++i) {
     const auto& copy = spec.copies[i];
     if (!copy.target || !copy.source) return false;

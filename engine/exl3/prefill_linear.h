@@ -7,6 +7,7 @@
 #include "kernels/exl3_gemm.h"
 #include "../switches.h"
 #include <algorithm>
+#include <atomic>
 #include <type_traits>
 #include <vector>
 
@@ -126,14 +127,14 @@ __global__ void __launch_bounds__(256) PrefillPackRowsKernel(const __half* src, 
 #endif  // !MODULAR_BUILD || MODULAR_PREFILL_LINEAR_TU
 
 #ifdef MODULAR_BUILD
-void LaunchPrefillLinInPackedModular(const LinJob* jobs, const XfItem* items, int n);
+void LaunchPrefillLinInPackedModular(const LinJob* jobs, const XfItem* items, int n, hipStream_t stream = nullptr);
 void LaunchPrefillLinInHalfModular(bool packed, const LinJob* jobs, const XfItem* items, int n, const __half* source);
 void LaunchPrefillLinInHalfJobsModular(const LinJob* jobs, int njobs, int n, const __half* source);
 void LaunchPrefillPackRowsModular(const __half* src, __half* dst, int R, int I);
 #endif
 #ifdef MODULAR_PREFILL_LINEAR_TU
-void LaunchPrefillLinInPackedModular(const LinJob* jobs, const XfItem* items, int n) {
-  PrefillLinInPackedKernel<<<(n + 7) / 8, 256>>>(jobs, items, n);
+void LaunchPrefillLinInPackedModular(const LinJob* jobs, const XfItem* items, int n, hipStream_t stream) {
+  PrefillLinInPackedKernel<<<(n + 7) / 8, 256, 0, stream>>>(jobs, items, n);
 }
 void LaunchPrefillLinInHalfModular(bool packed, const LinJob* jobs, const XfItem* items, int n, const __half* source) {
   if (packed) PrefillLinInHalfKernel<true><<<(n + 7) / 8, 256>>>(jobs, items, n, source);
@@ -211,8 +212,11 @@ struct PrefillTileWalk {
 // tiles in the front order (j.front_s > 0); the WMMA sequence is the same, so
 // the results are bitwise equal. COPY > 0 only makes a separate instantiation (the same code): see
 // PrefillMoeGemmBody.
-template<int K,int RM,int NB,bool EARLY_A=true,bool SKIP=true,bool ORDER=SKIP,bool HALF_OUT=false,bool FRONT=false,int COPY=0> __device__ __forceinline__ void PrefillWideBody(const Exl3GemmJob& j,
-    const Exl3GemmItem& it, uint32_t* ws, GemmF8* keep=nullptr) {
+template<int K,int RM,int NB,bool EARLY_A=true,bool SKIP=true,bool ORDER=SKIP,bool HALF_OUT=false,bool FRONT=false,int COPY=0,
+         class Columns=std::nullptr_t> __device__ __forceinline__ void PrefillWideBody(const Exl3GemmJob& j,
+    const Exl3GemmItem& it, uint32_t* ws, GemmF8* keep=nullptr, Columns columns=nullptr) {
+  constexpr bool packet_order = !std::is_same_v<Columns, std::nullptr_t>;
+  static_assert(!FRONT || !packet_order);
   constexpr int T=TileDwords(K);
   const int lane=threadIdx.x&31, wave=__builtin_amdgcn_readfirstlane(threadIdx.x>>5);
   const int b=it.b0+wave*NB;
@@ -222,7 +226,10 @@ template<int K,int RM,int NB,bool EARLY_A=true,bool SKIP=true,bool ORDER=SKIP,bo
   __amdgpu_buffer_rsrc_t rs[NB];
 #pragma unroll
   for (int n=0; n<NB; ++n) {
-    if constexpr (FRONT) {
+    if constexpr (packet_order) {
+      const size_t col=columns.base+n*columns.column_step;
+      rs[n]=StreamRsrc(j.tiles+col*T,columns.Extent(A)*T*4);
+    } else if constexpr (FRONT) {
       const size_t col=PrefillTileWalk::Col(b+n), total=(size_t)A*(j.O/16);
       rs[n]=StreamRsrc(j.tiles+col*T,(uint32_t)((total-col)*T*4));
     } else {
@@ -264,6 +271,7 @@ template<int K,int RM,int NB,bool EARLY_A=true,bool SKIP=true,bool ORDER=SKIP,bo
     if constexpr (EARLY_A) load_a();
     int next=(a+1)*T*4;
     if constexpr (FRONT) { walk.Next(); next=walk.base*T*4; }
+    if constexpr (packet_order) next=columns.Offset(a+1)*T*4;
     GemmH16 bfs[EARLY_A ? 1 : NB];
     if constexpr (!EARLY_A) {
       // Exl3GemmBody's order: decode and exchange first, then A, then refill.
@@ -336,6 +344,7 @@ template<int K,int RM,int NB,bool EARLY_A=true,bool SKIP=true,bool ORDER=SKIP,bo
 // fp32 partial never goes to memory. Results are bitwise equal to the GEMM
 // plus LinOutKernel. Needs O % 128 == 0 (PrefillLinear::Build checks it).
 constexpr int kFusedWaves = 8, kFusedPad = 16 * kFusedWaves + 4;
+static_assert(16 * kFusedWaves == kPrefillFusedOutAlign, "fusable output alignment (prefill_items.h)");
 // NB column tiles per wave (PrefillWideBody), 8 / NB waves per block.
 // K6 instantiations take only K6 jobs: a K6 branch next to K3..5 makes the
 // K3..5 code spill (544 B scratch at RM8 NB2).
@@ -343,23 +352,22 @@ constexpr int kFusedWaves = 8, kFusedPad = 16 * kFusedWaves + 4;
 // projection, an earlier change). It runs after the block has stored its rows, with
 // Run(dst, ldd, first row, end row, first column). With no EPI the kernel is
 // the shared dense kernel.
-template <int RM, int NB, bool EARLY, bool K6 = false, bool FRONT = false, class... EPI>
-__global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutKernel(const LinJob* __restrict__ lin,
-    const Exl3GemmJob* __restrict__ jobs, const Exl3GemmItem* __restrict__ items, int n, EPI... epi) {
-  static_assert(sizeof...(EPI) <= 1);
+template <int Rows, int NB, bool EARLY, bool K6, bool FRONT, class... EPI>
+__device__ __forceinline__ void PrefillGemmOutRows(const LinJob* __restrict__ lin, const Exl3GemmJob& j,
+                                                   const Exl3GemmItem& it, float* stage) {
+  constexpr int RM = Rows == 16 ? 8 : Rows;
   constexpr int kWaves = kFusedWaves / NB;
-  static_assert(kWaves * kGemmWaveWords <= 16 * kFusedPad);
-  __shared__ float stage[16 * kFusedPad];
-  if ((int)blockIdx.x >= n) return;
-  const Exl3GemmItem it = items[blockIdx.x];
-  const Exl3GemmJob j = jobs[it.job];
-  const LinJob& L = lin[it.job];
   uint32_t* ws = reinterpret_cast<uint32_t*>(stage);
   GemmF8 acc[NB * RM];
   if constexpr (K6) PrefillWideBody<6,RM,NB,EARLY,false,false,false,FRONT>(j,it,ws,acc);
   else if (j.K == 3) PrefillWideBody<3,RM,NB,EARLY,false,false,false,FRONT>(j,it,ws,acc);
   else if (j.K == 4) PrefillWideBody<4,RM,NB,EARLY,false,false,false,FRONT>(j,it,ws,acc);
   else PrefillWideBody<5,RM,NB,EARLY,false,false,false,FRONT>(j,it,ws,acc);
+  // Load by value after PrefillWideBody so L does not add SGPR pressure to the GEMM loop or reload across L.dst stores.
+  const LinJob L = lin[it.job];
+  if constexpr (sizeof...(EPI) > 0 || Rows > 8) {
+    if (L.epi == kEpiResidualFp16) __builtin_trap();
+  }
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, c = it.b0 * 16 + lane * 4;
   float svh[4];
 #pragma unroll
@@ -375,7 +383,11 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutKernel(co
       for (int z = 0; z < 8; ++z)
         stage[(2 * z + (lane >> 4)) * kFusedPad + (wave * NB + nb) * 16 + (lane & 15)] = acc[nb * RM + r][z];
     __syncthreads();
+#ifdef QWEN4_MODEL_TARGET
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
     for (int h = 0; h < 16 / kWaves; ++h) {
       const int lr = wave * (16 / kWaves) + h, row = row0 + lr;
       if (row >= j.M) break;
@@ -389,7 +401,16 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutKernel(co
         float* d = L.dst + (size_t)row * L.ldd + c;
 #pragma unroll
         for (int i = 0; i < 4; ++i) d[i] = v[i];
-      } else {
+      }
+      else if (sizeof...(EPI) == 0 && Rows <= 8 && L.epi == kEpiResidualFp16) {
+        uint16_t* base = reinterpret_cast<uint16_t*>(L.dst) + (size_t)row * (L.ldd ? L.ldd : kWide) + c;
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+          const float g = L.aux[row * kStreams + s];
+          Fp16ResidualAdd4(base + s * kHidden, v, g);
+        }
+      }
+      else {
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
           const float g = L.aux[row * kStreams + s];
@@ -400,9 +421,37 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutKernel(co
       }
     }
   }
+}
+
+template <int RM, int NB, bool EARLY, bool K6 = false, bool FRONT = false, class... EPI>
+__global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutKernel(const LinJob* __restrict__ lin,
+    const Exl3GemmJob* __restrict__ jobs, const Exl3GemmItem* __restrict__ items, int n, EPI... epi) {
+  static_assert(sizeof...(EPI) <= 1);
+  constexpr int kWaves = kFusedWaves / NB;
+  static_assert(kWaves * kGemmWaveWords <= 16 * kFusedPad);
+  __shared__ float stage[16 * kFusedPad];
+  if ((int)blockIdx.x >= n) return;
+  const Exl3GemmItem it = items[blockIdx.x];
+  const Exl3GemmJob j = jobs[it.job];
+  // RM16 needs 256 accumulators per lane before any operands. Reuse the same LDS and registers
+  // for two RM8 strips, but keep one epilogue so the convolution history crosses the strip boundary.
+  if constexpr (RM == 16) {
+    constexpr int strip_rows = 8 * 16;
+#pragma unroll 1
+    for (int r = 0; r < RM * 16; r += strip_rows) {
+      Exl3GemmItem part = it;
+      part.m0 += r;
+      if (part.m0 >= j.M) break;
+      if (r) __syncthreads();  // finish the previous strip's LDS reads before the next weight exchange
+      PrefillGemmOutRows<RM, NB, EARLY, K6, FRONT, EPI...>(lin, j, part, stage);
+    }
+  } else {
+    PrefillGemmOutRows<RM, NB, EARLY, K6, FRONT, EPI...>(lin, j, it, stage);
+  }
   if constexpr (sizeof...(EPI) == 1) {
     static_assert(NB == 2, "GdnPrepEpi is built and tested with NB 2 only");
     __syncthreads();  // the block's stores are visible to the whole block
+    const LinJob L = lin[it.job];
     (epi.Run(L.dst, L.ldd, it.m0, min(it.m0 + RM * 16, j.M), it.b0 * 16), ...);
   }
 }
@@ -420,10 +469,14 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutWideKerne
   if ((int)blockIdx.x >= n) return;
   const Exl3GemmItem it = items[blockIdx.x];
   const Exl3GemmJob j = jobs[it.job];
-  const LinJob& L = lin[it.job];
   uint32_t* ws = reinterpret_cast<uint32_t*>(stage);
   GemmF8 acc[NB * RM];
   PrefillWideBody<KW,RM,NB,EARLY,false,false,false,FRONT>(j,it,ws,acc);
+  // Load by value after PrefillWideBody so L does not add SGPR pressure to the GEMM loop or reload across L.dst stores.
+  const LinJob L = lin[it.job];
+  if constexpr (sizeof...(EPI) > 0 || RM > 8) {
+    if (L.epi == kEpiResidualFp16) __builtin_trap();
+  }
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, c = it.b0 * 16 + lane * 4;
   float svh[4];
 #pragma unroll
@@ -439,7 +492,11 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutWideKerne
       for (int z = 0; z < 8; ++z)
         stage[(2 * z + (lane >> 4)) * kFusedPad + (wave * NB + nb) * 16 + (lane & 15)] = acc[nb * RM + r][z];
     __syncthreads();
+#ifdef QWEN4_MODEL_TARGET
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
     for (int h = 0; h < 16 / kWaves; ++h) {
       const int lr = wave * (16 / kWaves) + h, row = row0 + lr;
       if (row >= j.M) break;
@@ -453,7 +510,16 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutWideKerne
         float* d = L.dst + (size_t)row * L.ldd + c;
 #pragma unroll
         for (int i = 0; i < 4; ++i) d[i] = v[i];
-      } else {
+      }
+      else if (sizeof...(EPI) == 0 && RM <= 8 && L.epi == kEpiResidualFp16) {
+        uint16_t* base = reinterpret_cast<uint16_t*>(L.dst) + (size_t)row * (L.ldd ? L.ldd : kWide) + c;
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+          const float g = L.aux[row * kStreams + s];
+          Fp16ResidualAdd4(base + s * kHidden, v, g);
+        }
+      }
+      else {
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
           const float g = L.aux[row * kStreams + s];
@@ -471,19 +537,288 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutWideKerne
   }
 }
 
+#if defined(QWEN4_MODEL_TARGET) && (!defined(MODULAR_BUILD) || defined(MODULAR_PREFILL_LINEAR_TU))
+// 8-wave (NB=1), 4-tile front-order chunked K6 WMMA body with non-temporal weight loads (CACHE=4).
+// Exploits kFrontTiles == 4 contiguity so PrefillTileWalk runs once per 4 K-steps and 4 tiles stay
+// in flight (raw[4][3]), avoiding Clang 24's loop-edge vmcnt(0) drain. Bitwise equal to PrefillWideBody.
+template <int RM>
+__device__ __forceinline__ void VerifyWmmaK6FrontBody(const Exl3GemmJob& j, const Exl3GemmItem& it,
+                                                      uint32_t* ws, GemmF8* keep) {
+  constexpr int K = 6;
+  constexpr int T = TileDwords(K);  // 48
+  constexpr int kTileBytes = T * 4;
+  constexpr int kCacheNT = kCacheSlcDlc;
+  const int lane = threadIdx.x & 31, wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int b = it.b0 + wave;
+  if (b * 16 >= j.O) return;
+  const int A = j.I / 16, B = j.O / 16;
+  const LaneWindow<K> win(lane);
+  const size_t col = PrefillTileWalk::Col(b), total = (size_t)A * B;
+  const __amdgpu_buffer_rsrc_t rs = StreamRsrc(j.tiles + col * T, (uint32_t)((total - col) * kTileBytes));
+  const int groups = B / kFrontCols;
+  const int chunks_per_s = A / j.front_s / kFrontTiles;
+  const int split_tiles = groups * kFrontCols * kFrontTiles;
+  const int jump_tiles = j.front_s * split_tiles;
+  const int total_chunks = A / kFrontTiles;
+
+  GemmF8 acc[RM] = {};
+  const uint32_t xbytes = (uint32_t)j.Xrows * j.I * 2;
+  const auto xrs = StreamRsrc(reinterpret_cast<const uint32_t*>(j.x), xbytes);
+  const int astep = j.Xrows * 32;
+  uint32_t xo[RM];
+#pragma unroll
+  for (int r = 0; r < RM; ++r) {
+    const int row = it.m0 + r * 16 + (lane & 15);
+    xo[r] = row < j.M ? (uint32_t)row * 32 : xbytes;
+  }
+  uint32_t* w = ws + wave * kGemmWaveWords;
+  const int o0 = win.d0 * 4, o1 = ((win.d0 + 1) % T) * 4, o2 = ((win.d0 + 2) % T) * 4;
+
+  uint32_t raw[kFrontTiles][3];
+#pragma unroll
+  for (int f = 0; f < kFrontTiles; ++f) {
+    raw[f][0] = __builtin_amdgcn_raw_buffer_load_b32(rs, o0 + f * kTileBytes, 0, kCacheNT);
+    raw[f][1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1 + f * kTileBytes, 0, kCacheNT);
+    raw[f][2] = __builtin_amdgcn_raw_buffer_load_b32(rs, o2 + f * kTileBytes, 0, kCacheNT);
+  }
+  int s = 0, q = 0, base_tile = 0;
+#pragma unroll 1
+  for (int ck = 0; ck < total_chunks; ++ck) {
+    int next_so = 0x40000000;
+    if (ck + 1 < total_chunks) {
+      if (++q < chunks_per_s) {
+        base_tile += jump_tiles;
+      } else {
+        q = 0;
+        ++s;
+        base_tile = s * split_tiles;
+      }
+      next_so = base_tile * kTileBytes;
+    }
+#pragma unroll
+    for (int f = 0; f < kFrontTiles; ++f) {
+      const int a = ck * kFrontTiles + f;
+      GemmH16 afr[RM];
+#pragma unroll
+      for (int r = 0; r < RM; ++r) afr[r] = GemmAFragment<false>(xrs, xo[r], a, nullptr, 0, astep);
+      const uint32_t w0 = raw[f][0], w1 = raw[f][1], w2 = raw[f][2];
+      __half2 p[4];
+      DecodeLane<K, kMulTrue16>(w0, w1, w2, win.shift, p);
+      raw[f][0] = __builtin_amdgcn_raw_buffer_load_b32(rs, o0 + f * kTileBytes, next_so, kCacheNT);
+      raw[f][1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1 + f * kTileBytes, next_so, kCacheNT);
+      raw[f][2] = __builtin_amdgcn_raw_buffer_load_b32(rs, o2 + f * kTileBytes, next_so, kCacheNT);
+      const GemmH16 bf = GemmBFragment<true>(p, w, lane);
+#pragma unroll
+      for (int r = 0; r < RM; ++r) acc[r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afr[r], bf, acc[r]);
+      __builtin_amdgcn_sched_barrier(0);
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < RM; ++r) keep[r] = acc[r];
+}
+
+template <int RM>
+__global__ void __launch_bounds__(256) VerifyWmmaK6FrontKernel(
+    const LinJob* __restrict__ lin, const Exl3GemmJob* __restrict__ jobs, const Exl3GemmItem* __restrict__ items,
+    int n) {
+  static_assert(kFusedWaves * kGemmWaveWords <= 16 * kFusedPad);
+  __shared__ float stage[16 * kFusedPad];
+  if ((int)blockIdx.x >= n) return;
+  const Exl3GemmItem it = items[blockIdx.x];
+  const Exl3GemmJob j = jobs[it.job];
+  uint32_t* ws = reinterpret_cast<uint32_t*>(stage);
+  GemmF8 acc[RM];
+  VerifyWmmaK6FrontBody<RM>(j, it, ws, acc);
+  const LinJob L = lin[it.job];
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, c = it.b0 * 16 + lane * 4;
+  float svh[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) svh[i] = __half2float(L.svh[c + i]);
+#pragma unroll
+  for (int r = 0; r < RM; ++r) {
+    const int row0 = it.m0 + r * 16;
+    if (row0 >= j.M) break;
+    __syncthreads();
+#pragma unroll
+    for (int z = 0; z < 8; ++z)
+      stage[(2 * z + (lane >> 4)) * kFusedPad + wave * 16 + (lane & 15)] = acc[r][z];
+    __syncthreads();
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int lr = wave * 2 + h, row = row0 + lr;
+      if (row >= j.M) break;
+      float v[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) v[i] = 0.f + stage[lr * kFusedPad + lane * 4 + i];
+      Wht128Dpp(v);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) v[i] *= kHadNorm * svh[i];
+      if (L.epi == kEpiStore) {
+        float* d = L.dst + (size_t)row * L.ldd + c;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) d[i] = v[i];
+      } else if (L.epi == kEpiResidualFp16) {
+        uint16_t* base = reinterpret_cast<uint16_t*>(L.dst) + (size_t)row * (L.ldd ? L.ldd : kWide) + c;
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+          const float g = L.aux[row * kStreams + s];
+          Fp16ResidualAdd4(base + s * kHidden, v, g);
+        }
+      } else {
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+          const float g = L.aux[row * kStreams + s];
+          float* d = L.dst + (size_t)row * (L.ldd ? L.ldd : kWide) + s * kHidden + c;
+#pragma unroll
+          for (int i = 0; i < 4; ++i) d[i] += g * v[i];
+        }
+      }
+    }
+  }
+}
+
+// Split-K front-order K5..K8 WMMA output projection for row-major j.xh (G.a_out at R = 17..32):
+// launches dim3(O / 128, S) blocks of 8 waves (NB=1), streams weights with CACHE=4 and 4-tile
+// prefetch, writes j.partial, and fuses the deterministic Wht128 + residual epilogue on the last split.
+template <int K>
+__global__ void __launch_bounds__(256) VerifyWmmaOutSplitKernel(const LinJob* __restrict__ jobs, int actual_R) {
+  static_assert(K >= 5 && K <= 8, "VerifyWmmaOutSplitKernel supports K in 5..8");
+  constexpr int T = TileDwords(K);
+  constexpr int kTileBytes = T * 4;
+  constexpr int kCacheNT = kCacheSlcDlc;
+  constexpr int RM = 2;
+  __shared__ uint32_t ws[kFusedWaves * kGemmWaveWords];
+  __shared__ int last;
+  const int col_blk = blockIdx.x;
+  const int split_id = blockIdx.y;
+  const LinJob j = jobs[0];
+  if (col_blk == 0 && split_id == 0 && threadIdx.x == 0) PublishWeights(j.tiles);
+  const int lane = threadIdx.x & 31;
+  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int b = col_blk * 8 + wave;
+  const int A = j.I / 16, B = j.O / 16;
+  const int span = A / j.S;
+  const int chunks = span / kFrontTiles;
+  const int groups = B / kFrontCols;
+  const int split_tiles = groups * kFrontCols * kFrontTiles;
+  const int jump_tiles = j.S * split_tiles;
+  const size_t base0 = (size_t)PrefillTileWalk::Col(b) + (size_t)split_id * split_tiles;
+  const size_t total = (size_t)A * B;
+  const __amdgpu_buffer_rsrc_t rs = StreamRsrc(j.tiles + base0 * T, (uint32_t)((total - base0) * kTileBytes));
+  const LaneWindow<K> win(lane);
+
+  const uint32_t xbytes = (uint32_t)actual_R * j.I * 2;
+  const auto xrs = StreamRsrc(reinterpret_cast<const uint32_t*>(j.xh), xbytes);
+  uint32_t xo[RM];
+#pragma unroll
+  for (int r = 0; r < RM; ++r) {
+    const int row = r * 16 + (lane & 15);
+    xo[r] = row < actual_R ? (uint32_t)row * j.I * 2 : xbytes;
+  }
+  uint32_t* w = ws + wave * kGemmWaveWords;
+  const int o0 = win.d0 * 4, o1 = ((win.d0 + 1) % T) * 4, o2 = ((win.d0 + 2) % T) * 4;
+
+  uint32_t raw[kFrontTiles][3];
+#pragma unroll
+  for (int f = 0; f < kFrontTiles; ++f) {
+    raw[f][0] = __builtin_amdgcn_raw_buffer_load_b32(rs, o0 + f * kTileBytes, 0, kCacheNT);
+    raw[f][1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1 + f * kTileBytes, 0, kCacheNT);
+    raw[f][2] = __builtin_amdgcn_raw_buffer_load_b32(rs, o2 + f * kTileBytes, 0, kCacheNT);
+  }
+  GemmF8 acc[RM] = {};
+  const int a_start = split_id * span;
+#pragma unroll 1
+  for (int q = 0; q < chunks; ++q) {
+    const int next_so = (q + 1 < chunks) ? (q + 1) * jump_tiles * kTileBytes : 0x40000000;
+#pragma unroll
+    for (int f = 0; f < kFrontTiles; ++f) {
+      const int a = a_start + q * kFrontTiles + f;
+      GemmH16 afr[RM];
+#pragma unroll
+      for (int r = 0; r < RM; ++r) afr[r] = GemmAFragment<false>(xrs, xo[r], a, nullptr, 0, 32);
+      const uint32_t w0 = raw[f][0], w1 = raw[f][1], w2 = raw[f][2];
+      __half2 p[4];
+      DecodeLane<K, kMulTrue16>(w0, w1, w2, win.shift, p);
+      raw[f][0] = __builtin_amdgcn_raw_buffer_load_b32(rs, o0 + f * kTileBytes, next_so, kCacheNT);
+      raw[f][1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1 + f * kTileBytes, next_so, kCacheNT);
+      raw[f][2] = __builtin_amdgcn_raw_buffer_load_b32(rs, o2 + f * kTileBytes, next_so, kCacheNT);
+      const GemmH16 bf = GemmBFragment<true>(p, w, lane);
+#pragma unroll
+      for (int r = 0; r < RM; ++r) acc[r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afr[r], bf, acc[r]);
+      __builtin_amdgcn_sched_barrier(0);
+    }
+  }
+
+  float* p_split = j.partial + (size_t)split_id * j.R * j.O + b * 16 + (lane & 15);
+#pragma unroll
+  for (int r = 0; r < RM; ++r) {
+#pragma unroll
+    for (int z = 0; z < 8; ++z) {
+      const int row = r * 16 + 2 * z + (lane >> 4);
+      if (row < actual_R) p_split[(size_t)row * j.O] = acc[r][z];
+    }
+  }
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    bool l = j.S == 1;
+    if (!l) {
+      l = __hip_atomic_fetch_add(j.done + col_blk, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) ==
+          unsigned(j.S - 1);
+      if (l) __hip_atomic_store(j.done + col_blk, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    last = l;
+  }
+  __syncthreads();
+  if (last) {
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    for (int r = wave; r < actual_R; r += 8) LinWriteBlock(j, r, col_blk);
+  }
+}
+
+inline void LaunchVerifyWmmaOutSplit(int K, const LinJob* jobs, int actual_R, int col_blocks, int splits,
+                                     hipStream_t stream = nullptr) {
+  const dim3 grid(col_blocks, splits);
+  switch (K) {
+    case 5: VerifyWmmaOutSplitKernel<5><<<grid, 256, 0, stream>>>(jobs, actual_R); return;
+    case 6: VerifyWmmaOutSplitKernel<6><<<grid, 256, 0, stream>>>(jobs, actual_R); return;
+    case 7: VerifyWmmaOutSplitKernel<7><<<grid, 256, 0, stream>>>(jobs, actual_R); return;
+    case 8: VerifyWmmaOutSplitKernel<8><<<grid, 256, 0, stream>>>(jobs, actual_R); return;
+    default:
+      std::fprintf(stderr, "internal error: VerifyWmmaOutSplit unsupported K=%d\n", K);
+      std::abort();
+  }
+}
+#endif
+
 // front: every job of the group has front-order tiles (default body only).
 template <class... EPI>
 inline void LaunchPrefillGemmOut(int rm, const LinJob* lin, const Exl3GemmJob* jobs,
                                  const Exl3GemmItem* items, int count, bool k6 = false, bool front = false,
                                  const EPI&... epi) {
   if (k6) {
+#if defined(QWEN4_MODEL_TARGET) && (!defined(MODULAR_BUILD) || defined(MODULAR_PREFILL_LINEAR_TU))
+    if constexpr (sizeof...(EPI) == 0) {
+      if (front && rm == 2) {
+        VerifyWmmaK6FrontKernel<2><<<count, 256>>>(lin, jobs, items, count);
+        return;
+      }
+    }
+#endif
     // K6 (4.05) uses the default body variant only.
     auto g6 = [&](auto f) {
       constexpr bool F = decltype(f)::value;
       if (rm == 8) PrefillGemmOutKernel<8, 2, true, true, F, EPI...><<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count, epi...);
       else if (rm == 4) PrefillGemmOutKernel<4, 2, true, true, F, EPI...><<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count, epi...);
       else if (rm == 2) PrefillGemmOutKernel<2, 2, true, true, F, EPI...><<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count, epi...);
-      else { std::fprintf(stderr, "K6 fused output GEMM supports RM 2, 4 and 8\n"); std::abort(); }
+      else if (rm == 1) {
+        if constexpr (sizeof...(EPI) == 0) {
+          PrefillGemmOutKernel<1, 2, true, true, F><<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count);
+        } else {
+          std::fprintf(stderr, "K6 fused output GEMM with epilogue supports RM 2, 4 and 8\n");
+          std::abort();
+        }
+      } else { std::fprintf(stderr, "K6 fused output GEMM supports RM 1, 2, 4 and 8\n"); std::abort(); }
     };
     if (front) g6(std::true_type{});
     else g6(std::false_type{});
@@ -500,13 +835,19 @@ inline void LaunchPrefillGemmOut(int rm, const LinJob* lin, const Exl3GemmJob* j
     if (rm == 16) gf(std::integral_constant<int,16>{});
     else if (rm == 8) gf(std::integral_constant<int,8>{});
     else if (rm == 4) gf(std::integral_constant<int,4>{});
-    else gf(std::integral_constant<int,2>{});
+    else if (rm == 1) {
+      if constexpr (sizeof...(EPI) == 0) gf(std::integral_constant<int,1>{});
+      else { std::fprintf(stderr, "fused output GEMM with epilogue supports RM 2, 4, 8 and 16\n"); std::abort(); }
+    } else gf(std::integral_constant<int,2>{});
     return;
   }
   if (rm == 16) go(std::integral_constant<int,16>{});
   else if (rm == 8) go(std::integral_constant<int,8>{});
   else if (rm == 4) go(std::integral_constant<int,4>{});
-  else go(std::integral_constant<int,2>{});
+  else if (rm == 1) {
+    if constexpr (sizeof...(EPI) == 0) go(std::integral_constant<int,1>{});
+    else { std::fprintf(stderr, "fused output GEMM with epilogue supports RM 2, 4, 8 and 16\n"); std::abort(); }
+  } else go(std::integral_constant<int,2>{});
 }
 
 // A group of one wide width kw (7 or 8), engine or front tile order, RM 2, 4 or 8 (as K6).
@@ -535,6 +876,10 @@ void LaunchPrefillGemmOutModular(int rm, const LinJob* lin, const Exl3GemmJob* j
                                  const Exl3GemmItem* items, int count, bool k6, bool front);
 void LaunchPrefillGemmOutWideModular(int kw, int rm, bool front, const LinJob* lin, const Exl3GemmJob* jobs,
                                      const Exl3GemmItem* items, int count);
+#ifdef QWEN4_MODEL_TARGET
+void LaunchVerifyWmmaOutSplitModular(int K, const LinJob* jobs, int actual_R, int col_blocks, int splits,
+                                     hipStream_t stream = nullptr);
+#endif
 template <class Epi>
 inline void LaunchPrefillGemmOutWithEpi(int rm, const LinJob* lin, const Exl3GemmJob* jobs,
                                         const Exl3GemmItem* items, int count, bool k6, bool front, const Epi& epi) {
@@ -560,6 +905,12 @@ void LaunchPrefillGemmOutWideModular(int kw, int rm, bool front, const LinJob* l
                                      const Exl3GemmItem* items, int count) {
   LaunchPrefillGemmOutWide(kw, rm, front, lin, jobs, items, count);
 }
+#ifdef QWEN4_MODEL_TARGET
+void LaunchVerifyWmmaOutSplitModular(int K, const LinJob* jobs, int actual_R, int col_blocks, int splits,
+                                     hipStream_t stream) {
+  LaunchVerifyWmmaOutSplit(K, jobs, actual_R, col_blocks, splits, stream);
+}
+#endif
 #endif
 
 // Per-group GEMM shapes. By default they follow the chunk rows, as measured by
@@ -576,7 +927,7 @@ struct PrefillTiles {
   // probably the experts with the most rows, which need several RM2 or RM4 row tiles, cause not measured).
   static constexpr int kPrefillMoeRm6Rows = 1024;
   PrefillGemmShape Moe(int R) const {
-    return fixed ? moe : PrefillGemmShape{R >= kPrefillMoeRm6Rows ? 6 : 2, true};
+    return fixed ? moe : PrefillGemmShape{PrefillMoeRowTiles(R), true};
   }
   // With the fused output transform, RM16 items run about 2x slower than RM8
   // in the engine at 4K (8-wave blocks; cause not found yet), so dense groups
@@ -609,6 +960,12 @@ struct PrefillLinear {
   bool k6 = false;           // every job has K6 (fused output kernels take one width class)
   bool split = false;        // K6 and K3..5 jobs: one fused launch per width class
   int wide = 0;              // 7 or 8: every job has that width (PrefillGemmOutWideKernel)
+  // Wide-mixed fused group (Vemloir Flash-Next: QSA q K6, k, v, indexer K8):
+  // items are bucketed by PrefillClassRuns and Run issues one fused launch
+  // per non-empty class run. 0 outside that case; the half path stays off
+  // there (its gate rejects a wide-mixed group).
+  int nruns = 0;
+  PrefillClassRun runs[4];
   // Half path (prefill_half.h): each Run decodes the group's tiles once into `wcopy`, then one
   // fp16 GEMM launch covers every job. Same bytes as the fused EXL3 kernels.
   bool half = false;
@@ -642,18 +999,19 @@ struct PrefillLinear {
              __half* wcopy_dst = nullptr, size_t wcopy_cap = 0) {
     size_t po = 0, xo = 0;
     nin = 0;
+    nruns = 0;
     shape = g; repack = g.packed ? repack_dst : nullptr; front = false;
-    bool fusable = g.packed;
-    for (const LinJob& job : source) fusable = fusable && job.O % (16 * kFusedWaves) == 0;
-    std::vector<int> widths;
-    for (const LinJob& job : source) widths.push_back(job.K);
+    std::vector<int> widths, outs;
+    for (const LinJob& job : source) { widths.push_back(job.K); outs.push_back(job.O); }
+    const bool fusable = PrefillGroupFusable(g.packed, outs.data(), (int)outs.size());
     const PrefillFusedClasses classes = PrefillFusedClassesOf(widths.data(), (int)widths.size(), fusable);
     fused = classes.fused; k6 = classes.k6; split = classes.split;
     wide = PrefillWideKOf(widths.data(), (int)widths.size());
-    if (wide < 0 || (wide > 0 && !fused)) {
-      std::fprintf(stderr,"prefill GEMM: K7 and K8 need groups of one width with the fused packed GEMM\n");
+    if (wide != 0 && !fused) {
+      std::fprintf(stderr,"prefill GEMM: K7 and K8 need the fused packed GEMM\n");
       std::exit(2);
     }
+    if (wide < 0) split = false;  // the class runs cover the split role
     const int step = fused ? kFusedWaves : 4;
     // Packed input transforms derive their items (PrefillInItem) when every
     // job has the same R and I; LinInKernel and mixed groups read a list.
@@ -697,6 +1055,23 @@ struct PrefillLinear {
     count6 = split ? (int)(std::stable_partition(gi.begin(), gi.end(), [&](const Exl3GemmItem& it) {
       return source[it.job].K == 6;
     }) - gi.begin()) : 0;
+    // A wide-mixed fused group runs one fused launch per width class. Items
+    // are disjoint tiles, so the bucket order changes no output.
+    if (wide < 0) {
+      std::vector<int> item_k(gi.size());
+      for (size_t i = 0; i < gi.size(); ++i) item_k[i] = source[gi[i].job].K;
+      const std::vector<int> perm = PrefillClassRuns(item_k.data(), (int)gi.size(), runs);
+      std::vector<Exl3GemmItem> bucketed(gi.size());
+      for (size_t i = 0; i < perm.size(); ++i) bucketed[i] = gi[perm[i]];
+      gi.swap(bucketed);
+      nruns = 0;
+      for (int r = 0; r < 4; ++r)
+        if (runs[r].count > 0) runs[nruns++] = runs[r];
+      static std::atomic<bool> mixed_logged{false};
+      if (!mixed_logged.exchange(true)) {
+        std::fprintf(stderr, "prefill GEMM: wide-mixed group, %d fused launches per run\n", nruns);
+      }
+    }
     if (po > partial_cap || xo > xh_cap || (repack && (source.size() != 1 || source[0].I % 128))) {
       std::fprintf(stderr,"prefill linear workspace is too small\n"); std::exit(1);
     }
@@ -705,15 +1080,16 @@ struct PrefillLinear {
     count=gi.size(); nout=out.size();
     BuildHalf(gj, front_s, wcopy_dst, wcopy_cap);
   }
-  // The half path takes fused K3..6 groups of at least kHalfMinRows rows whose decode copy fits.
+  // The half path takes fused groups of supported widths (K3..8 on Qwen4, K3..6 on Flash-Next)
+  // with at least kHalfMinRows rows whose decode copy fits.
   void BuildHalf(const std::vector<Exl3GemmJob>& gj, const std::vector<int>& front_s, __half* dst, size_t cap) {
     half = false;
-    if (!dst || !fused || wide) return;
+    if (!PrefillHalfGroupAllowed(dst != nullptr, fused, wide)) return;
     size_t need = 0;
     std::vector<HalfGemmJob> hj;
     for (size_t j = 0; j < gj.size(); ++j) {
       const Exl3GemmJob& e = gj[j];
-      if (e.M < kHalfMinRows || (e.I / 16) % kHalfKC) return;
+      if (!PrefillHalfWidthSupported(e.K) || e.M < kHalfMinRows || (e.I / 16) % kHalfKC) return;
       hj.push_back({e.x, dst + need, e.I, e.O, e.M, e.Xrows});
       need += (size_t)e.I * e.O;
     }
@@ -781,6 +1157,32 @@ struct PrefillLinear {
     }
     mark("lin_in");
     if (fused && transform_output) {
+      if (nruns) {
+        for (int i = 0; i < nruns; ++i) {
+          const PrefillClassRun& rn = runs[i];
+          if (rn.k >= 7) {
+#ifdef MODULAR_BUILD
+            if constexpr (sizeof...(EPI) == 0)
+              LaunchPrefillGemmOutWideModular(rn.k, shape.rm, front, linear, gemm, items + rn.off, rn.count);
+            else
+              LaunchPrefillGemmOutWideWithEpi(rn.k, shape.rm, front, linear, gemm, items + rn.off, rn.count, epi...);
+#else
+            LaunchPrefillGemmOutWide(rn.k, shape.rm, front, linear, gemm, items + rn.off, rn.count, epi...);
+#endif
+          } else {
+#ifdef MODULAR_BUILD
+            if constexpr (sizeof...(EPI) == 0)
+              LaunchPrefillGemmOutModular(shape.rm, linear, gemm, items + rn.off, rn.count, rn.k == 6, front);
+            else
+              LaunchPrefillGemmOutWithEpi(shape.rm, linear, gemm, items + rn.off, rn.count, rn.k == 6, front, epi...);
+#else
+            LaunchPrefillGemmOut(shape.rm, linear, gemm, items + rn.off, rn.count, rn.k == 6, front, epi...);
+#endif
+          }
+        }
+        mark("lin_gemm");
+        return;
+      }
       // A split group (4.05 QSA input) ran unfused with LinOutKernel before
       // same values, 27 ms more per 4,096 rows.
       if (half) {

@@ -36,7 +36,7 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual([s.name for s in self.switches], sorted(self.by_name))
 
     def test_every_engine_name_is_registered(self):
-        names = {n for _, text in sources() for n in re.findall(r'CRUCIBLE_[A-Z0-9_]+', text)}
+        names = {n for _, text in sources() for n in re.findall(r'CRUCIBLE_[A-Z0-9_]+', text)} - reg.abi_names()
         self.assertEqual(sorted(names - set(self.by_name)), [], f'add the switch to {REGISTRY}')
         self.assertEqual(sorted(set(self.by_name) - names), [], 'delete the switch that the engine no longer names')
 
@@ -91,6 +91,10 @@ class RegistryTests(unittest.TestCase):
         self.assertIsNotNone(join)
         # X4 (x4-tail) join rows on the prefill-rows default: "16384+128" (the daily env pins its own value).
         self.assertEqual((row.kind, row.default, row.issue, row.decide_by), ('exact-speed', f'{value[1]}+{join[1]}', 24, 20))
+
+    def test_pro_calibration_requires_an_explicit_host_setting(self):
+        row = self.by_name['CRUCIBLE_EXPERIMENTAL_PRO_HIGH_CONF']
+        self.assertEqual((row.module, row.default, row.serve), ('serve', 'off', True))
 
     def test_counts(self):
         result = reg.counts(self.switches)

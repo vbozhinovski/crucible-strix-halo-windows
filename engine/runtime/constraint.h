@@ -5,6 +5,7 @@
 #pragma once
 #include "sampling.h"
 #include "sampling_penalty.h"
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -34,6 +35,8 @@ struct ConstraintSpec {
   std::string kind;
   std::string spec;
   bool reasoning = false;
+  // A mandatory answer cannot end the turn inside reasoning. This affects sampling, not the compiled grammar.
+  bool require_answer = false;
 };
 
 // A fixed-message error: the text never holds schema or output text.
@@ -64,36 +67,80 @@ struct ConstraintCounts {
   int cache_hit = 0;
 };
 
-// The phases of a request: reasoning (no mask) until the think-end token, then the grammar. Rollback undoes both.
+inline bool MaskAllows(std::span<const uint32_t> mask, int token) {
+  return token >= 0 && size_t(token) / 32 < mask.size() && (mask[size_t(token) / 32] >> (token % 32) & 1u);
+}
+// The grammar starts at the think-end token. A mandatory answer also blocks early stops in reasoning.
+// When think_start >= 0 (e.g. Mistral v15 optional [THINK]), a reasoning request starts in kPendingThink:
+// token 0 may either enter reasoning via think_start or enter the grammar directly. Rollback undoes all phases.
 class Constraint {
  public:
   Constraint(std::unique_ptr<GrammarState> grammar, int vocab, int stop_token, bool reasoning,
-             int think_end = kConstraintThinkEnd)
-      : grammar_(std::move(grammar)), vocab_(vocab), stop_(stop_token), think_end_(think_end), armed_(!reasoning) {
-    if (!grammar_ || vocab_ <= 0) throw std::invalid_argument("constraint needs a grammar and a vocabulary");
+             int think_end = kConstraintThinkEnd, int think_start = -1, int think_min_token = 0,
+             std::shared_ptr<const std::vector<uint32_t>> text_mask = nullptr)
+      : grammar_(std::move(grammar)),
+        vocab_(vocab),
+        stop_(stop_token),
+        think_end_(think_end),
+        think_start_(think_start),
+        think_min_token_(think_min_token),
+        text_mask_(std::move(text_mask)),
+        phase_(!reasoning ? Phase::kArmed : (think_start >= 0 ? Phase::kPendingThink : Phase::kInThink)) {
+    if (!grammar_ || vocab_ <= 0 || (text_mask_ && text_mask_->size() != (size_t(vocab_) + 31) / 32))
+      throw std::invalid_argument("constraint needs a grammar and a vocabulary");
   }
-  bool Armed() const { return armed_; }
+  bool Armed() const { return phase_ == Phase::kArmed; }
+  bool Free() const { return phase_ == Phase::kInThink && think_min_token_ <= 0 && !text_mask_; }
   int Vocab() const { return vocab_; }
   int StopToken() const { return stop_; }
-  bool Terminated() const { return armed_ && grammar_->Terminated(); }
+  // A model can list a second end-of-turn ID as ordinary vocabulary. Only the grammar stop can
+  // finish a mandatory answer. Usually all other stops are already absent from the shared mask.
+  bool ExcludeOtherStops(std::span<const int> ids) {
+    if (!text_mask_) return true;
+    std::shared_ptr<std::vector<uint32_t>> local;
+    for (int id : ids) {
+      if (id == stop_) continue;
+      if (!Armed() && (id == think_end_ || id == think_start_)) return false;
+      if (id < 0 || id >= vocab_ || !MaskAllows(*text_mask_, id)) continue;
+      if (!local) local = std::make_shared<std::vector<uint32_t>>(*text_mask_);
+      (*local)[size_t(id) / 32] &= ~(1u << (id % 32));
+    }
+    if (local) text_mask_ = std::move(local);
+    return true;
+  }
+  bool Terminated() const { return phase_ == Phase::kArmed && grammar_->Terminated(); }
   // No token was legal at a choice (DeadEndToken): the session ends the request with kConstraintDeadEndMessage.
   bool DeadEnd() const { return dead_end_; }
   void MarkDeadEnd() { dead_end_ = true; }
   // Commits one token. false: refused, nothing changes.
   bool Accept(int token) {
     if (token < 0 || token >= vocab_) return false;
-    if (!armed_) {
-      if (token == think_end_) { armed_ = true; history_.push_back(kArm); }
-      else history_.push_back(kFree);
+    if (phase_ == Phase::kPendingThink) {
+      if (token == think_start_) {
+        phase_ = Phase::kInThink;
+        history_.push_back(kEnterThink);
+        return true;
+      }
+      if (!AcceptGrammar(token)) return false;
+      phase_ = Phase::kArmed;
+      history_.push_back(kEnterGrammar);
+      ++counts.tokens;
       return true;
     }
-    if (grammar_->Terminated() || !grammar_->Accept(token)) return false;
+    if (phase_ == Phase::kInThink) {
+      if (token == think_end_) { phase_ = Phase::kArmed; history_.push_back(kArm); return true; }
+      if (!AllowsReasoning(token)) return false;
+      history_.push_back(kFree);
+      return true;
+    }
+    if (!AcceptGrammar(token)) return false;
     history_.push_back(kGrammar);
     ++counts.tokens;
     return true;
   }
   bool Allows(int token) {
-    if (!armed_) return token >= 0 && token < vocab_;
+    if (phase_ == Phase::kInThink)
+      return token >= 0 && token < vocab_ && AllowsReasoning(token);
     if (!Accept(token)) return false;
     Rollback(1);
     return true;
@@ -105,9 +152,16 @@ class Constraint {
       const uint8_t kind = history_.back();
       history_.pop_back();
       if (kind == kGrammar) { ++grammar; --counts.tokens; }
-      else if (kind == kArm) {
+      else if (kind == kEnterGrammar) {
+        ++grammar;
+        --counts.tokens;
+        grammar_->Rollback(std::exchange(grammar, 0));
+        phase_ = Phase::kPendingThink;
+      } else if (kind == kArm) {
         if (grammar) grammar_->Rollback(std::exchange(grammar, 0));
-        armed_ = false;
+        phase_ = Phase::kInThink;
+      } else if (kind == kEnterThink) {
+        phase_ = Phase::kPendingThink;
       }
     }
     if (grammar) grammar_->Rollback(grammar);
@@ -124,24 +178,53 @@ class Constraint {
     Rollback(legal);
     return legal;
   }
-  // The legal tokens now, as 32-bit words (all legal in the reasoning phase).
+  // The legal tokens now, as 32-bit words.
   void FillMask(std::vector<uint32_t>& words) {
-    words.assign(size_t(vocab_ + 31) / 32, 0);
-    if (!armed_) {
-      for (int t = 0; t < vocab_; ++t) words[size_t(t) / 32] |= 1u << (t % 32);
+    if (phase_ == Phase::kInThink && text_mask_) {
+      words = *text_mask_;
+      if (think_end_ >= 0 && think_end_ < vocab_) words[size_t(think_end_) / 32] |= 1u << (think_end_ % 32);
+      return;
+    }
+    words.assign((size_t(vocab_) + 31) / 32, 0);
+    if (phase_ == Phase::kInThink) {
+      if (think_min_token_ <= 0) {
+        for (int t = 0; t < vocab_; ++t) words[size_t(t) / 32] |= 1u << (t % 32);
+      } else {
+        if (think_end_ >= 0 && think_end_ < vocab_)
+          words[size_t(think_end_) / 32] |= 1u << (think_end_ % 32);
+        for (int t = think_min_token_; t < vocab_; ++t) words[size_t(t) / 32] |= 1u << (t % 32);
+      }
       return;
     }
     if (!grammar_->Terminated()) grammar_->FillMask(words);
+    if (text_mask_) {
+      const bool complete = MaskAllows(words, stop_);
+      for (size_t i = 0; i < words.size(); ++i) words[i] &= (*text_mask_)[i];
+      if (complete) words[size_t(stop_) / 32] |= 1u << (stop_ % 32);
+    }
+    if (phase_ == Phase::kPendingThink && think_start_ >= 0 && think_start_ < vocab_)
+      words[size_t(think_start_) / 32] |= 1u << (think_start_ % 32);
     // Rows past the vocabulary (pad bits of the last word) are never legal.
     if (vocab_ % 32) words.back() &= (1u << (vocab_ % 32)) - 1;
   }
   ConstraintCounts counts;
 
  private:
-  static constexpr uint8_t kFree = 0, kArm = 1, kGrammar = 2;
+  bool AcceptGrammar(int token) {
+    // Tekken tool controls have sentinel bytes in the matcher but no visible bytes in plain answers.
+    // A mandatory marker must match the visible text, including across a draft or a replay.
+    if (text_mask_ && token != stop_ && !MaskAllows(*text_mask_, token)) return false;
+    return !grammar_->Terminated() && grammar_->Accept(token);
+  }
+  bool AllowsReasoning(int token) const {
+    return token == think_end_ || (text_mask_ ? MaskAllows(*text_mask_, token) : token >= think_min_token_);
+  }
+  enum class Phase : uint8_t { kPendingThink, kInThink, kArmed };
+  static constexpr uint8_t kFree = 0, kArm = 1, kGrammar = 2, kEnterThink = 3, kEnterGrammar = 4;
   std::unique_ptr<GrammarState> grammar_;
-  int vocab_, stop_, think_end_;
-  bool armed_;
+  int vocab_, stop_, think_end_, think_start_, think_min_token_;
+  std::shared_ptr<const std::vector<uint32_t>> text_mask_;
+  Phase phase_;
   bool dead_end_ = false;
   std::vector<uint8_t> history_;
 };
@@ -149,9 +232,6 @@ class Constraint {
 // Builds the request's constraint (compile, cache). Throws ConstraintError with a fixed message.
 using ConstraintFactory = std::function<std::shared_ptr<Constraint>(const ConstraintSpec&)>;
 
-inline bool MaskAllows(std::span<const uint32_t> mask, int token) {
-  return token >= 0 && size_t(token) / 32 < mask.size() && (mask[size_t(token) / 32] >> (token % 32) & 1u);
-}
 // The masked greedy target: the largest logit among legal IDs, ties to the lower ID (as ArgmaxKernel). -1 if no ID
 // is legal. A -inf logit can win only when every legal logit is -inf. Throws "nonfinite model logits" on any NaN or
 // +Inf legal logit (matching sampling::FromLogits).
@@ -204,6 +284,123 @@ int ChooseGreedy(Constraint& c, int greedy, Row&& row) {
   return target;
 }
 
+namespace constraint_detail {
+// Rejects NaN and +Inf (only those fail `v < +Inf` in IEEE 754) in a vectorizable scan.
+inline void RequireUpperFinite(std::span<const float> logits) {
+  constexpr float kPInf = std::numeric_limits<float>::infinity();
+  for (const float v : logits) {
+    if (!(v < kPInf)) throw std::invalid_argument("nonfinite model logits");
+  }
+}
+
+inline void ReplaceHeapTop(std::vector<sampling::Candidate>& heap, const sampling::Candidate& item, float& floor) {
+  if (!sampling::Higher(item, heap.front())) return;
+  std::pop_heap(heap.begin(), heap.end(), sampling::Higher);
+  heap.back() = item;
+  std::push_heap(heap.begin(), heap.end(), sampling::Higher);
+  floor = float(heap.front().value);
+}
+
+inline std::vector<sampling::Candidate> MaskedTopCandidates(std::span<const float> logits,
+                                                            std::span<const uint32_t> mask, size_t k) {
+  constexpr float kPInf = std::numeric_limits<float>::infinity();
+  const size_t n = logits.size(), nwords = mask.size(), word_limit = std::min(nwords, (n + 31) >> 5);
+  std::vector<sampling::Candidate> heap;
+  heap.reserve(std::min(k, n));
+  float floor = -kPInf;
+  bool more_than_k = false;
+  size_t id = 0;
+  // Phase 1: skip all-zero mask words with a vectorizable nonfinite scan until k + 1 legal finite tokens are seen.
+  for (size_t w = 0; w < word_limit && !more_than_k; ++w) {
+    const size_t base = w << 5, end = std::min(base + 32, n);
+    const uint32_t bits = mask[w];
+    if (bits == 0) { RequireUpperFinite(logits.subspan(base, end - base)); id = end; continue; }
+    for (id = base; id < end; ++id) {
+      const float v = logits[id];
+      if (!(v < kPInf)) throw std::invalid_argument("nonfinite model logits");
+      if (!std::isfinite(v) || !((bits >> (id - base)) & 1u)) continue;
+      const sampling::Candidate item{int(id), v};
+      if (heap.size() < k) {
+        heap.push_back(item);
+        std::push_heap(heap.begin(), heap.end(), sampling::Higher);
+        if (heap.size() == k) floor = float(heap.front().value);
+      } else {
+        more_than_k = true;
+        ReplaceHeapTop(heap, item, floor);
+        ++id;
+        break;
+      }
+    }
+  }
+  // Phase 2: any finite v <= floor loses to every heap entry (strictly larger ID); NaN/+Inf fail `v <= floor`.
+  if (more_than_k) {
+    for (; id < n; ++id) {
+      const float v = logits[id];
+      if (v <= floor) continue;
+      if (!(v < kPInf)) throw std::invalid_argument("nonfinite model logits");
+      const size_t w = id >> 5;
+      if (std::isfinite(v) && w < nwords && ((mask[w] >> (id & 31)) & 1u))
+        ReplaceHeapTop(heap, {int(id), v}, floor);
+    }
+  } else if (id < n) {
+    RequireUpperFinite(logits.subspan(id));
+  }
+  // Any active top_k sums in rank order so MaskedKeyedDraw matches FromLogits and FromShortlist
+  // bit for bit even when legal_count <= top_k.
+  std::sort(heap.begin(), heap.end(), sampling::Higher);
+  return heap;
+}
+
+inline std::vector<sampling::Candidate> MaskedAllCandidates(std::span<const float> logits,
+                                                            std::span<const uint32_t> mask) {
+  constexpr float kPInf = std::numeric_limits<float>::infinity();
+  const size_t n = logits.size(), nwords = mask.size(), word_limit = std::min(nwords, (n + 31) >> 5);
+  size_t cap = 0;
+  for (size_t w = 0; w < word_limit; ++w) cap += size_t(__builtin_popcount(mask[w]));
+  std::vector<sampling::Candidate> candidates;
+  candidates.reserve(std::min(cap, n));
+  size_t id = 0;
+  for (size_t w = 0; w < word_limit; ++w) {
+    const size_t base = w << 5, end = std::min(base + 32, n);
+    const uint32_t bits = mask[w];
+    if (bits == 0) {
+      RequireUpperFinite(logits.subspan(base, end - base));
+      id = end;
+      continue;
+    }
+    for (id = base; id < end; ++id) {
+      const float v = logits[id];
+      if (!(v < kPInf)) throw std::invalid_argument("nonfinite model logits");
+      if (((bits >> (id - base)) & 1u) && std::isfinite(v)) candidates.push_back({int(id), v});
+    }
+  }
+  if (id < n) RequireUpperFinite(logits.subspan(id));
+  return candidates;
+}
+
+// Upper bound for the unmasked per-candidate Allows() fast path in ChooseKeyed: above 64, FillMask plus
+// MaskedTopCandidates is faster and avoids O(k) grammar probes and O(k^2) membership scans on large top_k.
+inline constexpr int kFastTopKMax = 64;
+
+// Proves legal_count > top_k by finding one finite legal token outside `top` within a bounded probe.
+inline bool HasExtraLegalFinite(Constraint& c, std::span<const float> logits,
+                                std::span<const sampling::Candidate> top) {
+  constexpr int kMaxProbes = 32;
+  int probes = 0;
+  for (size_t id = 0; id < logits.size() && probes < kMaxProbes; ++id) {
+    if (!std::isfinite(logits[id])) continue;
+    bool in_top = false;
+    for (const sampling::Candidate& cand : top) {
+      if (cand.token == int(id)) { in_top = true; break; }
+    }
+    if (in_top) continue;
+    ++probes;
+    if (c.Allows(int(id))) return true;
+  }
+  return false;
+}
+}  // namespace constraint_detail
+
 // Sampled: grammar mask first, then filters (temperature, top_k, top_p, min_p), then the keyed race. Any NaN or +Inf
 // logit throws "nonfinite model logits". Returns -1 when no legal token has a finite logit.
 inline int MaskedKeyedDraw(std::span<const float> logits, const sampling::Options& options,
@@ -211,33 +408,41 @@ inline int MaskedKeyedDraw(std::span<const float> logits, const sampling::Option
   if (logits.empty()) throw std::invalid_argument("empty logits or mismatched token mapping");
   if (const std::string error = options.Error(std::numeric_limits<int>::max()); !error.empty())
     throw std::invalid_argument(error);
-  size_t legal_cap = 0;
-  for (const uint32_t word : mask) legal_cap += size_t(__builtin_popcount(word));
-  legal_cap = std::min(legal_cap, logits.size());
-  std::vector<float> legal_logits;
-  std::vector<int> legal_ids;
-  legal_logits.reserve(legal_cap);
-  legal_ids.reserve(legal_cap);
-  const size_t n = logits.size(), nwords = mask.size();
-  for (size_t id = 0; id < n; ++id) {
-    const float v = logits[id];
-    if (std::isnan(v) || v == std::numeric_limits<float>::infinity())
-      throw std::invalid_argument("nonfinite model logits");
-    const size_t w = id >> 5;
-    if (w < nwords && ((mask[w] >> (id & 31)) & 1u) && std::isfinite(v)) {
-      legal_logits.push_back(v);
-      legal_ids.push_back(int(id));
+  if (options.temperature == 0) {
+    const size_t n = logits.size(), nwords = mask.size();
+    int best = -1;
+    float best_v = -std::numeric_limits<float>::infinity();
+    for (size_t id = 0; id < n; ++id) {
+      const float v = logits[id];
+      if (std::isnan(v) || v == std::numeric_limits<float>::infinity())
+        throw std::invalid_argument("nonfinite model logits");
+      const size_t w = id >> 5;
+      if (w < nwords && ((mask[w] >> (id & 31)) & 1u) && std::isfinite(v) && (best < 0 || v > best_v)) {
+        best = int(id);
+        best_v = v;
+      }
     }
+    return best;
   }
-  if (legal_logits.empty()) return -1;
-  return sampling::FromLogits(legal_logits, options, legal_ids).KeyedSample(seed, position);
+  if (options.top_k > 0 && size_t(options.top_k) < logits.size()) {
+    auto candidates = constraint_detail::MaskedTopCandidates(logits, mask, size_t(options.top_k));
+    if (candidates.empty()) return -1;
+    return sampling::FromCandidates(std::move(candidates), options, true).KeyedSample(seed, position);
+  }
+  auto candidates = constraint_detail::MaskedAllCandidates(logits, mask);
+  if (candidates.empty()) return -1;
+  const bool rank_order = options.top_k > 0 && options.top_p < 1;
+  if (rank_order) std::sort(candidates.begin(), candidates.end(), sampling::Higher);
+  return sampling::FromCandidates(std::move(candidates), options, rank_order).KeyedSample(seed, position);
 }
 // Commits the returned token. Unarmed (reasoning) or unfiltered draws keep the lazy unmasked fast path; when armed
-// with top_k, top_p or min_p, the grammar mask runs before the filters.
+// with top_k, top_p or min_p, the grammar mask runs before the filters. When top_k > 0 and every global top-k
+// candidate is legal (with at least one extra legal finite token), the unmasked top-k set equals the masked top-k set
+// bit-for-bit without building a full vocabulary bitmask.
 inline int ChooseKeyed(Constraint& c, std::span<const float> logits, const sampling::Options& options,
                        uint64_t seed, uint64_t position) {
   const bool filtered = options.top_k > 0 || options.top_p < 1 || options.min_p > 0;
-  if (!c.Armed() || !filtered) {
+  if (c.Free() || !filtered) {
     const int drawn = sampling::FromLogits(logits, options).KeyedSample(seed, position);
     if (c.Accept(drawn)) return drawn;
     const auto start = std::chrono::steady_clock::now();
@@ -248,6 +453,23 @@ inline int ChooseKeyed(Constraint& c, std::span<const float> logits, const sampl
     if (target < 0 || !c.Accept(target)) return constraint_detail::DeadEndToken(c);
     c.counts.fallback_us += constraint_detail::Since(start);
     return target;
+  }
+  if (options.temperature > 0 && options.top_k > 0 && options.top_k <= constraint_detail::kFastTopKMax &&
+      size_t(options.top_k) < logits.size()) {
+    if (const std::string error = options.Error(std::numeric_limits<int>::max()); !error.empty())
+      throw std::invalid_argument(error);
+    auto top = sampling::TopCandidates(logits, {}, size_t(options.top_k));
+    if (top.size() == size_t(options.top_k)) {
+      bool all_legal = true;
+      for (const sampling::Candidate& cand : top) {
+        if (!c.Allows(cand.token)) { all_legal = false; break; }
+      }
+      if (all_legal && constraint_detail::HasExtraLegalFinite(c, logits, top)) {
+        const int target = sampling::FromCandidates(std::move(top), options, true).KeyedSample(seed, position);
+        if (target < 0 || !c.Accept(target)) return constraint_detail::DeadEndToken(c);
+        return target;
+      }
+    }
   }
   const auto start = std::chrono::steady_clock::now();
   std::vector<uint32_t> mask;
@@ -302,20 +524,17 @@ template <class CopyRow>
 std::vector<int> AcceptRows(Constraint* c, std::span<const int> input, std::span<const int> greedy,
                             const sampling::Options& options, uint64_t next, std::span<const float> logits, size_t vocab,
                             CopyRow&& copy_row, sampling::PenaltyHistory* penalties = nullptr,
-                            const std::optional<sampling::Options>* output_sampling = nullptr,
-                            int think_end_id = -1, bool in_thinking = false) {
+                            const sampling::Phases& phases = {}, sampling::Phase phase = sampling::Phase::Output) {
   if (!c) throw std::logic_error("AcceptRows needs a constraint");
-  static const std::optional<sampling::Options> kNoOutput;
-  const auto& output_opt = output_sampling ? *output_sampling : kNoOutput;
   const int depth = int(input.size()) - 1;
   const bool history_active = penalties && penalties->Active();
   std::optional<sampling::ProvisionalTokens> drafts_seen;
   if (history_active) drafts_seen.emplace(*penalties);
-  bool thinking = in_thinking;
   std::vector<int> verified;
   for (int row = 0; row <= depth; ++row) {
-    const sampling::Options& active = sampling::ActiveSampling(options, output_opt, thinking);
-    const bool row_penalized = active.Penalized();
+    const sampling::Options& active = phases.Active(options, phase);
+    const bool row_penalized = active.Penalized() &&
+        !(history_active && size_t(row) < greedy.size() && penalties->DryKeepsGreedy(active, greedy[size_t(row)]));
     const bool row_sampled = active.temperature > 0;
     std::vector<float> lazy_row;
     const auto row_logits = [&]() -> std::span<const float> {
@@ -340,7 +559,7 @@ std::vector<int> AcceptRows(Constraint* c, std::span<const int> input, std::span
       target = ChooseGreedy(*c, greedy[size_t(row)], row_copy);
     }
     verified.push_back(target);
-    if (thinking && think_end_id >= 0 && target == think_end_id) thinking = false;
+    phase = phases.Next(phase, target);
     if (row == depth || target != input[size_t(row) + 1] || target == c->StopToken() || c->Terminated() ||
         c->DeadEnd())
       break;

@@ -1,10 +1,8 @@
 // Persistent R=1 attention-side prototype. MoE remains a separate opaque stage.
 #pragma once
 // Serial decode only: R=1, no replay, commit 1. The launch checks the contract.
-#ifndef CRUCIBLE_PERSISTENT_GDN_SERIAL
-#define CRUCIBLE_PERSISTENT_GDN_SERIAL 1
-#endif
-#include "../model/flashnext/model.h"
+#include "../model/flashnext/geometry.h"
+#include "weight_views.h"
 #include "../exl3/plans.h"
 #include "../exl3/exl3_ring.h"
 #include "persistent_ops.h"
@@ -174,7 +172,19 @@ PersistentGdnKernel(PersistentGdnArgs a) {
     persistent_gdn::RingPhase<true, Front>(a.out, payload, ring, xs, seq, ct);
     return;
   }
-  persistent_gdn::StampClock(a.clocks, ct, 0);
+  // This kernel takes one by-value argument at offset zero. Read the fields for each phase
+  // from the immutable kernarg segment. Otherwise clang 24 keeps the clock and projection
+  // pointers live across the recurrence and spills barrier targets into vector lanes.
+  auto reload = [&] {
+#if defined(__HIP_DEVICE_COMPILE__) && __clang_major__ >= 24
+    uintptr_t ptr = reinterpret_cast<uintptr_t>(__builtin_amdgcn_kernarg_segment_ptr());
+    asm volatile("" : "+s"(ptr));
+    return lin_ring::ReadUniformDesc(reinterpret_cast<const PersistentGdnArgs*>(ptr), 0);
+#else
+    return a;
+#endif
+  };
+  persistent_gdn::StampClock(reload().clocks, ct, 0);
 #if CRUCIBLE_PERSISTENT_HC_PIPE == 2
   PersistentHcDotsRing(ct, a.hc.M, a.H, a.dots, a.ss, reinterpret_cast<float*>(xs), payload, ring, seq);
 #elif CRUCIBLE_PERSISTENT_HC_PIPE
@@ -185,7 +195,7 @@ PersistentGdnKernel(PersistentGdnArgs a) {
     PersistentHcDots<1>(ct, task, a.hc.fn, a.hc.M, a.H, a.dots, a.ss);
 #endif
   PersistentGridBarrier(ct);
-  persistent_gdn::StampClock(a.clocks, ct, 1);
+  persistent_gdn::StampClock(reload().clocks, ct, 1);
 #if CRUCIBLE_PERSISTENT_HC_PIPE == 2
   PersistentHcMixRing(ct, a.hc.w1, a.dots, a.hc.M, a.ss, a.H, a.x, a.post, payload, ring, seq);
 #elif CRUCIBLE_PERSISTENT_HC_PIPE
@@ -195,34 +205,38 @@ PersistentGdnKernel(PersistentGdnArgs a) {
     PersistentHcMix<1>(ct, task, a.hc.up, a.hc.w1, a.dots, a.hc.M, a.ss, a.H, a.x, a.post);
 #endif
   PersistentGridBarrier(ct);
-  persistent_gdn::StampClock(a.clocks, ct, 2);
+  persistent_gdn::StampClock(reload().clocks, ct, 2);
   for (int task = blockIdx.x; task < (a.in.nin + 7) / 8; task += gridDim.x)
     PersistentLinIn(ct, task, a.in.jobs, a.in.in, a.in.nin);
   PersistentGridBarrier(ct);
-  persistent_gdn::StampClock(a.clocks, ct, 3);
+  persistent_gdn::StampClock(reload().clocks, ct, 3);
   persistent_gdn::RingPhase<false, Front>(a.in, payload, ring, xs, seq, ct);
   PersistentGridBarrier(ct);
-  persistent_gdn::StampClock(a.clocks, ct, 4);
+  persistent_gdn::StampClock(reload().clocks, ct, 4);
   for (int task = blockIdx.x; task < (a.in.nout + 7) / 8; task += gridDim.x)
     PersistentLinOut(ct, task, a.in.jobs, a.in.out, a.in.nout);
   PersistentGridBarrier(ct);
-  persistent_gdn::StampClock(a.clocks, ct, 5);
-  for (int task = blockIdx.x; task < kGdnHeads; task += gridDim.x) PersistentGdn(ct, task, a.gdn);
+  persistent_gdn::StampClock(reload().clocks, ct, 5);
+  for (int task = blockIdx.x; task < kGdnHeads; task += gridDim.x) {
+    PersistentGdn(ct, task, reload().gdn);
+  }
+  ct.grid = reload().bar;
+  const PersistentLinear output = reload().out;
   PersistentGridBarrier(ct);
-  persistent_gdn::StampClock(a.clocks, ct, 6);
-  persistent_gdn::RingPhase<false, Front>(a.out, payload, ring, xs, seq, ct);
+  persistent_gdn::StampClock(reload().clocks, ct, 6);
+  persistent_gdn::RingPhase<false, Front>(output, payload, ring, xs, seq, ct);
   PersistentGridBarrier(ct);
-  persistent_gdn::StampClock(a.clocks, ct, 7);
-  for (int task = blockIdx.x; task < (a.out.nout + 7) / 8; task += gridDim.x)
-    PersistentLinOut(ct, task, a.out.jobs, a.out.out, a.out.nout);
+  persistent_gdn::StampClock(reload().clocks, ct, 7);
+  for (int task = blockIdx.x; task < (output.nout + 7) / 8; task += gridDim.x)
+    PersistentLinOut(ct, task, output.jobs, output.out, output.nout);
   PersistentGridBarrier(ct);
-  persistent_gdn::StampClock(a.clocks, ct, 8);
+  persistent_gdn::StampClock(reload().clocks, ct, 8);
   // Every block has left its last grid wait before it counts its exit, so the
   // last block can zero both words for the next launch without a memset.
   if (ct.t == 0 &&
-      __hip_atomic_fetch_add(a.bar + 1, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1) {
-    __hip_atomic_store(a.bar, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    __hip_atomic_store(a.bar + 1, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      __hip_atomic_fetch_add(ct.grid + 1, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1) {
+    __hip_atomic_store(ct.grid, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    __hip_atomic_store(ct.grid + 1, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
   }
 }
 
@@ -252,12 +266,10 @@ inline int PersistentGdnBlocks(size_t dynamic_lds) {
 // that is not co-resident never passes its first grid barrier.
 inline void LaunchPersistentGdn(PersistentGdnArgs a, size_t dynamic_lds, int blocks, bool front,
                                  hipStream_t stream = nullptr) {
-#if CRUCIBLE_PERSISTENT_GDN_SERIAL
   if (a.gdn.R != 1 || a.gdn.replay != 0 || a.gdn.commit != 1) {
     std::fprintf(stderr, "serial persistent GDN needs R=1, replay=0, commit=1\n");
     std::exit(2);
   }
-#endif
   const size_t lds = PersistentGdnLds(dynamic_lds);
   if (front) PersistentGdnKernel<true><<<blocks, 320, lds, stream>>>(a);
   else PersistentGdnKernel<false><<<blocks, 320, lds, stream>>>(a);

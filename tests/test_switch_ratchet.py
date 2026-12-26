@@ -9,15 +9,18 @@ fails, and a removed name fails until the ceiling is lowered to the new count.
 from collections import Counter
 from pathlib import Path
 import re
+import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+import switch_registry as reg  # noqa: E402
 REGISTRY = 'engine/switches.h'
 # A raw read: getenv (also std::getenv and secure_getenv) or the environ array.
 RAW_READ = re.compile(r'\b(?:secure_)?getenv\s*\(\s*([^()]*?)\s*\)|\b(environ)\b')
 
 # Lower it when a switch name leaves engine/ and kernels/. Never raise it. Target: 65 or fewer (user, Oct 10).
-SWITCH_CEILING = 65  # merge rule: Wave 1 Arch 3 Phase 0 retired 3 expired switches (65 -> 62); CRUCIBLE_GDN_STATE_BF16 adds one (62 -> 63); CRUCIBLE_LOOP_ADAPTER adds one (63 -> 64); CRUCIBLE_UMA_OVERLAP (opt-in coherent UMA PLE ring) adds one (64 -> 65, at target 65).
+SWITCH_CEILING = 71  # merge rule: Wave 1 Arch 3 Phase 0 retired 3 expired switches (65 -> 62); CRUCIBLE_GDN_STATE_BF16 adds one (62 -> 63); CRUCIBLE_LOOP_ADAPTER adds one (63 -> 64); CRUCIBLE_UMA_OVERLAP adds one (64 -> 65); v0.44.24 runtime MoE routing profile switches CRUCIBLE_MOE_TOP_K and CRUCIBLE_MOE_ALPHA_NORM add two kProfile switches (65 -> 67); CRUCIBLE_HEAD_SCREEN (2-bit lm_head screen rollback/auto toggle) adds one (67 -> 68); CRUCIBLE_NEMO_REUSE_REPLY (#268 default-on Nano decode reuse, =0 rollback; remove after one clean release train, ceiling back to 68) adds one (68 -> 69); CRUCIBLE_ROUTER_BIAS (thinking-phase MoE router bias sidecar, kProfile) adds one (69 -> 70); CRUCIBLE_EXPERIMENTAL_PRO_HIGH_CONF (experimental Qwen4 pro DeepConf opt-in; remove when graduated to CLI or dropped, ceiling back to 70) adds one (70 -> 71).
 # retire-pf19 left 54, CRUCIBLE_DEBUG_NONFINITE adds one,
 # CRUCIBLE_PLE_BF16 (16-bit n-gram table) adds one,
 # CRUCIBLE_EXACT_RESUME (exact resume of off-grid End points, exactly one new switch) adds one,
@@ -25,7 +28,7 @@ SWITCH_CEILING = 65  # merge rule: Wave 1 Arch 3 Phase 0 retired 3 expired switc
 # CRUCIBLE_LAZY_SHADOW (cache-direct, the soak check of the lazy direct spill, a diagnostic; needs the merge rule's OK) adds one
 # CRUCIBLE_PERSISTENT_GDN_DEPENDENT_LDS (dead build macro) goes
 #
-# CRUCIBLE_GDN_VERIFY (default 0, decide_by 20) adds one
+# CRUCIBLE_GDN_VERIFY (default 1, decide_by 20) adds one
 # CRUCIBLE_PERSISTENT_GDN_LIMIT_LOADS (dead build macro) goes
 # CRUCIBLE_DRAFT_HEAD (default exl3, decide_by 20) adds one,
 # CRUCIBLE_PERSISTENT_GDN_WAVES (build macro) goes
@@ -35,7 +38,7 @@ SWITCH_CEILING = 65  # merge rule: Wave 1 Arch 3 Phase 0 retired 3 expired switc
 # CRUCIBLE_ABLATE_MODE (per-request abliteration: one engine process serves stock and ablated requests,
 # selected per request; the server passes it, so it must be a registered serve switch) adds one;
 # needs the merge rule's OK
-# CRUCIBLE_SPEC_SPAN (default 8, decide_by 20) adds one;
+# CRUCIBLE_SPEC_SPAN (default 16 with an adaptive copy depth, 8 is the rollback, decide_by 20) adds one;
 # it needs the merge rule's OK (span 13 copy path)
 # CRUCIBLE_TWIN (twin prompts, default 0, decide_by 20) adds one;
 # the ceiling went from 63 to 64 (Nov 16). Removal condition: remove (path unconditional under
@@ -99,7 +102,7 @@ def raw_reads(directories=('engine', 'kernels'), suffixes=None):
 
 
 def switch_names():
-    return {name for _, text in sources() for name in re.findall(r'CRUCIBLE_[A-Z0-9_]+', text)}
+    return {name for _, text in sources() for name in re.findall(r'CRUCIBLE_[A-Z0-9_]+', text)} - reg.abi_names()
 
 
 class SwitchRatchetTests(unittest.TestCase):

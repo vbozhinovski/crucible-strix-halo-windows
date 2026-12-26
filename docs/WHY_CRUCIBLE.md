@@ -5,7 +5,7 @@ It makes five deliberate design choices to fit this hardware, protect output qua
 
 ## 1. EXL3 vs GGUF on Strix Halo
 
-Strix Halo pairs a Radeon 8060S GPU with 96 GB or 128 GB of unified LPDDR5X-8000 memory.
+Strix Halo pairs a Radeon 8060S GPU with 64, 96 or 128 GB of unified LPDDR5X-8000 memory.
 The memory bus has a 256 GB/s theoretical ceiling.
 Real per-matrix decode streams run near a 212 GB/s unified memory ceiling.
 Measured streams reach 209 to 213 GB/s at 16 MiB matrices and 245.5 GB/s on 2 GiB cold streams.
@@ -56,7 +56,7 @@ When `./crucible setup --private-runtime yes` runs:
 - Setup requires no root privileges and touches no system packages.
 - `./crucible uninstall` removes the private runtime folder cleanly.
 
-Supported system ROCm installations (`10.1` or newer, and `7.2.4`) work directly without the private download.
+Supported system ROCm installations (`10.2+`) work directly without the private download. Systems on older ROCm (such as `7.x`) can run `./crucible setup --private-runtime yes` without replacing system packages.
 
 ## 4. Unified Memory, GTT, and CMA Layout
 

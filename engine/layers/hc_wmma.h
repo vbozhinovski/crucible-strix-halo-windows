@@ -70,6 +70,10 @@ struct HcWScratch {
   // CRUCIBLE_HC_MIX_HI=1 (hc_mix_hi.h): the mid stores a zero low half of t, so the low rows of each mix tile
   // add +0 and the mix uses the fp16 high half only. Every R keeps one arithmetic.
   bool hi_only = false;
+  float* part32 = nullptr;   // [kHcWKs][kStreams][32][kHcWPad] single-pass R=9..32 dots partials
+  float* pss32 = nullptr;    // [kHcWKs][kStreams][32][4] per-wave square-sum partials
+  float* inv32 = nullptr;    // [32][kStreams] 1 / rms
+  __half* thi32 = nullptr;   // [32][kRank] t fp16
 };
 
 template <int KS>

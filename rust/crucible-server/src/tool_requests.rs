@@ -1,0 +1,467 @@
+//! server/tool_requests.py: normalize the OpenAI tool fields and history before the template sees them.
+use crate::api::text_content;
+use crate::dict;
+use crate::error::ApiError;
+use crucible_chat::{Dict, Value};
+
+fn name_ok(s: &str) -> bool {
+    (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub fn function_name(value: Option<&Value>, field: &str) -> Result<String, ApiError> {
+    match value {
+        Some(Value::Str(s)) if name_ok(s) => Ok(s.clone()),
+        _ => Err(ApiError::param("Function names must use 1 to 64 letters, digits, underscores, or hyphens.", field)),
+    }
+}
+
+/// validate_tools
+pub fn validate_tools(value: &Value) -> Result<Vec<Value>, ApiError> {
+    crate::validation::validate_tools(value)
+}
+
+/// validate_choice
+pub fn validate_choice(value: &Value, tools: &[Value]) -> Result<Value, ApiError> {
+    if let Value::Str(s) = value {
+        if ["auto", "none", "required"].contains(&s.as_str()) {
+            if s == "required" && tools.is_empty() {
+                return Err(ApiError::param("tool_choice required needs at least one tool.", "tool_choice"));
+            }
+            return Ok(value.clone());
+        }
+    }
+    if let Value::Dict(d) = value {
+        let keys_ok = d.len() == 2 && d.contains_key("type") && d.contains_key("function");
+        if keys_ok && d.get("type").and_then(Value::as_str) == Some("function") {
+            if let Some(Value::Dict(f)) = d.get("function") {
+                if f.len() == 1 && f.contains_key("name") {
+                    let name = function_name(f.get("name"), "tool_choice")?;
+                    let advertised = tools.iter().any(|t| {
+                        t.get("function").and_then(|f| f.get("name")).and_then(Value::as_str) == Some(name.as_str())
+                    });
+                    if advertised {
+                        return Ok(Value::Dict(
+                            dict! {"type" => "function", "function" => Value::Dict(dict! {"name" => name})},
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Err(ApiError::param("tool_choice must be auto, none, required, or one advertised function.", "tool_choice"))
+}
+
+fn history_calls(value: &Value) -> Result<Vec<Value>, ApiError> {
+    checked_history_calls(value).map_err(|e| e.with_code("invalid_tool_call_history"))
+}
+
+fn checked_history_calls(value: &Value) -> Result<Vec<Value>, ApiError> {
+    let Value::List(calls) = value else {
+        return Err(ApiError::param("Assistant tool_calls must be a list of at most 128 calls.", "messages"));
+    };
+    if calls.len() > 128 {
+        return Err(ApiError::param("Assistant tool_calls must be a list of at most 128 calls.", "messages"));
+    }
+    let mut result = vec![];
+    for call in calls {
+        let ok = match call {
+            Value::Dict(d) => {
+                // Open WebUI keeps the index of the stream delta in its history.
+                let index = usize::from(matches!(d.get("index"), Some(Value::Int(_) | Value::Null)));
+                d.len() == 3 + index
+                    && d.contains_key("id")
+                    && d.contains_key("type")
+                    && d.contains_key("function")
+                    && d.get("type").and_then(Value::as_str) == Some("function")
+                    && matches!(d.get("id"), Some(Value::Str(s)) if (1..=256).contains(&s.chars().count()))
+            }
+            _ => false,
+        };
+        if !ok {
+            return Err(ApiError::param(
+                "Each assistant tool call needs id, type function, and a function object.",
+                "messages",
+            ));
+        }
+        let function = call.get("function").unwrap();
+        let fok = matches!(function, Value::Dict(f) if f.contains_key("name") && f.contains_key("arguments")
+            && f.iter().all(|(key, value)| matches!(key.as_str(), "name" | "arguments") || value.is_null()));
+        if !fok {
+            return Err(ApiError::param("Each tool call function needs name and arguments.", "messages"));
+        }
+        let id = crate::validation::json_value(call.get("id").unwrap(), "messages")?;
+        let name = function_name(function.get("name"), "messages")?;
+        let arguments = crate::validation::history_arguments(function.get("arguments").unwrap(), "messages")?;
+        result.push(Value::Dict(dict! {"id" => id, "type" => "function",
+        "function" => Value::Dict(dict! {"name" => name, "arguments" => arguments})}));
+    }
+    Ok(result)
+}
+
+const ROLES: [&str; 4] = ["system", "user", "assistant", "tool"];
+
+fn message_content(
+    content: Option<&Value>,
+    role: &str,
+    vision: Option<&Value>,
+    images: &mut Vec<crate::vision::VisionImage>,
+) -> Result<Value, ApiError> {
+    let Some(Value::List(parts)) = content else {
+        return Ok(Value::Str(text_content(content)?));
+    };
+    let urls = parts.iter().map(crate::vision_input::image_url_of).collect::<Result<Vec<_>, _>>()?;
+    if urls.iter().all(Option::is_none) {
+        return Ok(Value::Str(text_content(content)?));
+    }
+    let Some(vision) = vision else {
+        return Err(ApiError::param(
+            "This server runs without image input. Start it with --vision to send images.",
+            "messages",
+        ));
+    };
+    if role != "user" && role != "tool" {
+        return Err(ApiError::param("Images are supported in user and tool messages only.", "messages"));
+    }
+    let mut out = vec![];
+    for (part, url) in parts.iter().zip(urls) {
+        match url {
+            None => out.push(Value::Dict(
+                dict! {"type" => "text", "text" => text_content(Some(&Value::List(vec![part.clone()])))?},
+            )),
+            Some(url) => {
+                images.push(crate::vision_input::decode_url(&url, vision, images)?);
+                out.push(Value::Dict(dict! {"type" => "image"}));
+            }
+        }
+    }
+    Ok(Value::List(out))
+}
+
+/// A tool result can hold the text parts of the Responses API, as Open WebUI keeps its results in that form.
+fn tool_text_parts(content: Option<&Value>) -> Option<Value> {
+    let parts = content?.as_list()?;
+    let kind = |part: &Value| matches!(part.get("type").and_then(Value::as_str), Some("input_text" | "output_text"));
+    if !parts.iter().any(kind) {
+        return None;
+    }
+    let text = |part: &Value| match part {
+        Value::Dict(fields) if kind(part) => {
+            let mut fields = fields.clone();
+            fields.insert("type".into(), Value::str("text"));
+            Value::Dict(fields)
+        }
+        _ => part.clone(),
+    };
+    Some(Value::List(parts.iter().map(text).collect()))
+}
+
+/// tool_requests.normalize_message
+pub fn normalize_message(
+    item: &Value,
+    index: usize,
+    vision: Option<&Value>,
+    images: &mut Vec<crate::vision::VisionImage>,
+) -> Result<Value, ApiError> {
+    let place = format!("messages[{index}]");
+    let Value::Dict(item) = item else {
+        return Err(ApiError::param(format!("{place} must be an object."), "messages"));
+    };
+    let role_value = item.get("role");
+    let role = role_value.and_then(Value::as_str);
+    let mut allowed: Vec<&str> = vec!["role", "content", "reasoning_content", "reasoning"];
+    if role == Some("assistant") {
+        allowed.push("tool_calls");
+    }
+    if role == Some("tool") {
+        allowed.push("tool_call_id");
+        allowed.push("name");
+    }
+    // Client libraries write each field of their message type: null, or an empty list of annotations or tool_calls.
+    let empty = |key: &str, value: &Value| {
+        value.is_null()
+            || (matches!(key, "annotations" | "tool_calls") && value.as_list().is_some_and(|list| list.is_empty()))
+    };
+    let mut extra: Vec<&String> =
+        item.iter().filter(|(k, v)| !allowed.contains(&k.as_str()) && !empty(k, v)).map(|(k, _)| k).collect();
+    extra.sort_by(|a, b| crucible_chat::surrogates::py_cmp(a, b)); // Python's str order (a lone surrogate)
+    if !extra.is_empty() {
+        let mut names: Vec<String> = extra.iter().take(8).map(|n| n.chars().take(64).collect()).collect();
+        let mut joined = names.join(", ");
+        if extra.len() > 8 {
+            joined.push_str(", ...");
+        }
+        names.clear();
+        let label = match role {
+            Some(r) if ROLES.contains(&r) => format!(" ({r})"),
+            _ => String::new(),
+        };
+        let mut sorted = allowed.clone();
+        sorted.sort();
+        return Err(ApiError::param(
+            format!("{place}{label} has unsupported fields: {joined}. This role accepts: {}.", sorted.join(", ")),
+            "messages",
+        ));
+    }
+    // These templates have one instruction slot. Keep its position check for developer messages too.
+    let role = if role == Some("developer") { Some("system") } else { role };
+    let Some(role) = role.filter(|r| ROLES.contains(r)) else {
+        return Err(ApiError::param(
+            format!("{place}: use system first, then user, assistant, or tool messages."),
+            "messages",
+        ));
+    };
+    if role == "system" && index != 0 {
+        return Err(ApiError::param(
+            format!("{place}: use system first, then user, assistant, or tool messages."),
+            "messages",
+        ));
+    }
+    let mut texts: Vec<String> = vec![];
+    for key in ["reasoning_content", "reasoning"] {
+        match item.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::Str(s)) => {
+                if !s.is_empty() {
+                    texts.push(s.clone());
+                }
+            }
+            Some(_) => return Err(ApiError::param(format!("{place} {key} must be a string."), "messages")),
+        }
+    }
+    if texts.len() == 2 && texts[0] != texts[1] {
+        return Err(ApiError::param(
+            format!("{place} has reasoning and reasoning_content with different text. Send one of them, or the same text in both."),
+            "messages",
+        ));
+    }
+    let reasoning = texts.first().cloned().unwrap_or_default();
+    let calls = match item.get("tool_calls") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(history_calls(v)?),
+    };
+    let empty = match item.get("content") {
+        None | Some(Value::Null) => role == "assistant" || role == "tool",
+        Some(Value::List(parts)) => role == "tool" && parts.is_empty(),
+        _ => false,
+    };
+    let content = if empty {
+        Value::str("")
+    } else {
+        let parts = if role == "tool" { tool_text_parts(item.get("content")) } else { None };
+        message_content(parts.as_ref().or(item.get("content")), role, vision, images)?
+    };
+    let mut result = dict! {"role" => role, "content" => crate::validation::json_value(&content, "messages")?,
+    "reasoning_content" => crate::validation::json_value(&Value::Str(reasoning), "messages")?};
+    if let Some(c) = calls.filter(|c| !c.is_empty()) {
+        result.insert("tool_calls".into(), Value::List(c));
+    }
+    if role == "tool" {
+        match item.get("tool_call_id") {
+            Some(Value::Str(s)) if !s.is_empty() => {
+                result
+                    .insert("tool_call_id".into(), crate::validation::json_value(&Value::Str(s.clone()), "messages")?);
+            }
+            _ => return Err(ApiError::param(format!("{place} (tool) needs a tool_call_id."), "messages")),
+        }
+        if let Some(name) = item.get("name").filter(|name| !name.is_null()) {
+            result.insert("name".into(), Value::Str(function_name(Some(name), "messages")?));
+        }
+    }
+    Ok(Value::Dict(result))
+}
+
+/// Qwen4 and GLM render parallel replies in call order. Visit intact replies in that order before
+/// message_content splits the images from their captions. Keep original indices for validation errors.
+/// Only reorder a complete group: the validated call IDs are unique, so a match for every ID is a permutation.
+fn tool_image_order(items: &[Value], start: usize, pending: &[(String, String)]) -> Option<Vec<usize>> {
+    let results = items.get(start..start + pending.len())?;
+    if !results.iter().any(|r| {
+        r.get("content")
+            .and_then(Value::as_list)
+            .is_some_and(|parts| parts.iter().any(|p| p.get("image_url").is_some() || p.get("image").is_some()))
+    }) {
+        return None;
+    }
+    pending
+        .iter()
+        .rev()
+        .map(|(id, _)| {
+            results
+                .iter()
+                .position(|r| {
+                    r.get("role").and_then(Value::as_str) == Some("tool")
+                        && r.get("tool_call_id").and_then(Value::as_str) == Some(id)
+                })
+                .map(|i| start + i)
+        })
+        .collect()
+}
+
+/// chat_messages
+pub fn chat_messages(
+    value: Option<&Value>,
+    vision: Option<&Value>,
+    images: &mut Vec<crate::vision::VisionImage>,
+) -> Result<Vec<Value>, ApiError> {
+    let Some(Value::List(items)) = value else {
+        return Err(ApiError::param("messages must be a nonempty list.", "messages"));
+    };
+    if items.is_empty() {
+        return Err(ApiError::param("messages must be a nonempty list.", "messages"));
+    }
+    let mut messages = vec![];
+    let mut pending: Vec<(String, String)> = vec![];
+    let mut seen: Vec<String> = vec![];
+    let order_images =
+        vision.is_some_and(|v| crate::vision::VisionSettings::from_value(v).is_ok_and(|s| s.reorder_tool_results));
+    let mut replies = Vec::new();
+    for pos in 0..items.len() {
+        let index = replies.pop().unwrap_or(pos);
+        let message = normalize_message(&items[index], index, vision, images)?;
+        let role = message.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "tool" {
+            let call_id = message.get("tool_call_id").and_then(Value::as_str).unwrap_or("").to_string();
+            let found = pending.iter().find(|(k, _)| *k == call_id).map(|(_, n)| n.clone());
+            let name_mismatch = match (&found, message.get("name").and_then(Value::as_str)) {
+                (Some(expected), Some(name)) => expected != name,
+                _ => false,
+            };
+            if found.is_none() || name_mismatch {
+                return Err(ApiError::param("A tool result must match one pending assistant tool call.", "messages"));
+            }
+            pending.retain(|(k, _)| *k != call_id);
+        } else if !pending.is_empty() {
+            return Err(ApiError::param(
+                "Return all pending tool results before the next conversation message.",
+                "messages",
+            ));
+        }
+        if let Some(Value::List(calls)) = message.get("tool_calls") {
+            for call in calls {
+                let id = call.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                if seen.contains(&id) {
+                    return Err(ApiError::param("Tool call IDs must be unique in the conversation.", "messages"));
+                }
+                seen.push(id.clone());
+                let name =
+                    call.get("function").and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("").to_string();
+                if let Some(entry) = pending.iter_mut().find(|(k, _)| *k == id) {
+                    entry.1 = name;
+                } else {
+                    pending.push((id, name));
+                }
+            }
+            if order_images && pending.len() > 1 {
+                replies = tool_image_order(items, pos + 1, &pending).unwrap_or_default();
+            }
+        }
+        messages.push(message);
+    }
+    if !pending.is_empty() {
+        return Err(ApiError::param("The conversation has tool calls without tool results.", "messages"));
+    }
+    if !messages.iter().any(|m| m.get("role").and_then(Value::as_str) == Some("user")) {
+        return Err(ApiError::param("messages must contain a user query.", "messages"));
+    }
+    Ok(messages)
+}
+
+pub fn _unused(_: Dict) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn named(name: &str) -> Value {
+        Value::Dict(dict! {"type" => "function", "function" => dict! {"name" => name}})
+    }
+
+    proptest! {
+        #[test]
+        fn choices_must_name_an_advertised_function(name in "[a-z_-]{1,20}", advertised in any::<bool>()) {
+            let tools = if advertised { validate_tools(&Value::List(vec![named(&name)])).unwrap() } else { vec![] };
+            for (choice, ok) in [
+                (named(&name), advertised),
+                (named("other1"), false),
+                (Value::str("required"), advertised),
+                (Value::str("auto"), true),
+                (Value::str("none"), true),
+            ] {
+                match validate_choice(&choice, &tools) {
+                    Ok(v) => {
+                        prop_assert!(ok);
+                        prop_assert!(crucible_chat::value::py_eq(&v, &choice));
+                    }
+                    Err(e) => {
+                        prop_assert!(!ok);
+                        prop_assert_eq!((e.status, e.param.as_deref()), (400, Some("tool_choice")));
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn each_pending_call_needs_one_result(n in 1usize..7, reverse in any::<bool>(), bad in 0u8..4) {
+            let calls = (0..n)
+                .map(|k| {
+                    Value::Dict(dict! {"id" => k.to_string(), "type" => "function",
+                    "function" => dict! {"name" => "get", "arguments" => "{}"}})
+                })
+                .collect::<Vec<_>>();
+            let mut items = vec![
+                Value::Dict(dict! {"role" => "user", "content" => "query"}),
+                Value::Dict(dict! {"role" => "assistant", "tool_calls" => calls}),
+            ];
+            let result = |id: usize, name: &str| {
+                Value::Dict(
+                    dict! {"role" => "tool", "tool_call_id" => id.to_string(), "name" => name, "content" => "水"},
+                )
+            };
+            items.extend((0..n).map(|k| result(if reverse { n - 1 - k } else { k }, "get")));
+            let normalize = |items| chat_messages(Some(&Value::List(items)), None, &mut vec![]);
+            let valid = normalize(items.clone()).unwrap();
+            let again = normalize(valid.clone()).unwrap();
+            prop_assert!(crucible_chat::value::py_eq(&Value::List(valid), &Value::List(again)));
+            match bad {
+                0 => {
+                    items.pop();
+                }
+                1 => items.push(result(0, "get")),
+                2 => items[2] = result(n, "get"),
+                _ => items[2] = result(if reverse { n - 1 } else { 0 }, "put"),
+            }
+            let e = normalize(items).unwrap_err();
+            prop_assert_eq!((e.status, e.param.as_deref()), (400, Some("messages")));
+        }
+    }
+
+    #[test]
+    fn assistant_null_content_without_calls_and_empty_tool_calls_are_accepted() {
+        let msgs = Value::List(vec![
+            Value::Dict(dict! {"role" => "user", "content" => "hi", "tool_calls" => Vec::<Value>::new()}),
+            Value::Dict(dict! {"role" => "assistant", "content" => Value::Null, "reasoning_content" => "thinking"}),
+            Value::Dict(dict! {"role" => "user", "content" => "next"}),
+            Value::Dict(dict! {"role" => "assistant", "content" => Value::Null, "tool_calls" => Vec::<Value>::new()}),
+            Value::Dict(dict! {"role" => "user", "content" => "final"}),
+        ]);
+        let normalized = chat_messages(Some(&msgs), None, &mut vec![]).expect("valid OpenAI history");
+        assert_eq!(normalized[1].get("content").and_then(Value::as_str), Some(""));
+        assert_eq!(normalized[1].get("reasoning_content").and_then(Value::as_str), Some("thinking"));
+        assert_eq!(normalized[3].get("content").and_then(Value::as_str), Some(""));
+        assert!(normalized[0].get("tool_calls").is_none());
+        assert!(normalized[3].get("tool_calls").is_none());
+
+        // Malformed guards stay active: user content: null and non-empty user tool_calls still fail.
+        let bad_user = Value::List(vec![Value::Dict(dict! {"role" => "user", "content" => Value::Null})]);
+        assert!(chat_messages(Some(&bad_user), None, &mut vec![]).is_err());
+        let bad_calls = Value::List(vec![Value::Dict(dict! {
+            "role" => "user",
+            "content" => "hi",
+            "tool_calls" => vec![Value::Dict(dict! {
+                "id" => "c1", "type" => "function", "function" => dict! {"name" => "f", "arguments" => "{}"}
+            })]
+        })]);
+        assert!(chat_messages(Some(&bad_calls), None, &mut vec![]).is_err());
+    }
+}

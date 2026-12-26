@@ -27,9 +27,31 @@ inline size_t BatchRestoreLimit(const ServeRequest& r) {
 // stack of row length - 1, which pairs with the next prompt token.
 struct MtpHeld {
   size_t length = 0;
+  // Only a PD prompt end may refer to a bounded suffix. Ordinary cache entries always start at zero.
+  size_t origin = 0;
   bool operator==(const MtpHeld&) const = default;
-  int Mpos() const { return int(length) - 1; }
+  int Mpos() const { return int(length - origin) - 1; }
 };
+// A PD handoff occurs after prompt pairing and before the first token: all pairs are
+// settled, and the last stack is the carry. Position zero may follow a prefix hit.
+inline std::optional<MtpHeld> PdPromptHistory(const ServeRequest& r, const ConversationResume& saved) {
+  if (!r.spec || r.max_tokens <= 1 || r.pd_ticket.empty() || saved.length != r.ids.size() ||
+      !saved.prompt_only || !saved.have_carry || saved.replay || !saved.pending_tokens.empty() ||
+      saved.mpos < 0 || size_t(saved.mpos) >= saved.length) return std::nullopt;
+  const size_t origin = saved.length - 1 - size_t(saved.mpos);
+  if (origin < DraftWarmupStart(saved.length, r.mtp_prefix)) return std::nullopt;
+  return MtpHeld{saved.length, origin};
+}
+// Prompt rows that a speculative PD warmup covers before export (DraftWarmupStart..prompt_rows).
+inline size_t PdMtpWarmupSpan(size_t prompt_rows, int mtp_prefix) {
+  return prompt_rows - DraftWarmupStart(prompt_rows, mtp_prefix);
+}
+// A speculative PD prompt must fit its MTP warmup span within the slot's MTP rows without triggering FitMtp.
+inline bool PdMtpWarmupFits(const ServeRequest& r, int mtp_rows) {
+  if (r.spec <= 0) return true;
+  if (r.ids.empty() || r.spec > 7 || r.mtp_prefix < 0 || r.mtp_prefix > 262144 || mtp_rows <= 0) return false;
+  return PdMtpWarmupSpan(r.ids.size(), r.mtp_prefix) <= size_t(mtp_rows);
+}
 // The resume record form of a held state (ConversationStateIO saves rows [0, mpos) and the carry).
 inline bool MtpResumeHeld(const ConversationResume& resume) {
   return resume.length > 0 && resume.have_carry && resume.mpos == int(resume.length) - 1 &&
@@ -62,6 +84,6 @@ inline std::optional<MtpTailPlan> MtpTailFlush(int mpos, size_t pending, size_t 
 }
 // Open: a full-window request continues the slot's MTP history only when it restored exactly that state.
 inline bool MtpContinues(const ServeRequest& r, size_t cached, const std::optional<MtpHeld>& held) {
-  return cached > 0 && BatchMtpHistory(r) && held && held->length == cached;
+  return cached > 0 && BatchMtpHistory(r) && held && held->length == cached && !held->origin;
 }
 }  // namespace crucible

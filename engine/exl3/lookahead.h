@@ -136,15 +136,18 @@ class LookaheadRunner {
   LookaheadRunner& operator=(const LookaheadRunner&) = delete;
   ~LookaheadRunner() {
     if (!state_) return;
-    Stop();
+    if (running_) {  // Stop() with the destructor form: a destructor must not throw (HIP_OK_CLEANUP)
+      LookaheadStopKernel<<<1,1>>>(state_);
+      HIP_OK_CLEANUP(hipStreamSynchronize(stream_)); running_=false;
+    }
     LookaheadInitKernel<<<1,1>>>(nullptr);
 #ifdef MODULAR_BUILD
     for (int i=0;i<num_hooks_;++i) hooks_[i](nullptr);
 #endif
-    HIP_OK(hipStreamSynchronize(0));
-    HIP_OK(hipStreamDestroy(stream_));
-    HIP_OK(hipEventDestroy(ready_));
-    HIP_OK(hipFree(state_));
+    HIP_OK_CLEANUP(hipStreamSynchronize(0));
+    HIP_OK_CLEANUP(hipStreamDestroy(stream_));
+    HIP_OK_CLEANUP(hipEventDestroy(ready_));
+    HIP_OK_CLEANUP(hipFree(state_));
   }
 #ifdef MODULAR_BUILD
   void AddHook(void (*fn)(LookaheadState*)) {
@@ -178,8 +181,10 @@ class LookaheadRunner {
     // for the null-guarded writers) but never launch the helper here.
     (void)policy;
     running_ = false;
+    active_blocks_ = 0;
 #else
-    running_ = state_ && policy.blocks != 0;
+    running_=state_ && policy.blocks!=0;
+    active_blocks_=running_ ? policy.blocks : 0;
 #endif
     if (!running_) return;
     LookaheadResetKernel<<<1,1>>>(state_,size_t(policy.mib)<<20);
@@ -194,12 +199,16 @@ class LookaheadRunner {
     if (!running_) return;
     LookaheadStopKernel<<<1,1>>>(state_);
     running_=false;
+    active_blocks_=0;
   }
   void Stop() {
     if (!running_) return;
     LookaheadStopKernel<<<1,1>>>(state_);
-    HIP_OK(hipStreamSynchronize(stream_)); running_=false;
+    HIP_OK(hipStreamSynchronize(stream_));
+    running_=false;
+    active_blocks_=0;
   }
+  int ActiveBlocks() const { return running_ ? active_blocks_ : 0; }
   LookaheadState* State() const { return state_; }
  private:
   LookaheadState* state_=nullptr;
@@ -207,6 +216,7 @@ class LookaheadRunner {
   hipEvent_t ready_=nullptr;
   bool running_=false;
   bool hold_=false;
+  int active_blocks_=0;
 #ifdef MODULAR_BUILD
   void (*hooks_[16])(LookaheadState*) = {};
   int num_hooks_ = 0;

@@ -1,6 +1,8 @@
 // an incremental save (ConversationStateIO::Save with a base) gives the same bytes as a full save, and a
 // restore of it writes the same device bytes. Fake device memory, as compact_snapshot_cache_test.
+#include "../engine/gfx1151/limits.h"
 #include "../engine/model/flashnext/geometry.h"
+#include "../engine/runtime/draft_policy.h"
 #include "../engine/model/flashnext/fixed_state.h"
 #include "../engine/runtime/retained_prefix.h"
 #include "../engine/runtime/bounds.h"
@@ -49,27 +51,31 @@ int hipStreamSynchronize(int stream) { assert(stream == 0); return 0; }
 constexpr int hipMemcpyDeviceToDevice = 2;
 int hipMalloc(uint8_t** output, size_t bytes) { *output = static_cast<uint8_t*>(std::malloc(bytes)); return *output ? 0 : 1; }
 int hipFree(void* pointer) { std::free(pointer); return 0; }
+int fail_after = -1;
 int hipMemcpyAsync(void* output, const void* input, size_t bytes, int direction, int stream) {
+  if (fail_after >= 0 && fail_after-- == 0) throw std::runtime_error("injected checkpoint transfer failure");
   assert(direction == hipMemcpyDeviceToDevice && stream == 0);
   std::memcpy(output, input, bytes);
   return 0;
 }
 #define HIP_OK(expression) assert((expression) == 0)
-struct QsaCache { __half* k; __half* v; float* ik_raw; float* ik_pool; int raw_slots = 0; };
+#define HIP_OK_CLEANUP(x) HIP_OK(x)  // the destructor form (engine/gfx1151/common.h)
+struct QsaCache { __half* k; __half* v; float* ik_raw; float* ik_pool; int raw_slots = 0; bool pool_bf16 = false; };
 struct Layer {
   std::vector<__half> k, v;
   std::vector<float> raw, pool;
-  QsaCache Allocate(int capacity, bool compact) {
+  QsaCache Allocate(int capacity, bool compact, bool pool_bf16 = false) {
     k.resize(size_t(capacity) * 512); v.resize(k.size());
     raw.resize(size_t(compact ? kQsaRawSlots : capacity) * 128);
     pool.resize(QsaPoolFloats(capacity));
-    return {k.data(), v.data(), raw.data(), pool.data(), compact ? kQsaRawSlots : 0};
+    return {k.data(), v.data(), raw.data(), pool.data(), compact ? kQsaRawSlots : 0, pool_bf16};
   }
 };
 struct SequenceState {
   const int capacity;
   const int mtp_capacity = capacity;
   const bool compact_state;
+  bool qsa_pool_bf16 = false;
   std::vector<int> hist;
   RetainedPrefix retained;
   std::map<int, float*> gstate, ghist, gpend;
@@ -108,6 +114,9 @@ struct Engine {
   std::vector<std::unique_ptr<SequenceState>> sequences_;
   std::vector<float> logits = std::vector<float>(kVocab);
   float* logits_ = logits.data();
+  OverlapLogitsState overlap_logits_;
+  struct { bool active = false; } head_screen_ws_;
+  const void* head_screen_plan_ = nullptr;
   void EnsureMtpCache(SequenceState& state, int) { state.qc[kLayers] = state.layers[kLayers].Allocate(state.capacity, state.compact_state); }
 };
 #include "../engine/runtime/conversation_snapshot.h"
@@ -590,6 +599,27 @@ void CopyPointRefuses() {
   refuses(s, target, longer, std::logic_error(""));  // the buffer holds another position
   refuses(s, small, point, std::runtime_error(""));
   refuses(s, compact, point, std::runtime_error(""));
+  // Regression H4/M3: CopyPointTo and Restore refuse pool_bf16 and buffer size mismatches cleanly.
+  target.qsa_pool_bf16 = true;
+  refuses(s, target, point, std::runtime_error(""));
+  target.qsa_pool_bf16 = false;
+  target.qc.begin()->second.pool_bf16 = true;
+  refuses(s, target, point, std::runtime_error(""));
+  target.qc.begin()->second.pool_bf16 = false;
+  {
+    const SlotBytes before(s);
+    s.qsa_pool_bf16 = true;
+    bool threw = false;
+    try { SlotCheckpointIO::Restore(s, buffer, point); } catch (const std::runtime_error&) { threw = true; }
+    assert(threw && SlotBytes(s) == before);
+    s.qsa_pool_bf16 = false;
+    const size_t real_saved = buffer.saved_bytes;
+    buffer.saved_bytes = real_saved - 8;
+    threw = false;
+    try { SlotCheckpointIO::Restore(s, buffer, point); } catch (const std::runtime_error&) { threw = true; }
+    assert(threw && SlotBytes(s) == before);
+    buffer.saved_bytes = real_saved;
+  }
   SlotCheckpointIO::CopyPointTo(s, buffer, point, target);  // the good copy still runs
   assert(target.hist == point.hist);
 }
@@ -617,7 +647,59 @@ void SaveKeepsTheTail() {
   assert(threw);
 }
 
+// The buffer can outlive a failed overwrite. Neither a copy nor a spill may use a partial image.
+void CheckpointPublication() {
+  Engine e;
+  for (int i = 0; i < 2; ++i) e.sequences_.push_back(std::make_unique<SequenceState>(256, true, false));
+  auto& donor = *e.sequences_[0];
+  auto& target = *e.sequences_[1];
+  constexpr size_t n = 128;
+  Forward(donor, 0, n, 1);
+  Forward(target, 0, n, 2);
+  const SlotCheckpoint point{donor.hist, {}, 0, false, CheckpointKind::Frontier, 1, {n, false, false}};
+  const auto resume = FrontierResume(n);
+  std::vector<float> stk((kMaxRows + 1) * kWide), carry(kWide);
+  SlotCheckpointIO::Buffer buf(SlotCheckpointIO::Bytes(donor));
+  const SlotBytes before(target);
+  auto refused = [&](auto operation) {
+    bool threw = false;
+    try { operation(); } catch (const std::exception&) { threw = true; }
+    assert(threw && SlotBytes(target) == before);
+  };
+  auto check = [&] {
+    refused([&] { SlotCheckpointIO::CopyPointTo(donor, buf, point, target); });
+    refused([&] { SlotCheckpointIO::CopyTo(e, donor, buf, point, resume, stk.data(), carry.data(), target); });
+    refused([&] { SlotCheckpointIO::SaveFrom(e, donor, buf, point, resume, stk.data(), carry.data()); });
+    refused([&] { SlotCheckpointIO::SaveDerived(e, donor, buf, point, resume, stk.data(), carry.data(), {}); });
+    refused([&] { SlotCheckpointIO::Restore(donor, buf, point); });
+  };
+  SlotCheckpointIO::Save(donor, buf);
+  --buf.saved_bytes;
+  check();
+  SlotCheckpointIO::Save(donor, buf);
+  buf.pool_bf16 = !buf.pool_bf16;
+  check();
+  SlotCheckpointIO::Save(donor, buf);
+  buf.kv_layout = kQsaKvLayoutQ8;
+  check();
+  SlotCheckpointIO::Save(donor, buf);
+  buf.kv_layout = kQsaKvLayoutQ8Q4_1;
+  check();
+  for (size_t i = 0; i < SlotCheckpointIO::Spans(donor, n).size(); ++i) {
+    SlotCheckpointIO::Save(donor, buf);
+    fail_after = int(i);
+    bool failed = false;
+    try { SlotCheckpointIO::Save(donor, buf); } catch (const std::runtime_error&) { failed = true; }
+    assert(failed);
+    check();
+  }
+  SlotCheckpointIO::Save(donor, buf);
+  SlotCheckpointIO::CopyPointTo(donor, buf, point, target);
+  assert(target.hist == point.hist && SlotBytes(target).SameGdn(SlotBytes(donor)));
+}
+
 int main() {
+  CheckpointPublication();
   SaveKeepsTheTail();
   for (bool compact : {false, true})
     for (bool donor_mtp : {false, true})

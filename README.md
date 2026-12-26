@@ -1,150 +1,109 @@
 # Crucible
 
-An inference engine for EXL3 and FP8 models on AMD Strix Halo (Ryzen AI Max+ 395, 128 GB).
-It serves Qwen4-35B-A3B and Qwen3.8-Flash-Next with speculative decoding (exact on Flash-Next) and a memory and SSD conversation cache.
+Crucible is a native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`). Version `v0.59.0` adds [Hy4.1-flash](docs/HY4_FLASH_DESIGN.md) as the eighth model family.
 
-<!-- results:start charts -->
-<p>
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/prefill-by-context-dark.svg"><img src="docs/img/prefill-by-context-light.svg" width="412" alt="Line chart: Cold prefill by context length, in tokens per second: 4.05 bpw from 1,978 at 32K to 1,753 at 250K; 3.05 bpw from 1,996 at 32K to 1,785 at 250K. v0.40.0, Nov 27 to 28, 2026."></picture>
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/decode-by-context-dark.svg"><img src="docs/img/decode-by-context-light.svg" width="412" alt="Line chart: Decode by context length, in tokens per second: 4.05 bpw from 65.4 at 32K to 63.6 at 250K; 3.05 bpw from 77.4 at 32K to 71.0 at 250K. v0.40.0, Nov 27 to 28, 2026."></picture>
-</p>
+| Model | Pack (bold = measured; default unless noted) | 16K prefill | 1 stream (T=0 / Normal T)<br>real-world use (tok/s) | Copy (T=0)\*<br>benchmaxxed to compare (tok/s) | Multi-stream (T=0 / Normal T)<br>aggregate tok/s |
+|---|---|---:|---:|---:|---:|
+| **[NemoChonk Nano (Mistral 5 Nano)](docs/models/nemochonk.md)**<br>MTP-5/3 · `v0.58.2` | **`full-k54`** + lossless native prefill (vision)<br>96 to 128 GB · 1M ctx | **3,472** | **91.6 / 84.9** | **135.8**<br>`--lookup 7` | **205.9 / 191.1**<br>8 streams |
+| **[Qwen 4 35B](docs/models/qwen4.md)**<br>MTP-7 · `v0.58.2` | EXL3 **`4.08 HQ`**, `4.5`, `5.05 bpw`<br>64 to 128 GB · 1M ctx | **4,673** | **126.2 / 117.9** | **365.4**<br>`--lookup 7` | **513.4 / 467.7**<br>16 streams |
+| **[Qwen 3.8 Flash Next](docs/models/flash-next.md)**<br>MTP-7 · `v0.58.2` | EXL3 `3.05`, **`4.05`**, `4.18 bpw`<br>96 to 128 GB · 524K ctx | **2,367** | **81.2 / 77.7** | **196.6**<br>`--lookup 7` | **177.3 / 170.7**<br>8 streams |
+| **[GLM 5.3 Flash](docs/models/glm5.md)**<br>MTP-3 · `v0.58.2` | EXL3 `2.60 bpw` (default `glm5`), **`91 GB` (`2.32 bpw`, `glm5-91g`)** (vision)<br>128 GB · 1M ctx | **762** | **30.7 / 29.9** | **63.6**<br>`--lookup 7` | **48.7 / 47.4**<br>4 streams |
+| **[DeepSeek V4.1 Flash](docs/models/deepseek.md)**<br>DSpark 5 · `v0.58.2` | EXL3 `1.68`, **`1.60`**, `1.55 bpw` (vision)<br>128 GB + 189 GiB NVMe · 1M ctx | **1,136** | **36.3 / 27.7** | **59.3**<br>`--lookup 7` | **84.0 / 72.7**<br>8 streams |
 
-<sub>1 session, default configuration, balanced power profile, v0.40.0 (Nov 27 to 28, 2026). No new run for v0.42.12.</sub>
-<!-- results:end charts -->
+*\* Copy on `v0.58.2`. See [Inkling-2-Mini](docs/models/inkling2.md), [Muse-Glimmer-1.5-30B](docs/models/muse-glimmer.md) and [Benchmarks](docs/BENCHMARKS.md).*
 
-## Qwen4-35B-A3B
+## Install and serve
 
-EXL3 (`4.08`, `5.05 bpw`) and FP8 to 1M context with tools, reasoning effort, and vision.
-
-<p>
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/qwen4-prefill-by-context-dark.svg"><img src="docs/img/qwen4-prefill-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B: Prefill (whole-prompt avg), average over the whole prompt (median of the 3 workloads (prose, code, copy), 1 run each; performance profile, ROCm 7.2.4) in tokens per second: 5.05 bpw from 3,358 at 4K to 1,908 at 1M; FP8 from 1,385 at 4K to 1,059 at 1M. v0.42.6, Dec 4, 2026."></picture>
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/qwen4-decode-by-context-dark.svg"><img src="docs/img/qwen4-decode-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B: Decode at depth, greedy decode speed at this context depth (5.05 bpw · K8 MTP + lookup, --spec 7 --lookup 7), in tokens per second: copy from 178.3 at 4K to 140.5 at 1M; code from 107.7 at 4K to 73.7 at 1M; prose from 69.4 at 4K to 55.6 at 1M. v0.42.6, Dec 4, 2026."></picture>
-</p>
-
-<sub>Radeon 8060S, ROCm 7.2.4, performance profile, greedy (T=0), `--spec 7 --lookup 7`, v0.42.6 (Dec 4, 2026).</sub>
-
-At 1M, `5.05 bpw` EXL3 (K8 MTP + lookup): 1,908 tok/s whole-prompt avg prefill, median of the 3 workloads (prose, code,
-copy), 1 run each; 140.5 tok/s copy decode. [Qwen4 guide](docs/QWEN4.md).
-
-## Install
-
-<!-- The two ways below are whole blocks. To change their order, move one block above the other; no other edit. -->
-**One command.** It downloads the release engine (about 25 MB) and checks its sha256.
+**Prebuilt release (recommended)** into `~/crucible` (SHA-256 verified). It downloads no model and lists the models that fit your machine:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash
 ```
 
-**Build from source.** It takes about 16 minutes with the ROCm 7.2.4 compiler
-([steps](docs/QUICKSTART.md#step-4-build-the-engine)).
+**Choose, serve and update** in the install folder. The first `serve` downloads the model:
+
+```sh
+./crucible models
+./crucible serve nemochonk   # 64 GB machine: ./crucible serve qwen4
+./crucible update
+```
+
+**Build from source** on system ROCm 10.2 (~9 minutes for all plugins):
 
 <!-- results:start clone -->
 ```sh
-git clone --branch v0.42.12 https://github.com/jaedync/crucible-strix-halo.git
+git clone --branch v0.59.0 https://github.com/jaedync/crucible-strix-halo.git
 cd crucible-strix-halo
 ./crucible setup
 ```
 <!-- results:end clone -->
 
-Setup checks the machine, downloads the model (about 107 GB), starts the server and sends a test request. Then send
-your own:
-
-```sh
-curl -sS http://127.0.0.1:8790/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"crucible","messages":[{"role":"user","content":"Say hello."}]}'
-```
-
-Read more: [setup guide](docs/QUICKSTART.md) · [service](docs/QUICKSTART.md#run-as-a-service) ·
-[Docker](docs/DOCKER.md) · [clients](docs/OPENAI_CLIENTS.md) · [updates](docs/UPDATES.md)
+[Setup](docs/QUICKSTART.md) · [Build](docs/BUILD.md) · [Service](docs/QUICKSTART.md#run-as-a-service) · [Docker](docs/DOCKER.md) · [Clients](docs/OPENAI_CLIENTS.md) · [Updates](docs/UPDATES.md)
 
 ## What you need
 
-- **Machine:** Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB memory (96 GB for 3.05 or Qwen4).
-- **System:** Linux, Python 3.12+, tested on Arch Linux.
-- **ROCm:** built with ROCm 7.2.4; runs on ROCm 10.1 (recommended) and 7.2.4.
-- **GPU memory:** two kernel parameters expose system memory to the GPU. Setup asks `yes` first.
-- **Disk:** SSD with 31 to 125 GB per model and up to 200 GiB for the conversation cache.
+- **Hardware:** AMD Ryzen AI Max+ 395 (Radeon 8060S, `gfx1151`). Use 64 to 128 GB as shown above.
+- **OS:** Linux x86_64 (`GLIBC >= 2.36`).
+- **ROCm:** Builds use system ROCm 10.2. Releases can install it (`./crucible setup --private-runtime yes`).
+- **GPU memory:** Two kernel parameters expose unified memory to the GPU ([setup steps](docs/QUICKSTART.md#gpu-memory-kernel-parameters)).
+- **Disk:** 16 to 125 GB per model or 305 GiB for DeepSeek on NVMe. Reserve up to 200 GiB for KV cache.
 
-[Setup steps 1 and 2](docs/QUICKSTART.md#step-1-rocm-the-hip-compiler-and-gpu-access)
+## Greedy vs sampled
 
-## Configurations
+Greedy decoding (`T=0`) selects the most likely token at each step.
+Normal T uses each model's vendor sampling preset.
+Cold 16K prefill uses real non-repeating Crucible source code with cache bypass (`cached=0`).
+Multi-stream rates report aggregate decode throughput across active streams.
+See [Benchmarks](docs/BENCHMARKS.md) for prompts, sampling presets, power, and GPU clocks.
 
-Setup installs the pack [`4.05bpw_h6_ng6`](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3/tree/4.05bpw_h6_ng6).
-`--pack 3.05` installs [`3.05bpw_h5_ng5`](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3/tree/3.05bpw_h5_ng5),
-faster, lower [quality](docs/QUALITY.md). `--pack 4.18` installs
-[`4.18bpw_h6_ng8`](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3/tree/4.18bpw_h6_ng8), 4.05 quality, slower, 128 GB only.
-`./crucible setup --layout NAME` sets the sessions:
+## Benchmarks
 
-- `default`: 4 sessions of 262,144 tokens.
-- `long`: 1 session of 524,288 tokens and 2 of 262,144.
-- `two-long`: 2 sessions of 524,288 tokens.
+### Unified five-family sweep
 
-Each needs about 28 GB of GPU memory for the sessions. Up to 262,144 tokens, all three give the same
-tokens. A longer request uses YaRN. Measured in `long`:
-
-<!-- results:start long -->
-| `long`, 4.05 pack | 250,000 tokens | 490,000 tokens (YaRN) |
-|---|---:|---:|
-| Cold prompt: first token | 142.6 s | 326.9 s |
-| Cold prompt: prefill | 1,752.9 tok/s | 1,495.5 tok/s |
-| Decode, code | 61.9 tok/s | 65.6 tok/s |
-
-<sub>v0.40.0, measured Nov 28, 2026: 1 run, balanced power profile. No new run for v0.42.12.</sub>
-<!-- results:end long -->
-
-Read more: [long context](docs/LONG_CONTEXT.md)
-
-## Speed by release
-
-<!-- results:start releases -->
+<!-- results:start sweep -->
 <p>
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/prefill-by-release-dark.svg"><img src="docs/img/prefill-by-release-light.svg" width="412" alt="Line chart: Cold prefill of a 32K prompt, by release, in tokens per second: 4.05 bpw from 1,741 at v0.30.0 to 1,972 at v0.40.0; 3.05 bpw from 1,843 at v0.30.0 to 1,982 at v0.40.0. Oct 31 to Nov 28, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-decode-c1-dark.svg"><img src="docs/img/sweep-decode-c1-light.svg" width="412" alt="Grouped bar chart: Single-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=1) 91.6 greedy / 84.9 sampled; Qwen4-35B (C=1) 126.2 greedy / 117.9 sampled; Flash-Next (C=1) 81.2 greedy / 77.7 sampled; GLM-5.3 (C=1) 30.7 greedy / 29.9 sampled; DeepSeek-V4.1 (C=1) 36.3 greedy / 27.7 sampled. v0.58.2, Dec 25, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-decode-batch-dark.svg"><img src="docs/img/sweep-decode-batch-light.svg" width="412" alt="Grouped bar chart: Multi-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=8) 205.9 greedy / 191.1 sampled; Qwen4-35B (C=16) 513.4 greedy / 467.7 sampled; Flash-Next (C=8) 177.3 greedy / 170.7 sampled; GLM-5.3 (C=4) 48.7 greedy / 47.4 sampled; DeepSeek-V4.1 (C=8) 84.0 greedy / 72.7 sampled. v0.58.2, Dec 25, 2026."></picture>
 </p>
 
-<sub>Each release ran with the settings of its own time, balanced power profile. No new run for v0.42.12.</sub>
-<!-- results:end releases -->
+<p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-prefill-16k-dark.svg"><img src="docs/img/sweep-prefill-16k-light.svg" width="412" alt="Bar chart: Cold 16K prefill throughput across five model families, in tokens per second: NemoChonk full-k54 3,472; Qwen4-35B 4.08 4,673; Flash-Next 4.05 2,367; GLM-5.3 91 GB 762; DeepSeek-V4.1 1.60 1,136. v0.58.2, Dec 25, 2026."></picture>
+</p>
 
-<!-- results:start table -->
-| v0.40.0 | 4.05 pack | 3.05 pack |
-|---|---:|---:|
-| Cold 32K prompt: first token | 15.9 s | 15.7 s |
-| Cold 130K prompt: first token | 67.2 s | 66.4 s |
-| Same 32K prompt again: first token | 0.009 s | 0.009 s |
-| Decode at 32K, 1 session, code | 74.0 tok/s | 77.7 tok/s |
-| Decode at 32K, 1 session, prose | 59.6 tok/s | 63.6 tok/s |
-| Decode, 4 sessions, total | 115.2 tok/s | 127.3 tok/s |
+<sub>As of v0.58.2 (Dec 25, 2026): Radeon 8060S, ROCm 10.2, performance profile.</sub>
+<!-- results:end sweep -->
 
-<sub>v0.40.0 (Nov 27, 2026): median of 6 texts (decode: mean, 3 runs a text), balanced. No new run for v0.42.12.</sub>
-<!-- results:end table -->
+Charts follow the 1 to 5 table order above.
 
-The 4-session row uses warm prompts and the all-4 window. 4 sessions, one new 32K prompt: last first token after 17.4 s (was 79.5 s).
+[Chart data](docs/results.json) · [Benchmarks](docs/BENCHMARKS.md) · [Long context](docs/LONG_CONTEXT.md) · [History](docs/HISTORY.md) · [Rivals](docs/RIVALS.md)
 
-[Method](docs/RESULTS.md) · [History](docs/HISTORY.md) ·
-[Rivals](docs/RIVALS.md) · [Development](docs/how-it-got-fast.md)
+`./crucible models` lists the repository, disk size and memory class of each model.
 
 ## Features
 
-- Custom C++20 ROCm/HIP kernels for EXL3 and FP8.
-- Exact speculative decoding: the model checks every draft token (Flash-Next bit-exact; Qwen4 greedy 32/32, [limits](docs/QWEN4.md#batch-exactness)).
-- Tiered memory and SSD conversation cache for fast multi-turn resume after restarts.
-- OpenAI-compatible API with streaming, tool calls, reasoning effort, and vision, up to 8 sessions.
-- `./crucible` handles setup, checks, service, rollback updates, and removal.
-- [Kiln](https://github.com/jaedync/crucible-kiln), a dashboard and OpenAI-compatible gateway.
+- Rust `crucible` server loads C++20 ROCm/HIP EXL3 and native MXFP4 plugins (`libcrucible_*.so`) in-process.
+- Exact speculative decoding (MTP, DSpark, and DFlash2) verified by the target model ([Qwen4 limits](docs/QWEN4.md#batch-exactness)).
+- Unified dynamic GPU KV pool with prefix sharing, LIFO pause and resume, SSD spill, and `/v1/crucible/kv-pool`.
+- OpenAI Chat, OpenAI Responses (including Codex `namespace` tools), and Anthropic Messages APIs with vision, `--lora`, and up to 16 streams.
+- [Kiln](https://github.com/jaedync/crucible-kiln): multi-model gateway and dashboard.
+
+## Prime and abliterated modes
+
+- **Prime mode (`<model>-prime`):** Built in and enabled by default on NemoChonk, Qwen 4 35B, and Flash Next, with no extra download. It widens active MoE experts during thinking and applies verified phase sampling, then returns to native routing for answers ([per-model guide](docs/PRIME.md)).
+- **Abliterated mode (`--ablate <file>`):** Opt in and off by default. Pass a sidecar file to enable it. One process serves stock `<model>` and `<model>-ablit` (or `<model>-prime-ablit`) with isolated prefix caches ([sidecars and setup](docs/ABLITERATED.md)).
 
 ## Read more
 
-- [Qwen4-35B-A3B](docs/QWEN4.md), [Why Crucible](docs/WHY_CRUCIBLE.md), [Architecture](docs/ARCHITECTURE.md), [server guide](server/README.md) and [all documents](docs/README.md).
-- [Changelog](CHANGELOG.md): the changes and the known limits of each release.
-- [Security](SECURITY.md) and [remote access](docs/REMOTE_ACCESS.md). The server listens on `127.0.0.1` with no key
-  and no TLS. A key is required for a public address, except in the Docker image.
-- [Updates](docs/UPDATES.md): once in 24 hours the server asks GitHub if a newer release exists.
-  `--no-update-check` turns this off.
+- [NemoChonk](docs/models/nemochonk.md), [Qwen 4](docs/models/qwen4.md), [GLM 5.3](docs/models/glm5.md), [Why Crucible](docs/WHY_CRUCIBLE.md), [Architecture](docs/ARCHITECTURE.md), [Server](docs/SERVER.md), and [all documents](docs/README.md).
+- [Changelog](CHANGELOG.md): changes and known limits for each release.
+- [Security](SECURITY.md) and [remote access](docs/REMOTE_ACCESS.md). The server listens on `127.0.0.1` without TLS or a key; public binds require a key (`./crucible api-key`).
+- [Updates](docs/UPDATES.md): update with `./crucible update` (`--check` reads GitHub only; automatic rollback on failure).
 
-This is research software for one GPU architecture. It is not a production service.
+This is research software for one GPU architecture.
 
 ## Licenses
 
-The engine uses Apache-2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)). **The model weights use other terms:** the Qwen
-Community License 1.0, with more conditions for commercial use. Read the
-[model license note](docs/THIRD_PARTY.md#model-weights) before you download a pack. This repository does not include
-the weights.
+The engine uses Apache-2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)).
+NemoChonk uses the Mistral 5 Open-Weight License. Qwen 4 and Inkling use Apache-2.0.
+Flash Next uses Qwen Community 1.0. GLM 5.3 and DeepSeek use MIT.
+See [model licenses](docs/THIRD_PARTY.md#model-weights). No weights are included.

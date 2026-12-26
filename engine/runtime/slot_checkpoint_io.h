@@ -18,8 +18,10 @@ struct SlotCheckpointIO {
     for (const auto& [layer, cache] : state.qc) {
       if (layer == kLayers) continue;
       if (cache.raw_slots) spans.push_back({cache.ik_raw, size_t(cache.raw_slots) * kQsaRawDim * sizeof(float)});
-      if (position % 128)
-        spans.push_back({cache.ik_pool + position / 128 * kPoolBlockElems, kQsaPoolTileBytes});
+      if (position % 128) {
+        const bool bf16 = ConversationStateIO::CachePoolBf16(cache);
+        spans.push_back({QsaPoolTilePtr(cache.ik_pool, position / 128, bf16), QsaPoolTileBytes(bf16)});
+      }
     }
     return spans;
   }
@@ -29,11 +31,39 @@ struct SlotCheckpointIO {
     for (const auto& span : Spans(state, 1)) bytes += span.bytes;
     return bytes;
   }
+  // Upper bound including dynamically borrowed pooled loop layers that may attach after startup.
+  static size_t MaxBytes(const SequenceState& state, int extra_gdn, int extra_qsa) {
+    size_t bytes = Bytes(state);
+    if (extra_gdn > 0) {
+      const size_t pend = [](const auto& s) -> size_t {
+        using S = std::decay_t<decltype(s)>;
+        if constexpr (requires { S::PendBytes(); }) return S::PendBytes();
+        return sizeof(float) * 48 * 8 * 258;
+      }(state);
+      bytes += size_t(extra_gdn) * (kGdnStateBytes + kGdnHistBytes + pend);
+    }
+    if (extra_qsa > 0) {
+      const bool compact = [](const auto& s) -> bool {
+        if constexpr (requires { s.compact_state; }) return s.compact_state;
+        return false;
+      }(state);
+      const bool pool_bf16 = [](const auto& s) -> bool {
+        if constexpr (requires { s.qsa_pool_bf16; }) return s.qsa_pool_bf16;
+        return kQsaPoolBf16;
+      }(state);
+      const size_t raw = compact ? size_t(kQsaRawSlots) * kQsaRawDim * sizeof(float) : 0;
+      bytes += size_t(extra_qsa) * (raw + QsaPoolTileBytes(pool_bf16));
+    }
+    return bytes;
+  }
   // One device buffer per checkpoint. Copies run on the null stream, in order with the forwards around them.
   struct Buffer {
     uint8_t* device = nullptr;
     size_t bytes = 0, position = 0;  // the spans' layout depends on the position
     size_t tail = 0;                 // bytes after the spans that Save never writes (fix A: the MTP carry)
+    size_t saved_bytes = 0;          // total bytes written by Save for Restore bounds validation
+    bool pool_bf16 = kQsaPoolBf16;   // QSA ik_pool precision saved into this buffer
+    int kv_layout = kQsaKvLayoutFp16; // QSA K/V layout saved into this buffer
     crucible::RetainedPrefix retained;
     explicit Buffer(size_t size, size_t tail_bytes = 0) : bytes(size), tail(tail_bytes) {
       if (tail > size) throw std::invalid_argument("slot checkpoint tail is larger than its buffer");
@@ -44,17 +74,22 @@ struct SlotCheckpointIO {
     }
     Buffer(const Buffer&) = delete;
     Buffer& operator=(const Buffer&) = delete;
-    ~Buffer() { if (device) HIP_OK(hipFree(device)); }
+    ~Buffer() { if (device) HIP_OK_CLEANUP(hipFree(device)); }
   };
   static void Save(const SequenceState& state, Buffer& buffer) {
+    // Invalidate the old image before the first write, including a same-position overwrite.
+    buffer.saved_bytes = 0;
     size_t offset = 0;
     for (const auto& span : Spans(state, state.hist.size())) {
-      if (offset + span.bytes > buffer.bytes - buffer.tail) throw std::logic_error("slot checkpoint buffer is too small");
+      if (span.bytes > buffer.bytes - buffer.tail - offset) throw std::logic_error("slot checkpoint buffer is too small");
       HIP_OK(hipMemcpyAsync(buffer.device + offset, span.pointer, span.bytes, hipMemcpyDeviceToDevice, 0));
       offset += span.bytes;
     }
     buffer.retained = state.retained;
     buffer.position = state.hist.size();
+    buffer.saved_bytes = offset;
+    buffer.pool_bf16 = ConversationStateIO::StatePoolBf16(state);
+    buffer.kv_layout = ConversationStateIO::StateKvLayout(state);
   }
   // The stream must still hold every row below the checkpoint: the session drops a slot's checkpoints when a reset
   // or a host restore writes the slot (SlotCheckpoints::Keep).
@@ -63,8 +98,9 @@ struct SlotCheckpointIO {
     if (buffer.position != length || state.hist.size() < length ||
         !std::equal(point.hist.begin(), point.hist.end(), state.hist.begin()))
       throw std::logic_error("slot checkpoint rows are no longer on the slot");
+    const auto spans = CheckedSpans(state, buffer, length);
     size_t offset = 0;
-    for (const auto& span : Spans(state, length)) {
+    for (const auto& span : spans) {
       HIP_OK(hipMemcpyAsync(const_cast<void*>(span.pointer), buffer.device + offset, span.bytes,
                             hipMemcpyDeviceToDevice, 0));
       offset += span.bytes;
@@ -103,7 +139,7 @@ struct SlotCheckpointIO {
       throw std::logic_error("slot fork point needs a point whose rows are still on the slot");
     std::vector<ConversationStateIO::SpanSource> sources;
     size_t offset = 0;
-    for (const auto& span : Spans(state, length)) {
+    for (const auto& span : CheckedSpans(state, buffer, length)) {
       sources.push_back({span.pointer, buffer.device + offset, span.bytes});
       offset += span.bytes;
     }
@@ -132,6 +168,11 @@ struct SlotCheckpointIO {
     auto spans = ConversationStateIO::Spans(donor, length, r.mpos, stk, carry);
     ConversationStateIO::UseSources(spans, sources);
     // Restore's layout rules, with the donor's layout as the snapshot's.
+    if (ConversationStateIO::StatePoolBf16(donor) != ConversationStateIO::StatePoolBf16(target) ||
+        buffer.pool_bf16 != ConversationStateIO::StatePoolBf16(target) ||
+        ConversationStateIO::StateKvLayout(donor) != ConversationStateIO::StateKvLayout(target) ||
+        buffer.kv_layout != ConversationStateIO::StateKvLayout(target))
+      throw std::runtime_error("snapshot cache layout changed");
     const auto layout = ConversationStateIO::Layout(donor);
     const bool mtp = donor.qc.contains(kLayers);
     auto trunk = layout;
@@ -181,15 +222,33 @@ struct SlotCheckpointIO {
     if (!length || buffer.position != length || donor.hist.size() < length ||
         !std::equal(point.hist.begin(), point.hist.end(), donor.hist.begin()))
       throw std::logic_error("header point rows are no longer on the donor slot");
-    if (length > size_t(target.capacity)) throw std::runtime_error("header point copy target has too few rows");
+    const int target_rows = [](const auto& s) {
+      if constexpr (requires { s.borrowed_loop_ctx; }) {
+        if (s.borrowed_loop_ctx > 0) return std::min(s.capacity, s.borrowed_loop_ctx);
+      }
+      return s.capacity;
+    }(target);
+    if (length > size_t(target_rows)) throw std::runtime_error("header point copy target has too few rows");
     if (ConversationStateIO::Layout(donor, false) != ConversationStateIO::Layout(target, false))
       throw std::runtime_error("snapshot cache layout changed");
+    if (ConversationStateIO::StatePoolBf16(donor) != ConversationStateIO::StatePoolBf16(target) ||
+        buffer.pool_bf16 != ConversationStateIO::StatePoolBf16(target) ||
+        ConversationStateIO::StateKvLayout(donor) != ConversationStateIO::StateKvLayout(target) ||
+        buffer.kv_layout != ConversationStateIO::StateKvLayout(target))
+      throw std::runtime_error("snapshot cache layout changed");
+    // Restore checks the image too, but only after the row copies have changed the target.
+    CheckedSpans(target, buffer, length);
     std::vector<std::pair<const void*, void*>> rows;
     std::vector<size_t> sizes;
     for (const auto& [layer, cache] : donor.qc) {
       if (layer == kLayers) continue;
       const auto& other = target.qc.at(layer);
-      const auto spans = QsaSnapshotSpans(0, cache.raw_slots, length);
+      const bool donor_bf16 = ConversationStateIO::CachePoolBf16(cache);
+      const int donor_kvl = ConversationStateIO::CacheKvLayout(cache);
+      if (donor_bf16 != ConversationStateIO::CachePoolBf16(other) ||
+          donor_kvl != ConversationStateIO::CacheKvLayout(other))
+        throw std::runtime_error("snapshot cache layout changed");
+      const auto spans = QsaSnapshotSpans(donor_kvl, cache.raw_slots, length, donor_bf16);
       const std::array<std::pair<const void*, void*>, 4> pairs{{{cache.k, other.k}, {cache.v, other.v},
                                                                    {cache.ik_raw, other.ik_raw}, {cache.ik_pool, other.ik_pool}}};
       for (size_t i = 0; i < 4; ++i)
@@ -203,6 +262,21 @@ struct SlotCheckpointIO {
   }
 
  private:
+  static std::vector<DeviceSpan> CheckedSpans(const SequenceState& state, const Buffer& buffer, size_t length) {
+    if (buffer.pool_bf16 != ConversationStateIO::StatePoolBf16(state) ||
+        buffer.kv_layout != ConversationStateIO::StateKvLayout(state))
+      throw std::runtime_error("snapshot cache layout changed");
+    if (!buffer.saved_bytes || buffer.saved_bytes > buffer.bytes - buffer.tail)
+      throw std::runtime_error("incomplete slot checkpoint");
+    auto spans = Spans(state, length);
+    size_t remaining = buffer.saved_bytes;
+    for (const auto& span : spans) {
+      if (span.bytes > remaining) throw std::runtime_error("snapshot state layout changed");
+      remaining -= span.bytes;
+    }
+    if (remaining) throw std::runtime_error("snapshot state layout changed");
+    return spans;
+  }
   // SaveFrom's rules and sources: a grid point with target state whose rows the stream still holds, and the spans of
   // Spans(state, length) that Save copied into the buffer.
   static std::vector<ConversationStateIO::SpanSource> Sources(const SequenceState& state, const Buffer& buffer,
@@ -213,7 +287,7 @@ struct SlotCheckpointIO {
       throw std::logic_error("slot frontier copy needs a grid point whose rows are still on the slot");
     std::vector<ConversationStateIO::SpanSource> sources;
     size_t offset = 0;
-    for (const auto& span : Spans(state, length)) {
+    for (const auto& span : CheckedSpans(state, buffer, length)) {
       sources.push_back({span.pointer, buffer.device + offset, span.bytes});
       offset += span.bytes;
     }

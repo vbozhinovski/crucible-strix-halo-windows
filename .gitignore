@@ -16,3 +16,5 @@ scratch/
 dist/
 *.log
 *.err
+rust/target/
+rust/target-asan/

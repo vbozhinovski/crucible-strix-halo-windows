@@ -99,10 +99,103 @@ void CheckMoe(const StageInputs& in, const MoePlan& m) {
   (void)in;
 }
 
+void CheckPhaseScratch() {
+  for (int k = 1; k <= 32; ++k) {
+    for (int rows = 1; rows <= kPackedRows; ++rows) {
+      const auto view = MoeJobWindowFor(rows, k, 32);
+      assert(view.count == MoeExpertJobs(rows, k));
+      assert(view.first + view.count == MoeExpertJobs(rows, 32));
+      for (int r = 0; r < rows; ++r)
+        assert(view.first + MoeSharedJob(rows, r, k) == MoeSharedJob(rows, r, 32));
+      assert(MoeGateUpHalves(rows, k) <= MoeDownXhOffset(32));
+      assert(MoeDownHalves(rows, k) <= MoeDownHalves(kPackedRows, 32));
+    }
+    for (const size_t room : {1, 128, 512, 4096, 16512, 19968}) {
+      StageInputs in{};
+      in.launch = room;
+      in.bulk = true;
+      in.moe_slots = k + 1;
+      in.phase_capacity = 32;
+      in.moe_all_tile = k == kTopK;
+      const auto m = PlanMoe(in);
+      CheckMoe(in, m);
+      assert(m.slots >= room * std::max(kSlots, k + 1));
+      assert(m.slots >= std::min(room, size_t(kPhasePrimePrefillRows)) * (kPhasePrimeMaxTopK + 1));
+      assert(m.plain_slots >= std::min(room, size_t(kPhaseMoePrefillRows)) * 33);
+      if (k != kTopK) assert(m.plain_slots == m.slots);
+      // With tile/PC kernels supporting dynamic top_k, plain_slots only covers launches below kPrefillMoeTileRows
+      // and reserves up to kPhaseTileMaxTopK so width 13..16 stay on tile/PC MoE kernels.
+      in.moe_all_tile = true;
+      const auto tiled = PlanMoe(in);
+      const size_t plain_rows = std::min(room, kStagePlainRows);
+      const size_t native = plain_rows * kSlots;
+      const size_t prime = std::min(plain_rows, size_t(kPhasePrimePrefillRows)) * (kPhasePrimeMaxTopK + 1);
+      const size_t tile_cap = plain_rows * (kPhaseTileMaxTopK + 1);
+      const size_t wide = std::min(plain_rows, size_t(kPhaseMoePrefillRows)) * 33;
+      const size_t stock = plain_rows * (k + 1);
+      assert(tiled.plain_slots == std::min(tiled.slots, std::max({native, prime, tile_cap, wide, stock})));
+      CheckMoe(in, tiled);
+    }
+  }
+  // Verify PhaseMoePrefillRowLimit lifts -prime (k=12) cleanly (12,288 Qwen4 / 16,384 Flash-Next at default launch)
+  // with zero peak arena growth at 8K+ launches, and keeps width=13..16 on tile/PC MoE kernels.
+#ifdef QWEN4_MODEL_TARGET
+  static_assert(kPhasePrimePrefillRows == 12288);
+#else
+  static_assert(kPhasePrimePrefillRows == 8192);
+#endif
+  static_assert(kPhaseTileMaxTopK == 16);
+  for (const size_t launch : {size_t(4096), size_t(8320), size_t(16512), size_t(19968)}) {
+    StageInputs base{};
+    base.capacity = base.launch = launch;
+    base.bulk = true;
+    base.wcopy_halves = Wcopy();
+    base.decode_partial = kPartial;
+    base.moe_all_tile = true;
+    StageInputs phased = base;
+    phased.phase_capacity = 32;
+    const AttentionPlan ap = PlanAttention(phased);
+    const MoePlan mp_base = PlanMoe(base);
+    const MoePlan mp = PlanMoe(phased);
+    CheckAttention(phased, ap);
+    CheckMoe(phased, mp);
+    // Peak shared arena never grows at 8K+ on Qwen4 or at any launch on Flash-Next.
+#ifdef QWEN4_MODEL_TARGET
+    if (launch >= 8192) assert(std::max(ap.bytes, mp.bytes) == std::max(ap.bytes, mp_base.bytes));
+#else
+    assert(std::max(ap.bytes, mp.bytes) == std::max(ap.bytes, mp_base.bytes));
+#endif
+    const int prime_rows = PhaseMoePrefillRowLimit(12, int(launch), mp.slots, mp.plain_slots, true,
+                                                   kPrefillMoeTileRows, 4096);
+    if (launch == 4096) assert(prime_rows == 4096);
+    else if (launch == 8320) assert(prime_rows == 8192);
+    else if (launch == 16512) assert(prime_rows == 12288);
+#ifdef QWEN4_MODEL_TARGET
+    else if (launch == 19968) assert(prime_rows == 12288);
+#else
+    else if (launch == 19968) assert(prime_rows == 16384);
+#endif
+    assert(size_t(prime_rows) * 13 <= mp.slots);
+    for (int width = 13; width <= kPhaseTileMaxTopK; ++width) {
+      assert(mp.plain_slots >= size_t(kStagePlainRows) * size_t(width + 1));
+      const int lim = PhaseMoePrefillRowLimit(width, int(launch), mp.slots, mp.plain_slots, true,
+                                              kPrefillMoeTileRows, 4096);
+      if (launch >= 16512) assert(lim >= 8192);
+    }
+    const int wide_rows = PhaseMoePrefillRowLimit(32, int(launch), mp.slots, mp.plain_slots, true,
+                                                  kPrefillMoeTileRows, 4096);
+    assert(wide_rows >= kPhaseMoePrefillRows);
+    assert(size_t(wide_rows) * 33 <= mp.plain_slots);
+    assert(PhaseMoePrefillRowLimit(kTopK, int(launch), mp.slots, mp.plain_slots, true, kPrefillMoeTileRows, 4096) ==
+           int(launch));
+  }
+}
+
 struct Pack { const char* name; std::vector<int> widths; };
 }  // namespace
 
 int main() {
+  CheckPhaseScratch();
   // The half path's decode copy: 80 MiB.
   assert(Wcopy() * 2 == (80u << 20));
   // The old plan reproduces the engine logs.
@@ -137,9 +230,9 @@ int main() {
     }
   }
 
-  // A pack with a layer that has no tile kernel set (kmax 4: routed K3/K4 with a K4 shared expert) keeps the plain
+  // A pack with a layer that has no tile kernel set (K2.5 routed with K7 shared -> kmax 0) keeps the plain
   // buffers at full size; the live-range sharing still holds.
-  assert(!PrefillMoeTileKmax(PrefillMoeKmax(std::vector<int>{4, 4, 4, 3, 3, 3})));
+  assert(!PrefillMoeTileKmax(PrefillMoeKmax(std::vector<int>{7, 7, 7, 25, 25, 25})));
   for (const size_t room : {size_t(4224), size_t(8320), size_t(16512)}) {
     StageInputs in;
     in.capacity = in.launch = room; in.bulk = true; in.wcopy_halves = Wcopy();
@@ -151,10 +244,20 @@ int main() {
     assert(m.bytes < OldMoeBytes(room));
   }
 
-  // The default launch (4096+128) and a tile pack: the plain buffers are the whole launch (fewer than 8192 rows).
+  // Launch at 4096+128 and a tile pack: plain buffers are capped at kStagePlainRows (kPrefillMoeTileRows - 1).
   {
     StageInputs in;
     in.capacity = in.launch = 4224; in.bulk = true; in.wcopy_halves = Wcopy();
+    in.decode_partial = kPartial; in.moe_all_tile = true;
+    const MoePlan m = PlanMoe(in);
+    assert(m.plain_slots == std::min(m.slots, size_t(kStagePlainRows) * kSlots));
+    CheckMoe(in, m);
+    CheckAttention(in, PlanAttention(in));
+  }
+  // A launch below kPrefillMoeTileRows keeps the plain buffers at the whole launch.
+  {
+    StageInputs in;
+    in.capacity = in.launch = kStagePlainRows; in.bulk = true; in.wcopy_halves = Wcopy();
     in.decode_partial = kPartial; in.moe_all_tile = true;
     const MoePlan m = PlanMoe(in);
     assert(m.plain_slots == m.slots);

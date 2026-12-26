@@ -16,9 +16,10 @@ __global__ void QsaQueryTileKernel(QsaArgs a, float* __restrict__ qt) {
 }
 
 // Each dot keeps dimensions 0..127 in order, as in QsaPrefillExactScoreKernel.
-template<int MR, int NK>
+template<int MR, int NK, bool PoolBf16 = kQsaPoolBf16, bool Paged = false>
 __global__ void __launch_bounds__(128) QsaPrefillSgprScoreKernel(QsaArgs a, const float* __restrict__ qt) {
-  constexpr int Threads = 128, DW = kQsaPoolDimsPerWord;
+  constexpr int Threads = 128, DW = kQsaPoolDimsPerWordOf<PoolBf16>;
+  constexpr size_t kElemBytes = PoolBf16 ? 2 : 4;
   static_assert(MR == 4 || MR == 8 || MR == 16);
   const int row_tile = blockIdx.x, key_tile = blockIdx.y;
   const int r0 = row_tile*MR, b0 = key_tile*(Threads*NK)+threadIdx.x;
@@ -27,19 +28,33 @@ __global__ void __launch_bounds__(128) QsaPrefillSgprScoreKernel(QsaArgs a, cons
   const int lane = threadIdx.x&31;
   const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x/32);
   const auto pool = StreamRsrc(reinterpret_cast<const uint32_t*>(a.c.ik_pool),
-      (uint32_t)QsaPoolElems(a.pos0+a.R)*sizeof(QsaPoolElem));
+      (uint32_t)(QsaPoolElems(a.pos0+a.R)*kElemBytes));
   const int last_tile = (int)(QsaPoolElems(a.pos0+a.R)/4096)-1;
   const float* q = qt+(size_t)row_tile*512*MR;
+  // A wave spans two independently placed 16-block pages. Redirect inactive
+  // lanes to the first full page to keep the FMA loop free of bounds checks.
+  const uint8_t* pages[NK];
+  if constexpr (Paged) {
+#pragma unroll
+    for (int n = 0; n < NK; ++n) {
+      const int b = b0+n*Threads;
+      pages[n] = QsaPoolPageBaseOf<PoolBf16>(a.c, b < row_total ? b : 0);
+    }
+  }
   float dots[MR][4][NK] = {};
 #pragma clang loop unroll(disable)
   for (int dim = 0; dim < 128; dim += DW) {
-    QsaPoolWord keys[NK];
+    QsaPoolWordOf<PoolBf16> keys[NK];
     float qv[4*MR];
 #pragma unroll
     for (int n = 0; n < NK; ++n) {
-      const int tile = min(last_tile,key_tile*(Threads*NK/32)+wave+n*(Threads/32));
-      keys[n] = QsaPoolWordFromBits(__builtin_amdgcn_raw_buffer_load_b32(pool,lane*sizeof(float),
-          tile*4096*(int)sizeof(QsaPoolElem)+dim/DW*32*(int)sizeof(uint32_t),0));
+      if constexpr (Paged) {
+        keys[n] = QsaPoolLoadPagedWordOf<PoolBf16>(pages[n], lane & 15, dim);
+      } else {
+        const int tile = min(last_tile,key_tile*(Threads*NK/32)+wave+n*(Threads/32));
+        keys[n] = QsaPoolWordFromBitsOf<PoolBf16>(__builtin_amdgcn_raw_buffer_load_b32(pool,lane*sizeof(float),
+            tile*4096*(int)kElemBytes+dim/DW*32*(int)sizeof(uint32_t),0));
+      }
     }
 #pragma unroll
     for (int e = 0; e < DW; ++e) {
@@ -50,7 +65,7 @@ __global__ void __launch_bounds__(128) QsaPrefillSgprScoreKernel(QsaArgs a, cons
 #pragma unroll
         for (int h = 0; h < 4; ++h)
 #pragma unroll
-          for (int n = 0; n < NK; ++n) dots[r][h][n] = fmaf(qv[r*4+h],QsaPoolWordDim(keys[n],e),dots[r][h][n]);
+          for (int n = 0; n < NK; ++n) dots[r][h][n] = fmaf(qv[r*4+h],QsaPoolWordDimOf<PoolBf16>(keys[n],e),dots[r][h][n]);
     }
   }
 #pragma unroll
@@ -81,7 +96,12 @@ inline void LaunchQsaPrefillSgprScores(QsaArgs a, float* qt, hipStream_t stream 
   if (nb <= kSelBlocks) return;
   const int rows = (a.R+MR-1)/MR, keys = (nb+128*NK-1)/(128*NK);
   QsaQueryTileKernel<MR><<<rows,256,0,stream>>>(a,qt);
-  QsaPrefillSgprScoreKernel<MR,NK><<<dim3(rows,keys),128,0,stream>>>(a,qt);
+  auto launch = [&]<bool Bf16>() {
+    if (a.c.page_ids) QsaPrefillSgprScoreKernel<MR,NK,Bf16,true><<<dim3(rows,keys),128,0,stream>>>(a,qt);
+    else QsaPrefillSgprScoreKernel<MR,NK,Bf16><<<dim3(rows,keys),128,0,stream>>>(a,qt);
+  };
+  if (a.c.pool_bf16) launch.template operator()<true>();
+  else launch.template operator()<false>();
 }
 
 }  // namespace crucible::prefill

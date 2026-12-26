@@ -103,13 +103,19 @@ class Runner:
         return subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=log or subprocess.DEVNULL,
                                 stderr=subprocess.STDOUT, start_new_session=True)
 
+    def exec(self, argv, env=None):
+        """Replace this process with ARGV (used to forward subcommands to build/crucible)."""
+        argv = _check(argv)
+        os.execvpe(argv[0], argv, dict(os.environ if env is None else env))
+
     def alive(self, pid):
         """True when pid is a running Crucible server. A reused pid of another program does not count."""
         try:
             words = Path(f"/proc/{int(pid)}/cmdline").read_bytes().split(b"\0")
         except (OSError, ValueError):
             return False
-        return b"-m" in words and b"server" in words
+        is_unified = len(words) >= 2 and os.path.basename(words[0]) == b"crucible" and words[1] == b"serve"
+        return is_unified or (b"-m" in words and b"server" in words)
 
     def terminate(self, pid, wait_s=180):
         """SIGTERM to the server PID, then wait until the server and its children (the engine) have exited (REPORT C an earlier change:

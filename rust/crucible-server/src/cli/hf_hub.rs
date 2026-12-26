@@ -1,0 +1,1876 @@
+//! Native Hugging Face Hub repo resolution and download (`<org>/<repo>[@<rev>]`) in pure Rust (`ureq` + `rustls`),
+//! reusing the standard `~/.cache/huggingface/hub` layout (`models--<org>--<repo>/blobs/` + `snapshots/<commit>/` +
+//! `refs/<rev>`) without Python `huggingface_hub`.
+use super::http_fetch::{
+    self, build_agent, build_metadata_agent, get_bytes, hex_digest, percent_encode_segment, stream_resumable_with,
+    url_matches_hf_host, ResumeStatus, TransferHooks,
+};
+use crucible_chat::pyjson;
+use crucible_chat::Value;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::ffi::CString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_HF_ENDPOINT: &str = "https://huggingface.co";
+/// Safety headroom kept free on the target filesystem before starting a download (16 GiB).
+pub const DEFAULT_PULL_SPACE_RESERVE_BYTES: u64 = 16u64 << 30;
+const MAX_API_BYTES: u64 = 16 << 20;
+const MAX_SINGLE_FILE_BYTES: u64 = 64u64 << 30;
+const MAX_ENGRAM_FILE_BYTES: u64 = 256u64 << 30;
+const MAX_EXTERNAL_ENGRAM_MANIFEST_BYTES: u64 = 64 * 1024;
+const HASH_CHUNK_BYTES: usize = 1 << 20;
+const TTY_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+const LOG_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Parsed Hugging Face model repository specification (`<org>/<repo>[@<rev>]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoSpec {
+    pub org: String,
+    pub repo: String,
+    pub revision: String,
+}
+
+impl RepoSpec {
+    pub fn repo_id(&self) -> String {
+        format!("{}/{}", self.org, self.repo)
+    }
+    pub fn cache_folder_name(&self) -> String {
+        format!("models--{}--{}", self.org, self.repo)
+    }
+}
+
+/// Options for resolving or downloading a Hugging Face model repository.
+#[derive(Clone, Debug)]
+pub struct HfOptions {
+    pub endpoint: String,
+    pub cache_dir: PathBuf,
+    pub offline: bool,
+    pub allow_insecure_local: bool,
+    pub token: Option<String>,
+    pub limit_rate_bps: Option<u64>,
+    pub force_space: bool,
+    pub space_reserve_bytes: u64,
+    pub free_space_override: Option<u64>,
+    pub progress_tty_override: Option<bool>,
+}
+
+impl Default for HfOptions {
+    fn default() -> Self {
+        Self {
+            endpoint: std::env::var("HF_ENDPOINT")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| DEFAULT_HF_ENDPOINT.into()),
+            cache_dir: default_hub_cache(),
+            offline: false,
+            allow_insecure_local: false,
+            token: std::env::var("HF_TOKEN").ok().filter(|s| !s.is_empty()),
+            limit_rate_bps: None,
+            force_space: false,
+            space_reserve_bytes: DEFAULT_PULL_SPACE_RESERVE_BYTES,
+            free_space_override: None,
+            progress_tty_override: None,
+        }
+    }
+}
+
+/// Strip C0/C1/DEL control characters (including ANSI ESC, CR, LF) before printing untrusted names to a terminal.
+pub fn sanitize_terminal_str(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+/// Query available non-root disk bytes on `path` (walking up to the nearest existing ancestor) via `statvfs`.
+/// Rejects broken symlinks along `path` and handles relative nonexistent paths cleanly.
+pub fn available_disk_bytes(path: &Path) -> Result<u64, String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| PathBuf::from(".").join(path))
+    };
+    // Strip trailing slashes so Linux lstat inspects a trailing-slash dangling symlink instead of returning ENOENT.
+    let raw_bytes = abs.as_os_str().as_bytes();
+    let trimmed_bytes = if raw_bytes.len() > 1 {
+        let mut end = raw_bytes.len();
+        while end > 1 && raw_bytes[end - 1] == b'/' {
+            end -= 1;
+        }
+        &raw_bytes[..end]
+    } else {
+        raw_bytes
+    };
+    let abs = PathBuf::from(std::ffi::OsStr::from_bytes(trimmed_bytes));
+    // Reject dangling symlinks rather than silently probing the parent filesystem.
+    for anc in abs.ancestors() {
+        if let Ok(meta) = fs::symlink_metadata(anc) {
+            if meta.file_type().is_symlink() && fs::metadata(anc).is_err() {
+                return Err(format!("broken symlink along target path: {}", anc.display()));
+            }
+            break;
+        }
+    }
+    let mut probe: &Path = &abs;
+    while !probe.exists() {
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        if parent == probe || parent.as_os_str().is_empty() {
+            probe = Path::new(".");
+            break;
+        }
+        probe = parent;
+    }
+    if probe.as_os_str().is_empty() {
+        probe = Path::new(".");
+    }
+    let cpath = CString::new(probe.as_os_str().as_bytes())
+        .map_err(|_| format!("invalid path for statvfs: {}", probe.display()))?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: cpath is a valid NUL-terminated path and `st` is valid writable storage.
+    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut st) };
+    if rc != 0 {
+        return Err(format!("statvfs {} failed: {}", probe.display(), std::io::Error::last_os_error()));
+    }
+    Ok((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+
+/// Verify that the filesystem holding `target_dir` has at least `remaining_bytes + reserve_bytes` free.
+pub fn check_download_space(
+    target_dir: &Path,
+    remaining_bytes: u64,
+    reserve_bytes: u64,
+    avail_override: Option<u64>,
+) -> Result<u64, String> {
+    let avail = match avail_override {
+        Some(v) => v,
+        None => available_disk_bytes(target_dir)?,
+    };
+    let needed = remaining_bytes.saturating_add(reserve_bytes);
+    if avail < needed {
+        let gib = (1u64 << 30) as f64;
+        return Err(format!(
+            "insufficient free disk space in {}: need {:.2} GiB ({:.2} GiB remaining download + {:.1} GiB safety reserve), only {:.2} GiB available. Free space, set HF_HUB_CACHE to another drive, or pass --force-space.",
+            target_dir.display(),
+            needed as f64 / gib,
+            remaining_bytes as f64 / gib,
+            reserve_bytes as f64 / gib,
+            avail as f64 / gib,
+        ));
+    }
+    Ok(avail)
+}
+
+/// Format an ETA from remaining bytes and average bytes per second.
+pub fn format_eta(remaining_bytes: u64, bytes_per_sec: f64) -> String {
+    if remaining_bytes == 0 {
+        return "0s".into();
+    }
+    if !bytes_per_sec.is_finite() || bytes_per_sec <= 1.0 {
+        return "--".into();
+    }
+    let secs = (remaining_bytes as f64 / bytes_per_sec).ceil() as u64;
+    if secs >= 3600 {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Format a single clean download progress line (shared by TTY and non-TTY output).
+#[allow(clippy::too_many_arguments)]
+pub fn format_progress_line(
+    file_idx: usize,
+    total_files: usize,
+    file_name: &str,
+    file_done: u64,
+    file_total: u64,
+    overall_done: u64,
+    overall_total: u64,
+    speed_bps: f64,
+) -> String {
+    let safe_name = sanitize_terminal_str(file_name);
+    let speed_mbs = if speed_bps.is_finite() && speed_bps > 0.0 { speed_bps / 1e6 } else { 0.0 };
+    if file_total == 0 {
+        return format!(
+            "[{file_idx}/{total_files}] {safe_name} | {:.2} MB | {speed_mbs:.1} MB/s",
+            file_done as f64 / 1e6
+        );
+    }
+    let file_pct = ((file_done.min(file_total) as f64) * 100.0 / (file_total as f64)).min(100.0);
+    let rem_overall = overall_total.saturating_sub(overall_done);
+    let eta = format_eta(rem_overall, speed_bps);
+    let base = format!(
+        "[{file_idx}/{total_files}] {safe_name} | {:.2} / {:.2} GB ({file_pct:.1}%) | {speed_mbs:.1} MB/s | ETA {eta}",
+        file_done as f64 / 1e9,
+        file_total as f64 / 1e9,
+    );
+    if total_files > 1 && overall_total > 0 {
+        let ov_pct = ((overall_done.min(overall_total) as f64) * 100.0 / (overall_total as f64)).min(100.0);
+        format!("{base} | total {ov_pct:.1}%")
+    } else {
+        base
+    }
+}
+
+/// Live streaming download progress reporter (TTY single-line 4 Hz update vs clean non-TTY newline summaries).
+pub struct DownloadProgress {
+    is_tty: bool,
+    total_files: usize,
+    overall_total: u64,
+    overall_done: u64,
+    session_bytes: u64,
+    started: Instant,
+    last_tty_emit: Instant,
+    last_log_emit: Instant,
+    last_log_bucket: u8,
+    tty_active: bool,
+}
+
+impl DownloadProgress {
+    pub fn new(total_files: usize, overall_total: u64, already_done: u64, tty_override: Option<bool>) -> Self {
+        let is_tty = tty_override.unwrap_or_else(|| {
+            // SAFETY: querying isatty on stderr fd 2 has no preconditions.
+            unsafe { libc::isatty(libc::STDERR_FILENO) == 1 }
+        });
+        let now = Instant::now();
+        let start_pct = if overall_total == 0 {
+            100u8
+        } else {
+            ((already_done.min(overall_total) as f64 * 100.0) / overall_total as f64) as u8
+        };
+        Self {
+            is_tty,
+            total_files,
+            overall_total,
+            overall_done: already_done.min(overall_total),
+            session_bytes: 0,
+            started: now,
+            last_tty_emit: now.checked_sub(TTY_REFRESH_INTERVAL).unwrap_or(now),
+            last_log_emit: now,
+            last_log_bucket: start_pct / 10,
+            tty_active: false,
+        }
+    }
+
+    pub fn is_tty(&self) -> bool {
+        self.is_tty
+    }
+
+    pub fn speed_bps(&self) -> f64 {
+        let secs = self.started.elapsed().as_secs_f64();
+        if secs <= 1e-6 {
+            0.0
+        } else {
+            self.session_bytes as f64 / secs
+        }
+    }
+
+    /// Update total expected bytes once HTTP `Content-Length` is known (e.g., release archive downloads).
+    pub fn set_overall_total(&mut self, total: u64) {
+        self.overall_total = total;
+        if total > 0 {
+            let pct = ((self.overall_done.min(total) as f64 * 100.0) / total as f64) as u8;
+            self.last_log_bucket = pct / 10;
+        }
+    }
+
+    /// Rewind accounted progress when a resumed download receives HTTP 200 or re-downloads a corrupt cached blob.
+    pub fn rewind(&mut self, bytes: u64) {
+        self.overall_done = self.overall_done.saturating_sub(bytes);
+        if self.overall_total > 0 {
+            let pct = ((self.overall_done as f64 * 100.0) / self.overall_total as f64) as u8;
+            self.last_log_bucket = pct / 10;
+        }
+    }
+
+    /// Record `delta` newly downloaded bytes and emit a progress update if the throttle allows.
+    pub fn on_chunk(
+        &mut self,
+        file_idx: usize,
+        file_name: &str,
+        file_done: u64,
+        file_total: u64,
+        delta: u64,
+        log: &mut dyn FnMut(&str),
+    ) {
+        self.overall_done = if self.overall_total > 0 {
+            self.overall_done.saturating_add(delta).min(self.overall_total)
+        } else {
+            self.overall_done.saturating_add(delta)
+        };
+        self.session_bytes = self.session_bytes.saturating_add(delta);
+        let now = Instant::now();
+        if self.is_tty {
+            if now.duration_since(self.last_tty_emit) >= TTY_REFRESH_INTERVAL {
+                self.last_tty_emit = now;
+                let line = format_progress_line(
+                    file_idx,
+                    self.total_files,
+                    file_name,
+                    file_done,
+                    file_total,
+                    self.overall_done,
+                    self.overall_total,
+                    self.speed_bps(),
+                );
+                let mut err = std::io::stderr().lock();
+                let _ = write!(err, "\r\x1b[2K{line}");
+                let _ = err.flush();
+                self.tty_active = true;
+            }
+        } else {
+            let bucket_advanced = if self.overall_total > 0 {
+                let pct = ((self.overall_done as f64 * 100.0) / self.overall_total as f64) as u8;
+                let bucket = pct / 10;
+                if bucket > self.last_log_bucket {
+                    self.last_log_bucket = bucket;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if bucket_advanced || now.duration_since(self.last_log_emit) >= LOG_REFRESH_INTERVAL {
+                self.last_log_emit = now;
+                let line = format_progress_line(
+                    file_idx,
+                    self.total_files,
+                    file_name,
+                    file_done,
+                    file_total,
+                    self.overall_done,
+                    self.overall_total,
+                    self.speed_bps(),
+                );
+                log(&format!("  {line}"));
+            }
+        }
+    }
+
+    /// Mark a file complete (clears the in-place TTY line or logs completion in non-TTY mode).
+    pub fn finish_file(
+        &mut self,
+        file_idx: usize,
+        file_name: &str,
+        file_total: u64,
+        skipped: bool,
+        log: &mut dyn FnMut(&str),
+    ) {
+        let safe_name = sanitize_terminal_str(file_name);
+        if self.is_tty {
+            let line = format_progress_line(
+                file_idx,
+                self.total_files,
+                &safe_name,
+                file_total,
+                file_total,
+                self.overall_done,
+                self.overall_total,
+                self.speed_bps(),
+            );
+            let mut err = std::io::stderr().lock();
+            if skipped {
+                if self.tty_active {
+                    let _ = write!(err, "\r\x1b[2K");
+                }
+                let _ = writeln!(err, "  [{file_idx}/{}] {safe_name} (cached)", self.total_files);
+            } else {
+                let _ = writeln!(err, "\r\x1b[2K{line}");
+            }
+            let _ = err.flush();
+            self.tty_active = false;
+        } else if skipped {
+            log(&format!("  [{file_idx}/{}] {safe_name} ({file_total} bytes, cached)", self.total_files));
+        } else {
+            let line = format_progress_line(
+                file_idx,
+                self.total_files,
+                &safe_name,
+                file_total,
+                file_total,
+                self.overall_done,
+                self.overall_total,
+                self.speed_bps(),
+            );
+            log(&format!("  {line}"));
+        }
+    }
+
+    /// Flush a trailing newline if an error occurs while a TTY progress line is active.
+    pub fn abort_line(&mut self) {
+        if self.is_tty && self.tty_active {
+            let mut err = std::io::stderr().lock();
+            let _ = writeln!(err);
+            let _ = err.flush();
+            self.tty_active = false;
+        }
+    }
+}
+
+/// Resolve the standard Hugging Face Hub cache directory (`$HF_HUB_CACHE`, else `$HF_HOME/hub`, else
+/// `$HOME/.cache/huggingface/hub`).
+pub fn default_hub_cache() -> PathBuf {
+    if let Ok(v) = std::env::var("HF_HUB_CACHE") {
+        if !v.is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    if let Ok(v) = std::env::var("HF_HOME") {
+        if !v.is_empty() {
+            return PathBuf::from(v).join("hub");
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(home).join(".cache/huggingface/hub")
+}
+
+fn valid_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn valid_revision(s: &str) -> bool {
+    !s.is_empty() && s.split('/').all(valid_segment)
+}
+
+fn is_commit_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Parse `<org>/<repo>` or `<org>/<repo>@<rev>` regardless of local working directory entries (used by `crucible pull`).
+pub fn parse_repo_spec_unconditional(raw: &str) -> Option<RepoSpec> {
+    if raw.is_empty()
+        || raw.starts_with('/')
+        || raw.starts_with("./")
+        || raw.starts_with("../")
+        || raw.starts_with('~')
+    {
+        return None;
+    }
+    let (repo_part, rev) = match raw.split_once('@') {
+        Some((left, right)) => (left, right),
+        None => (raw, "main"),
+    };
+    let mut parts = repo_part.split('/');
+    let org = parts.next()?;
+    let repo = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if !valid_segment(org) || !valid_segment(repo) || !valid_revision(rev) {
+        return None;
+    }
+    Some(RepoSpec { org: org.to_string(), repo: repo.to_string(), revision: rev.to_string() })
+}
+
+/// Parse `<org>/<repo>` or `<org>/<repo>@<rev>` when `raw` is not an existing local path and not explicitly path-like
+/// (`/`, `./`, `../`, `~`).
+pub fn parse_repo_spec(raw: &str) -> Option<RepoSpec> {
+    if Path::new(raw).exists() {
+        return None;
+    }
+    parse_repo_spec_unconditional(raw)
+}
+
+fn nonempty(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+fn valid_external_engram_shard(file: &str) -> bool {
+    file.ends_with(".safetensors")
+        && !file.starts_with('.')
+        && !file.contains("..")
+        && file.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub(super) fn check_external_engram_manifest(dir: &Path, expected_keys: &HashSet<String>) -> Result<usize, String> {
+    let manifest = dir.join("external_engram.json");
+    if !manifest.is_file() {
+        return Err("invalid external_engram.json size or type".into());
+    }
+    let file = File::open(&manifest).map_err(|_| "unreadable external_engram.json")?;
+    let meta = file.metadata().map_err(|_| "unreadable external_engram.json")?;
+    if !meta.is_file() {
+        return Err("invalid external_engram.json size or type".into());
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_EXTERNAL_ENGRAM_MANIFEST_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| "unreadable external_engram.json")?;
+    if raw.is_empty() || raw.len() as u64 > MAX_EXTERNAL_ENGRAM_MANIFEST_BYTES {
+        return Err("invalid external_engram.json size or type".into());
+    }
+    let text = std::str::from_utf8(&raw).map_err(|_| "invalid external_engram.json")?;
+    let doc = pyjson::loads(text).map_err(|_| "invalid external_engram.json")?;
+    let map = doc
+        .get("weight_map")
+        .and_then(Value::as_dict)
+        .filter(|m| !m.is_empty())
+        .ok_or("missing or empty weight_map in external_engram.json")?;
+    if map.len() != expected_keys.len() {
+        return Err("incomplete or unexpected entries in external_engram.json".into());
+    }
+    let mut shards = HashSet::new();
+    for key in expected_keys {
+        let file = map
+            .get(key)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("missing external Engram tensor {key:?} in external_engram.json"))?;
+        if !valid_external_engram_shard(file) {
+            return Err(format!("invalid external Engram shard {file:?} in external_engram.json"));
+        }
+        shards.insert(file);
+    }
+    let ext_dir = dir.join("external_engram");
+    for file in &shards {
+        if !nonempty(&dir.join(file)) && !nonempty(&ext_dir.join(file)) {
+            return Err(format!("missing or empty external Engram shard {file:?}"));
+        }
+    }
+    Ok(shards.len())
+}
+
+fn check_deepseek_engram(dir: &Path, weight_map: Option<&crucible_chat::Dict>) -> Result<(), String> {
+    if !super::formats::is_deepseekv41(dir) {
+        return Ok(());
+    }
+    let cfg = super::formats::deepseekv41_config(dir)?;
+    if cfg.engram_layer_ids.is_empty() {
+        return Ok(());
+    }
+    if let Some(map) = weight_map.filter(|m| {
+        m.keys().any(|k| {
+            k.ends_with(".engram.embed.weight")
+                || k.ends_with(".engram.embed.scale")
+                || k.ends_with(".engram.wkv.scale")
+        })
+    }) {
+        for &lid in &cfg.engram_layer_ids {
+            for suffix in ["embed.weight", "embed.scale"] {
+                let key = format!("layers.{lid}.engram.{suffix}");
+                if !map.contains_key(&key) {
+                    return Err(format!("missing indexed Engram tensor {key:?} in model.safetensors.index.json"));
+                }
+            }
+        }
+        return Ok(());
+    }
+    if dir.join("external_engram.json").symlink_metadata().is_ok() {
+        let mut keys = HashSet::new();
+        for &lid in &cfg.engram_layer_ids {
+            keys.insert(format!("layers.{lid}.engram.embed.weight"));
+            keys.insert(format!("layers.{lid}.engram.embed.scale"));
+        }
+        return check_external_engram_manifest(dir, &keys).map(|_| ());
+    }
+    if !nonempty(&dir.join("ngram_embedding.safetensors")) {
+        return Err("missing or empty ngram_embedding.safetensors for deepseek_v41 Engram layers".into());
+    }
+    Ok(())
+}
+
+fn check_weights(dir: &Path) -> Result<(), String> {
+    let index = dir.join("model.safetensors.index.json");
+    // A dangling index link is an incomplete indexed snapshot, not an unindexed pack.
+    if index.symlink_metadata().is_ok() {
+        let text = fs::read_to_string(index).map_err(|_| "unreadable weight index")?;
+        let doc = pyjson::loads(&text).map_err(|_| "invalid weight index")?;
+        let map = doc
+            .get("weight_map")
+            .and_then(Value::as_dict)
+            .filter(|m| !m.is_empty())
+            .ok_or("missing or empty weight_map")?;
+        let mut seen = std::collections::HashSet::new();
+        for shard in map.values() {
+            let name = shard.as_str().ok_or("invalid weight shard name")?;
+            if !seen.insert(name) {
+                continue;
+            }
+            if safe_rel_path(name).is_err() || !name.ends_with(".safetensors") {
+                return Err("invalid weight shard path".into());
+            }
+            if !nonempty(&dir.join(name)) {
+                return Err(format!("missing or empty weight shard {name:?}"));
+            }
+        }
+        return check_deepseek_engram(dir, Some(map));
+    }
+
+    // A sidecar can arrive before the model or survive an interrupted pull. Numbered model
+    // shards require model.safetensors.index.json so the native loader can map every tensor.
+    let entries = fs::read_dir(dir).map_err(|_| "cannot read the weight directory")?;
+    let mut standalone = false;
+    for entry in entries {
+        let path = entry.map_err(|_| "cannot read the weight inventory")?.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some(stem) = name.strip_suffix(".safetensors") else { continue };
+        if matches!(stem, "vision_k6" | "mtp" | "mtp4" | "mtp_fc_hidden_bf16" | "adapter_model")
+            || super::memory_fit::is_engram_sidecar(name)
+        {
+            continue;
+        }
+        if numbered_shard(stem).is_some() {
+            return Err("missing model.safetensors.index.json for sharded weights".into());
+        }
+        if nonempty(&path) {
+            standalone = true;
+        }
+    }
+    if standalone {
+        check_deepseek_engram(dir, None)
+    } else {
+        Err("missing .safetensors weights".into())
+    }
+}
+
+fn numbered_shard(stem: &str) -> Option<(&str, usize, usize)> {
+    let (base, total) = stem.rsplit_once("-of-")?;
+    let (prefix, number) = base.rsplit_once('-')?;
+    Some((prefix, number.parse().ok()?, total.parse().ok()?))
+}
+
+pub fn check_snapshot(dir: &Path) -> Result<(), String> {
+    if super::nemochonk::is_nano(dir) {
+        return super::nemochonk::check_snapshot(dir);
+    }
+    let mut problems = Vec::new();
+    if !nonempty(&dir.join("config.json")) && !nonempty(&dir.join("config.k8.json")) {
+        problems.push("missing model config".into());
+    }
+    if let Err(problem) = check_weights(dir) {
+        problems.push(problem);
+    }
+    let caps = super::family::detect_family(dir).caps();
+    if caps.id.startup_policy().setup == super::family::StartupSetup::Dfly {
+        if let Err(problem) = super::formats::hy4flash_engram(dir, None) {
+            problems.push(problem);
+        }
+    }
+    let valid_rel_nonempty = |path: PathBuf| {
+        path.strip_prefix(dir).is_ok_and(|p| p.components().all(|c| matches!(c, std::path::Component::Normal(_))))
+            && nonempty(&path)
+    };
+    let tiktoken = caps
+        .accepts_tiktoken_vocab
+        .then(|| crucible_chat::tokenizer::find_tiktoken_vocab(dir))
+        .flatten();
+    let tokenizer_path = tiktoken.or_else(|| {
+        if caps.accepts_compat_tokenizer_json {
+            crucible_chat::tokenizer::find_tokenizer_json(dir)
+        } else {
+            Some(dir.join("tokenizer.json"))
+        }
+    });
+    let tokenizer = tokenizer_path.is_some_and(valid_rel_nonempty);
+    if !tokenizer {
+        problems.push(
+            match (caps.accepts_compat_tokenizer_json, caps.accepts_tiktoken_vocab) {
+                (true, true) => {
+                    "missing tokenizer.json, tokenizer-compat/tokenizer.json, tiktoken.model or a .tiktoken vocabulary"
+                }
+                (true, false) => "missing tokenizer.json or tokenizer-compat/tokenizer.json",
+                (false, true) => "missing tokenizer.json, tiktoken.model or a .tiktoken vocabulary",
+                (false, false) => "missing tokenizer.json",
+            }
+            .into(),
+        );
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
+/// Check the asset inventory without reading the weight data.
+pub fn snapshot_complete(snapshot_dir: &Path) -> bool {
+    check_snapshot(snapshot_dir).is_ok()
+}
+
+fn snapshot_path(spec: &RepoSpec, cache_dir: &Path) -> Option<PathBuf> {
+    let model_dir = cache_dir.join(spec.cache_folder_name());
+    let commit = if is_commit_sha(&spec.revision) {
+        spec.revision.clone()
+    } else {
+        let ref_path = model_dir.join("refs").join(&spec.revision);
+        fs::read_to_string(ref_path).ok()?.trim().to_string()
+    };
+    if !valid_segment(&commit) {
+        return None;
+    }
+    Some(model_dir.join("snapshots").join(commit))
+}
+
+/// Look up an already-cached complete snapshot for `spec` inside `cache_dir`.
+pub fn cached_snapshot(spec: &RepoSpec, cache_dir: &Path) -> Option<PathBuf> {
+    snapshot_path(spec, cache_dir).filter(|snap| snapshot_complete(snap))
+}
+
+#[derive(Debug)]
+struct RemoteFile {
+    path: String,
+    size: u64,
+    oid: String,
+    lfs_sha256: Option<String>,
+}
+
+fn safe_rel_path(p: &str) -> Result<(), String> {
+    if p.is_empty() || p.starts_with('/') || p.contains('\\') || p.chars().any(char::is_control) {
+        return Err(format!("unsafe file path: {p:?}"));
+    }
+    for comp in p.split('/') {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            return Err(format!("unsafe path component: {p:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn encode_rel_path(p: &str) -> String {
+    p.split('/').map(percent_encode_segment).collect::<Vec<_>>().join("/")
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut f = File::open(path).map_err(|e| format!("open {} failed: {e}", path.display()))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; HASH_CHUNK_BYTES];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("read {} failed: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex_digest(&h.finalize()))
+}
+
+fn parse_tree(bytes: &[u8]) -> Result<Vec<RemoteFile>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("HF tree response is not UTF-8: {e}"))?;
+    let val = pyjson::loads(text).map_err(|e| format!("invalid HF tree JSON: {e}"))?;
+    let Value::List(items) = val else { return Err("HF tree response was not a JSON array".into()) };
+    let mut files = Vec::new();
+    for item in items {
+        if item.get("type").and_then(Value::as_str) != Some("file") {
+            continue;
+        }
+        let path = item.get("path").and_then(Value::as_str).ok_or("HF tree item missing path")?.to_string();
+        safe_rel_path(&path)?;
+        let size = item
+            .get("size")
+            .and_then(|v| match v {
+                Value::Int(i) if *i >= 0 => Some(*i as u64),
+                _ => None,
+            })
+            .ok_or_else(|| format!("HF tree item {path} missing valid size"))?;
+        let is_ext_engram = path.strip_prefix("external_engram/").is_some_and(valid_external_engram_shard);
+        let limit = if super::memory_fit::is_engram_sidecar(&path) || is_ext_engram {
+            MAX_ENGRAM_FILE_BYTES
+        } else {
+            MAX_SINGLE_FILE_BYTES
+        };
+        if size > limit {
+            return Err(format!("HF tree item {path} size {size} exceeds limit {limit}"));
+        }
+        let lfs_sha256 = item
+            .get("lfs")
+            .and_then(|l| l.get("oid"))
+            .and_then(Value::as_str)
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase);
+        let oid = lfs_sha256
+            .clone()
+            .or_else(|| item.get("oid").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_else(|| hex_digest(&Sha256::digest(path.as_bytes())));
+        if !valid_segment(&oid) {
+            return Err(format!("unsafe blob oid {oid:?} for {path}"));
+        }
+        files.push(RemoteFile { path, size, oid, lfs_sha256 });
+    }
+    Ok(files)
+}
+
+fn resolve_commit_sha(
+    agent: &ureq::Agent,
+    endpoint: &str,
+    spec: &RepoSpec,
+    token: Option<&str>,
+    opts: &HfOptions,
+) -> Result<String, String> {
+    if is_commit_sha(&spec.revision) {
+        return Ok(spec.revision.clone());
+    }
+    let rev_enc = percent_encode_segment(&spec.revision);
+    let url = format!("{endpoint}/api/models/{}/revision/{rev_enc}", spec.repo_id());
+    let raw = get_bytes(agent, &url, MAX_API_BYTES, None, token, opts.allow_insecure_local)?;
+    let text = std::str::from_utf8(&raw).map_err(|e| format!("HF revision JSON not UTF-8: {e}"))?;
+    let doc = pyjson::loads(text).map_err(|e| format!("invalid HF revision JSON: {e}"))?;
+    let sha = doc.get("sha").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    if !is_commit_sha(&sha) {
+        return Err(format!("HF revision API returned invalid commit sha {sha:?}"));
+    }
+    Ok(sha)
+}
+
+struct PullCtx<'a> {
+    agent: &'a ureq::Agent,
+    endpoint: &'a str,
+    spec: &'a RepoSpec,
+    commit: &'a str,
+    blobs_dir: &'a Path,
+    token: Option<&'a str>,
+    allow_insecure_local: bool,
+    limit_rate_bps: Option<u64>,
+}
+
+/// Compute `(already_on_disk_bytes, remaining_download_bytes)` before downloading any file,
+/// deduplicating shared blob OIDs so repeated references do not double-count required space.
+fn estimate_remaining_bytes(files: &[RemoteFile], blobs_dir: &Path, snap_dir: &Path) -> (u64, u64) {
+    let mut have = 0u64;
+    let mut remaining = 0u64;
+    let mut seen_oids: HashSet<&str> = HashSet::new();
+    for file in files {
+        if !seen_oids.insert(file.oid.as_str()) {
+            continue;
+        }
+        let blob_path = blobs_dir.join(&file.oid);
+        if blob_path.is_file() && fs::metadata(&blob_path).is_ok_and(|m| m.len() == file.size) {
+            have = have.saturating_add(file.size);
+            continue;
+        }
+        if file.lfs_sha256.is_some() {
+            let local = snap_dir.join(&file.path);
+            if local.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == file.size) {
+                have = have.saturating_add(file.size);
+                continue;
+            }
+        }
+        let tmp = blobs_dir.join(format!("{}.incomplete", file.oid));
+        let partial = fs::metadata(&tmp)
+            .ok()
+            .filter(|m| m.is_file() && m.len() <= file.size)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        have = have.saturating_add(partial);
+        remaining = remaining.saturating_add(file.size.saturating_sub(partial));
+    }
+    (have, remaining)
+}
+
+/// Download or reuse one blob. Returns `Ok(true)` if reused from cache, `Ok(false)` if downloaded.
+fn download_blob(
+    ctx: &PullCtx<'_>,
+    file: &RemoteFile,
+    snapshot: &Path,
+    file_idx: usize,
+    progress: &mut DownloadProgress,
+    log: &mut dyn FnMut(&str),
+) -> Result<bool, String> {
+    let blob_path = ctx.blobs_dir.join(&file.oid);
+    if blob_path.is_file() && fs::metadata(&blob_path).is_ok_and(|m| m.len() == file.size) {
+        if let Some(want) = &file.lfs_sha256 {
+            if sha256_file(&blob_path)? == *want {
+                return Ok(true);
+            }
+            // Corrupt cached blob counted as already present by estimate_remaining_bytes; rewind before re-fetching.
+            progress.rewind(file.size);
+        } else {
+            return Ok(true);
+        }
+    }
+    // Standard caches use blob links. A copied snapshot can instead contain a regular file.
+    // Only promote content verified against this revision's LFS digest, never just its size.
+    if let Some(want) = &file.lfs_sha256 {
+        let local = snapshot.join(&file.path);
+        if !blob_path.exists()
+            && local.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == file.size)
+            && sha256_file(&local)? == *want
+        {
+            fs::hard_link(&local, &blob_path).map_err(|e| format!("reuse {} failed: {e}", local.display()))?;
+            return Ok(true);
+        }
+    }
+    let url = format!("{}/{}/resolve/{}/{}", ctx.endpoint, ctx.spec.repo_id(), ctx.commit, encode_rel_path(&file.path));
+    // Deterministic `<oid>.incomplete` path so interrupted pulls resume cleanly across runs.
+    let tmp = ctx.blobs_dir.join(format!("{}.incomplete", file.oid));
+    let mut existing_len = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+    if existing_len > file.size {
+        let _ = fs::remove_file(&tmp);
+        existing_len = 0;
+    }
+
+    if file.size == 0 {
+        File::create(&tmp).map_err(|e| format!("create {} failed: {e}", tmp.display()))?;
+    } else if existing_len < file.size {
+        let mut file_done = existing_len;
+        let rewound = std::cell::Cell::new(false);
+        let res = {
+            let mut on_bytes = |delta: u64| {
+                if rewound.replace(false) {
+                    file_done = 0;
+                    progress.rewind(existing_len);
+                }
+                file_done = file_done.saturating_add(delta);
+                progress.on_chunk(file_idx, &file.path, file_done, file.size, delta, log);
+            };
+            stream_resumable_with(
+                ctx.agent,
+                &url,
+                file.size,
+                existing_len,
+                ctx.token,
+                ctx.allow_insecure_local,
+                TransferHooks {
+                    limit_rate_bps: ctx.limit_rate_bps,
+                    on_content_length: None,
+                    on_bytes: Some(&mut on_bytes),
+                },
+                |status| match status {
+                    ResumeStatus::Partial206 => OpenOptions::new()
+                        .append(true)
+                        .open(&tmp)
+                        .map_err(|e| format!("open {} for resume failed: {e}", tmp.display())),
+                    ResumeStatus::Full200 => {
+                        if existing_len > 0 {
+                            rewound.set(true);
+                        }
+                        File::create(&tmp).map_err(|e| format!("create {} failed: {e}", tmp.display()))
+                    }
+                },
+            )
+        };
+        if let Err(err) = res {
+            progress.abort_line();
+            return Err(err);
+        }
+    }
+
+    let got_size = fs::metadata(&tmp).map_err(|e| format!("stat {} failed: {e}", tmp.display()))?.len();
+    if got_size > file.size {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{}: size overflow (got {got_size}, expected {})", file.path, file.size));
+    }
+    if got_size < file.size {
+        // Keep `<oid>.incomplete` on disk so a retry resumes from `got_size`.
+        return Err(format!("{}: incomplete download ({got_size} of {} bytes); re-run to resume", file.path, file.size));
+    }
+    if let Some(want) = &file.lfs_sha256 {
+        let got = sha256_file(&tmp)?;
+        if got != *want {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("{}: SHA-256 mismatch (expected {want}, got {got})", file.path));
+        }
+    }
+    fs::rename(&tmp, &blob_path).map_err(|e| format!("rename {} failed: {e}", blob_path.display()))?;
+    Ok(false)
+}
+
+fn link_snapshot_file(blob_path: &Path, snap_file: &Path, rel_path: &str) -> Result<(), String> {
+    if let Some(parent) = snap_file.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {} failed: {e}", parent.display()))?;
+    }
+    if snap_file.exists() || snap_file.symlink_metadata().is_ok() {
+        let _ = fs::remove_file(snap_file);
+    }
+    let depth = rel_path.matches('/').count() + 2;
+    let mut target = PathBuf::new();
+    for _ in 0..depth {
+        target.push("..");
+    }
+    target.push("blobs");
+    target.push(blob_path.file_name().ok_or("blob missing filename")?);
+    std::os::unix::fs::symlink(&target, snap_file)
+        .map_err(|e| format!("symlink {} -> {} failed: {e}", snap_file.display(), target.display()))
+}
+
+/// Resolve `spec` from the local Hugging Face cache or download it into `opts.cache_dir` (standard HF hub layout).
+pub fn resolve_or_pull(spec: &RepoSpec, opts: &HfOptions, log: &mut dyn FnMut(&str)) -> Result<PathBuf, String> {
+    if let Some(existing) = snapshot_path(spec, &opts.cache_dir).filter(|p| p.is_dir()) {
+        match check_snapshot(&existing) {
+            Ok(()) => {
+                log(&format!("crucible: using cached HF snapshot {} -> {}", spec.repo_id(), existing.display()));
+                return Ok(existing);
+            }
+            Err(problem) if opts.offline => {
+                return Err(format!(
+                    "incomplete snapshot {}@{}: {problem}. Run crucible pull without --offline.",
+                    spec.repo_id(),
+                    spec.revision
+                ))
+            }
+            Err(problem) => log(&format!("crucible: repairing {}: {problem}", spec.repo_id())),
+        }
+    }
+    if opts.offline {
+        return Err(format!(
+            "model {}@{} is not in the local Hugging Face cache ({}) and --offline is set.",
+            spec.repo_id(),
+            spec.revision,
+            opts.cache_dir.display()
+        ));
+    }
+    let endpoint = opts.endpoint.trim_end_matches('/');
+    http_fetch::validate_url(endpoint, opts.allow_insecure_local)?;
+    let meta_agent = build_metadata_agent(opts.allow_insecure_local);
+    let dl_agent = build_agent(opts.allow_insecure_local);
+    let token = if url_matches_hf_host(endpoint, Some(endpoint)) { opts.token.as_deref() } else { None };
+
+    let commit = resolve_commit_sha(&meta_agent, endpoint, spec, token, opts)?;
+    let tree_url = format!("{endpoint}/api/models/{}/tree/{commit}?recursive=1", spec.repo_id());
+    let tree_bytes = get_bytes(&meta_agent, &tree_url, MAX_API_BYTES, None, token, opts.allow_insecure_local)?;
+    let files = parse_tree(&tree_bytes)?;
+    if files.is_empty() {
+        return Err(format!("HF repository {}@{} has no downloadable files", spec.repo_id(), spec.revision));
+    }
+    let model_dir = opts.cache_dir.join(spec.cache_folder_name());
+    let blobs_dir = model_dir.join("blobs");
+    let snaps_dir = model_dir.join("snapshots");
+    let snap_dir = snaps_dir.join(&commit);
+    let refs_dir = model_dir.join("refs");
+
+    // Pre-download statvfs free-space guard (fail closed before writing to disk).
+    let (already_have, remaining_bytes) = estimate_remaining_bytes(&files, &blobs_dir, &snap_dir);
+    // Multiple snapshot paths can share one blob. Count its bytes once, just as the transfer does.
+    let total_bytes = already_have.saturating_add(remaining_bytes);
+    if !opts.force_space && remaining_bytes > 0 {
+        check_download_space(
+            &opts.cache_dir,
+            remaining_bytes,
+            opts.space_reserve_bytes,
+            opts.free_space_override,
+        )?;
+    }
+
+    log(&format!(
+        "crucible: pulling {}@{} ({} files, {:.2} GB total, {:.2} GB remaining) -> {}",
+        spec.repo_id(),
+        &commit[..12],
+        files.len(),
+        total_bytes as f64 / 1e9,
+        remaining_bytes as f64 / 1e9,
+        opts.cache_dir.display()
+    ));
+
+    fs::create_dir_all(&blobs_dir).map_err(|e| format!("mkdir {} failed: {e}", blobs_dir.display()))?;
+    fs::create_dir_all(&snaps_dir).map_err(|e| format!("mkdir {} failed: {e}", snaps_dir.display()))?;
+    fs::create_dir_all(&refs_dir).map_err(|e| format!("mkdir {} failed: {e}", refs_dir.display()))?;
+
+    // Download and verify ALL blobs before exposing snapshots/<commit> (prevents partial commit-SHA snapshots).
+    let ctx = PullCtx {
+        agent: &dl_agent,
+        endpoint,
+        spec,
+        commit: &commit,
+        blobs_dir: &blobs_dir,
+        token,
+        allow_insecure_local: opts.allow_insecure_local,
+        limit_rate_bps: opts.limit_rate_bps,
+    };
+    let mut progress = DownloadProgress::new(files.len(), total_bytes, already_have, opts.progress_tty_override);
+    for (idx, file) in files.iter().enumerate() {
+        let skipped = download_blob(&ctx, file, &snap_dir, idx + 1, &mut progress, log)?;
+        progress.finish_file(idx + 1, &file.path, file.size, skipped, log);
+    }
+
+    let snap_stage = snaps_dir.join(format!(".{commit}.tmp.{}", std::process::id()));
+    let snap_old = snaps_dir.join(format!(".{commit}.old.{}", std::process::id()));
+    let _ = fs::remove_dir_all(&snap_stage);
+    fs::create_dir_all(&snap_stage).map_err(|e| format!("mkdir {} failed: {e}", snap_stage.display()))?;
+    let stage_res = (|| -> Result<(), String> {
+        for file in &files {
+            let blob_path = blobs_dir.join(&file.oid);
+            link_snapshot_file(&blob_path, &snap_stage.join(&file.path), &file.path)?;
+        }
+        check_snapshot(&snap_stage)
+            .map_err(|problem| format!("incomplete snapshot {}@{commit}: {problem}", spec.repo_id()))?;
+        let _ = fs::remove_dir_all(&snap_old);
+        if snap_dir.exists() || snap_dir.symlink_metadata().is_ok() {
+            fs::rename(&snap_dir, &snap_old).map_err(|e| format!("backup {} failed: {e}", snap_dir.display()))?;
+        }
+        if let Err(e) = fs::rename(&snap_stage, &snap_dir) {
+            if snap_old.exists() {
+                let _ = fs::rename(&snap_old, &snap_dir);
+            }
+            return Err(format!("activate {} failed: {e}", snap_dir.display()));
+        }
+        let _ = fs::remove_dir_all(&snap_old);
+        Ok(())
+    })();
+    if stage_res.is_err() {
+        let _ = fs::remove_dir_all(&snap_stage);
+    }
+    stage_res?;
+
+    if !is_commit_sha(&spec.revision) {
+        let ref_file = refs_dir.join(&spec.revision);
+        if let Some(parent) = ref_file.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir {} failed: {e}", parent.display()))?;
+        }
+        fs::write(&ref_file, &commit).map_err(|e| format!("write {} failed: {e}", ref_file.display()))?;
+    }
+    Ok(snap_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+
+    #[test]
+    fn regression_lfs_hex_case_matches_local_digest_and_cache_name() {
+        let digest = hex_digest(&Sha256::digest(b"weights"));
+        let upper = digest.to_ascii_uppercase();
+        let tree = format!(r#"[{{"type":"file","path":"weights","size":7,"lfs":{{"oid":"{upper}"}}}}]"#);
+        let file = parse_tree(tree.as_bytes()).unwrap().pop().unwrap();
+        assert_eq!(file.lfs_sha256.as_deref(), Some(digest.as_str()));
+        assert_eq!(file.oid, digest);
+    }
+
+    #[test]
+    fn regression_progress_counts_shared_blobs_once() {
+        // A cache hit would leave the mock server waiting for requests that never arrive.
+        let cache_dir = std::env::temp_dir().join(format!("crucible-hf-shared-{}", std::process::id()));
+        fs::create_dir(&cache_dir).unwrap();
+        let commit = "b".repeat(40);
+        let spec = parse_repo_spec_unconditional(&format!("org/shared@{commit}")).unwrap();
+        let tree = br#"[
+            {"type":"file","path":"config.json","size":2,"oid":"json"},
+            {"type":"file","path":"tokenizer.json","size":2,"oid":"json"},
+            {"type":"file","path":"model.safetensors","size":1,"oid":"weights"}
+        ]"#;
+        let routes = HashMap::from([
+            (format!("/api/models/org/shared/tree/{commit}?recursive=1"), tree.to_vec()),
+            (format!("/org/shared/resolve/{commit}/config.json"), b"{}".to_vec()),
+            (format!("/org/shared/resolve/{commit}/model.safetensors"), vec![1]),
+        ]);
+        let (endpoint, server) = spawn_mock_hf(routes, 3, true);
+        let opts = HfOptions {
+            endpoint,
+            cache_dir,
+            offline: false,
+            allow_insecure_local: true,
+            free_space_override: Some(100 << 30),
+            progress_tty_override: Some(false),
+            ..HfOptions::default()
+        };
+        let mut logs = Vec::new();
+        let snapshot = resolve_or_pull(&spec, &opts, &mut |s| logs.push(s.to_owned())).unwrap();
+        server.join().unwrap();
+        assert_eq!(fs::read(snapshot.join("tokenizer.json")).unwrap(), b"{}");
+        fs::remove_dir_all(&opts.cache_dir).unwrap();
+        assert!(logs.last().unwrap().ends_with("total 100.0%"), "{logs:?}");
+    }
+
+    proptest! {
+        #[test]
+        fn prop_repo_revision_round_trip(
+            org in "[A-Za-z0-9_]{1,16}", repo in "[A-Za-z0-9_-]{1,16}", pr in any::<u32>(),
+        ) {
+            let id = format!("{org}/{repo}");
+            let revision = format!("refs/pr/{pr}");
+            let spec = parse_repo_spec_unconditional(&format!("{id}@{revision}")).unwrap();
+            prop_assert_eq!(spec.repo_id(), id.as_str());
+            prop_assert_eq!(spec.revision, revision);
+            prop_assert_eq!(parse_repo_spec_unconditional(&id).unwrap().revision, "main");
+        }
+
+        #[test]
+        fn prop_tree_file_size_bounds(size in prop_oneof![-8i64..8, (1i64 << 36) - 8..(1i64 << 36) + 8]) {
+            let json = format!(r#"[{{"type":"file","path":"model.safetensors","size":{size}}}]"#);
+            prop_assert_eq!(parse_tree(json.as_bytes()).is_ok(), (0..=(1i64 << 36)).contains(&size));
+        }
+
+        #[test]
+        fn prop_progress_retries_separate_received_and_retained_bytes(
+            initial in 0..=1000u64, changes in prop::collection::vec(-1000i32..1000, 1..25)
+        ) {
+            let mut progress = DownloadProgress::new(1, 1000, initial, Some(false));
+            let mut retained = initial as i32;
+            let mut received = 0;
+            for delta in changes {
+                retained = (retained + delta).clamp(0, 1000);
+                if delta < 0 {
+                    progress.rewind((-delta) as u64);
+                } else {
+                    received += delta as u64;
+                    progress.on_chunk(1, "model", retained as u64, 1000, delta as u64, &mut |_| {});
+                }
+                prop_assert_eq!(progress.overall_done, retained as u64);
+                prop_assert_eq!(progress.session_bytes, received);
+            }
+        }
+    }
+
+    #[test]
+    fn parse_repo_spec_distinguishes_hf_ids_from_local_paths() {
+        assert_eq!(
+            parse_repo_spec("Qwen/Qwen4-35B-A3B-FP8"),
+            Some(RepoSpec { org: "Qwen".into(), repo: "Qwen4-35B-A3B-FP8".into(), revision: "main".into() })
+        );
+        assert_eq!(
+            parse_repo_spec("turboderp/Qwen3.8-Flash-Next-exl3@3.05bpw_h5_ng5"),
+            Some(RepoSpec {
+                org: "turboderp".into(),
+                repo: "Qwen3.8-Flash-Next-exl3".into(),
+                revision: "3.05bpw_h5_ng5".into()
+            })
+        );
+        assert!(parse_repo_spec("org/repo@refs/pr/1").is_some());
+        assert_eq!(parse_repo_spec("org/repo@."), None);
+        assert_eq!(parse_repo_spec("org/repo@a//b"), None);
+        assert_eq!(parse_repo_spec("/tmp/local-model"), None);
+        assert_eq!(parse_repo_spec("./local/model"), None);
+        assert_eq!(parse_repo_spec("../local/model"), None);
+        assert_eq!(parse_repo_spec("~/models/q4"), None);
+        assert_eq!(parse_repo_spec("only-one-part"), None);
+        assert_eq!(parse_repo_spec("a/b/c"), None);
+    }
+
+    #[test]
+    fn engram_pull_accepts_published_sizes_only_for_sidecars() {
+        let tree = |name: &str, size: u64| {
+            parse_tree(format!(r#"[{{"type":"file","path":"{name}","size":{size}}}]"#).as_bytes())
+        };
+        for (name, size) in [
+            ("ngram_embedding.safetensors", 202_758_032_904),
+            ("engram-00001-of-00002.safetensors", 101_535_150_936),
+            ("engram-00002-of-00002.safetensors", 101_537_926_640),
+            ("ngram_embedding-00002-of-00002.safetensors", 101_537_926_640),
+            ("external_engram/model-00047-of-00048.safetensors", 101_535_150_936),
+            ("external_engram/engram-00002-of-00002.safetensors", 101_537_926_640),
+        ] {
+            let files = tree(name, size).unwrap();
+            assert_eq!(files[0].path, name);
+            assert_eq!(files[0].size, size);
+            assert!(tree(name, 257 << 30).is_err());
+        }
+        for name in [
+            "model.safetensors",
+            "engram-.safetensors",
+            "engram-1.json",
+            "external_engram/nested/a.safetensors",
+            "external_engram/manifest.json",
+        ] {
+            assert!(tree(name, (64 << 30) + 1).is_err());
+        }
+    }
+
+    fn spawn_mock_hf(
+        routes: HashMap<String, Vec<u8>>,
+        max_reqs: usize,
+        honors_range: bool,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let routes = Arc::new(routes);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..max_reqs {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    break;
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                let mut range: Option<(usize, usize)> = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        if let Some((a, b)) = v.trim().split_once('-') {
+                            if let (Ok(s), Ok(e)) = (a.parse::<usize>(), b.parse::<usize>()) {
+                                range = Some((s, e));
+                            }
+                        }
+                    }
+                }
+                if let Some(body) = routes.get(&path) {
+                    if let (true, Some((s, e))) = (honors_range, range) {
+                        let end = e.min(body.len() - 1);
+                        let slice = &body[s..=end];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len(),
+                            slice.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(slice);
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                } else {
+                    let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), handle)
+    }
+
+    #[test]
+    fn offline_inventory_requires_weights_and_family_tokenizer() {
+        let spec = parse_repo_spec(&format!("org/model@{}", "b".repeat(40))).unwrap();
+        let dir = std::env::temp_dir().join(format!("crucible-hf-inventory-{}", std::process::id()));
+        let snap = dir.join(spec.cache_folder_name()).join("snapshots").join(&spec.revision);
+        fs::create_dir_all(&snap).unwrap();
+        let opts = HfOptions { offline: true, cache_dir: dir.clone(), ..Default::default() };
+        let offline = || resolve_or_pull(&spec, &opts, &mut |_| {});
+        let cfg = r#"{"model_type":"qwen4_moe","hidden_size":2048}"#;
+        fs::write(snap.join("config.json"), format!("{cfg:3831}")).unwrap();
+        let err = offline().unwrap_err();
+        assert!(
+            err.contains("weight") && err.contains("tokenizer") && err.contains("tiktoken.model") && err.contains("--offline"),
+            "{err}"
+        );
+        // tiktoken.model alone satisfies Qwen4 tokenizer inventory, but not non-Qwen4 families.
+        fs::write(snap.join("pack.safetensors"), b"weights").unwrap();
+        fs::write(snap.join("tiktoken.model"), b"vocab").unwrap();
+        assert_eq!(offline().unwrap(), snap);
+        fs::write(snap.join("config.json"), br#"{"model_type":"glm5_next"}"#).unwrap();
+        assert!(offline().is_err());
+        fs::remove_file(snap.join("tiktoken.model")).unwrap();
+        fs::remove_file(snap.join("pack.safetensors")).unwrap();
+        fs::write(snap.join("config.json"), format!("{cfg:3831}")).unwrap();
+        fs::write(snap.join("vocab.tiktoken"), b"vocab").unwrap();
+        fs::write(snap.join("ngram_embedding.safetensors"), b"sidecar").unwrap();
+        fs::write(snap.join("ngram_embedding-00001-of-00002.safetensors"), b"sidecar1").unwrap();
+        fs::write(snap.join("ngram_embedding-00002-of-00002.safetensors"), b"sidecar2").unwrap();
+        fs::write(snap.join("engram-00001-of-00002.safetensors"), b"part1").unwrap();
+        fs::write(snap.join("engram-00002-of-00002.safetensors"), b"part2").unwrap();
+        fs::write(snap.join("vision_k6.safetensors"), b"tower").unwrap();
+        fs::write(snap.join("pack.safetensors"), b"").unwrap();
+        assert!(offline().is_err());
+        let first = snap.join("model-00001-of-00002.safetensors");
+        fs::write(&first, b"part one").unwrap();
+        assert!(offline().is_err());
+        fs::rename(first, snap.join("pack.safetensors")).unwrap();
+        assert_eq!(offline().unwrap(), snap);
+        let index = snap.join("model.safetensors.index.json");
+        for bad in ["{", "{}", r#"{"weight_map":{}}"#, r#"{"weight_map":{"x":"../pack.safetensors"}}"#] {
+            fs::write(&index, bad).unwrap();
+            assert!(offline().is_err(), "{bad}");
+        }
+        fs::write(&index, r#"{"weight_map":{"x":"pack.safetensors","y":"more.safetensors"}}"#).unwrap();
+        assert!(offline().unwrap_err().contains("more.safetensors"));
+        fs::write(snap.join("more.safetensors"), b"more").unwrap();
+        assert_eq!(offline().unwrap(), snap);
+        fs::write(snap.join("config.json"), br#"{"model_type":"glm5_next"}"#).unwrap();
+        assert!(offline().is_err());
+        fs::write(snap.join("tokenizer.json"), b"{}").unwrap();
+        assert_eq!(offline().unwrap(), snap);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resolve_or_pull_downloads_resumes_verifies_lfs_and_reuses_cache_offline() {
+        let dir = std::env::temp_dir().join(format!("crucible-hf-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let commit = "a".repeat(40);
+        let cfg = br#"{"model_type":"qwen4_moe","hidden_size":2048}"#.to_vec();
+        let weight = b"FAKE_SAFETENSORS_BYTES_RESUMED_END".to_vec();
+        let weight_sha = hex_digest(&Sha256::digest(&weight));
+        let index = br#"{"weight_map":{"w":"model.safetensors","layers.1.engram.embed.weight":"engram-1-of-2.safetensors","layers.14.engram.embed.weight":"engram-2-of-2.safetensors"}}"#.to_vec();
+
+        let tree_json = format!(
+            r#"[
+              {{"type":"file","path":"config.json","size":{},"oid":"cfgblob"}},
+              {{"type":"file","path":".gitkeep","size":0,"oid":"emptyblob"}},
+              {{"type":"file","path":"engram-1-of-2.safetensors","size":1,"oid":"part1"}},
+              {{"type":"file","path":"engram-2-of-2.safetensors","size":1,"oid":"part2"}},
+              {{"type":"file","path":"tokenizer.json","size":2,"oid":"tokblob"}},
+              {{"type":"file","path":"model.safetensors.index.json","size":{},"oid":"idxblob"}},
+              {{"type":"file","path":"model.safetensors","size":{},"oid":"gitoid","lfs":{{"oid":"{weight_sha}","size":{}}}}}
+            ]"#,
+            cfg.len(),
+            index.len(),
+            weight.len(),
+            weight.len()
+        );
+
+        let mut routes = HashMap::new();
+        routes.insert("/api/models/org/demo/revision/refs%2Fpr%2F1".into(), format!(r#"{{"sha":"{commit}"}}"#).into_bytes());
+        routes.insert(format!("/api/models/org/demo/tree/{commit}?recursive=1"), tree_json.into_bytes());
+        routes.insert(format!("/org/demo/resolve/{commit}/config.json"), cfg.clone());
+        for i in 1..=2 {
+            routes.insert(format!("/org/demo/resolve/{commit}/engram-{i}-of-2.safetensors"), vec![i]);
+        }
+        routes.insert(format!("/org/demo/resolve/{commit}/tokenizer.json"), b"{}".to_vec());
+        routes.insert(format!("/org/demo/resolve/{commit}/model.safetensors.index.json"), index.clone());
+        routes.insert(format!("/org/demo/resolve/{commit}/model.safetensors"), weight.clone());
+
+        let spec = parse_repo_spec("org/demo@refs/pr/1").unwrap();
+
+        // Pre-seed a partial `<oid>.incomplete` to verify cross-run HTTP 206 resume with Content-Range verification.
+        let blobs_dir = dir.join(spec.cache_folder_name()).join("blobs");
+        fs::create_dir_all(&blobs_dir).unwrap();
+        fs::write(blobs_dir.join(format!("{weight_sha}.incomplete")), &weight[..10]).unwrap();
+
+        let mut logs = Vec::new();
+        let offline_opts = HfOptions {
+            endpoint: "https://huggingface.co".into(),
+            cache_dir: dir.clone(),
+            offline: true,
+            allow_insecure_local: false,
+            token: None,
+            free_space_override: Some(100u64 << 30),
+            progress_tty_override: Some(false),
+            ..HfOptions::default()
+        };
+        let err = resolve_or_pull(&spec, &offline_opts, &mut |s| logs.push(s.to_string())).unwrap_err();
+        assert!(err.contains("--offline"), "err={err}");
+
+        // Online pull resumes the weight blob via HTTP 206, populates snapshots/<commit>/, and writes refs/refs/pr/1.
+        let (endpoint, handle) = spawn_mock_hf(routes.clone(), 8, true);
+        let opts = HfOptions {
+            endpoint,
+            cache_dir: dir.clone(),
+            offline: false,
+            allow_insecure_local: true,
+            token: None,
+            free_space_override: Some(100u64 << 30),
+            progress_tty_override: Some(false),
+            ..HfOptions::default()
+        };
+        let snap = resolve_or_pull(&spec, &opts, &mut |s| logs.push(s.to_string())).unwrap();
+        let _ = handle.join();
+        assert!(snap.ends_with(format!("snapshots/{commit}")));
+        assert_eq!(fs::read(snap.join("config.json")).unwrap(), cfg);
+        for i in 1..=2 {
+            assert_eq!(fs::read(snap.join(format!("engram-{i}-of-2.safetensors"))).unwrap(), [i]);
+        }
+        assert_eq!(fs::read(snap.join(".gitkeep")).unwrap(), b"");
+        assert_eq!(fs::read(snap.join("model.safetensors")).unwrap(), weight);
+
+        // Subsequent offline call resolves directly from the cache with zero network access.
+        let snap2 = resolve_or_pull(&spec, &offline_opts, &mut |s| logs.push(s.to_string())).unwrap();
+        assert_eq!(snap2, snap);
+
+        // A lost tokenizer must not trigger another GET for a complete LFS shard.
+        fs::remove_file(blobs_dir.join("tokblob")).unwrap();
+        assert!(resolve_or_pull(&spec, &offline_opts, &mut |_| {}).is_err());
+        routes.remove(&format!("/org/demo/resolve/{commit}/model.safetensors"));
+        let (endpoint, repair) = spawn_mock_hf(routes.clone(), 3, true);
+        let repaired = resolve_or_pull(&spec, &HfOptions { endpoint, ..opts }, &mut |_| {}).unwrap();
+        repair.join().unwrap();
+        assert_eq!(fs::read(repaired.join("model.safetensors")).unwrap(), weight);
+        assert!(snapshot_complete(&repaired));
+
+        // Some caches hold a regular snapshot file instead of a symlink to blobs/<sha>.
+        fs::remove_file(blobs_dir.join("tokblob")).unwrap();
+        fs::remove_file(repaired.join("model.safetensors")).unwrap();
+        fs::rename(blobs_dir.join(&weight_sha), repaired.join("model.safetensors")).unwrap();
+        let (endpoint, repair) = spawn_mock_hf(routes, 3, true);
+        let opts = HfOptions { endpoint, offline: false, allow_insecure_local: true, ..offline_opts };
+        let snap = resolve_or_pull(&spec, &opts, &mut |_| {}).unwrap();
+        repair.join().unwrap();
+        assert_eq!(fs::read(snap.join("model.safetensors")).unwrap(), weight);
+
+        // snapshot_complete rejects leading '/' shard paths in index.json.
+        let bad = dir.join("bad-snap");
+        fs::create_dir_all(&bad).unwrap();
+        fs::write(bad.join("config.json"), b"{}").unwrap();
+        fs::write(bad.join("model.safetensors.index.json"), r#"{"weight_map":{"w":"/etc/passwd"}}"#).unwrap();
+        assert!(!snapshot_complete(&bad));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn numbered_shards_require_weight_index_and_complete_indexed_shards() {
+        let dir = std::env::temp_dir().join(format!("crucible-hf-sharded-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), r#"{"model_type":"glm5_next"}"#).unwrap();
+        fs::write(dir.join("tokenizer.json"), b"{}").unwrap();
+
+        // Numbered shards without model.safetensors.index.json must fail even when all ordinals exist.
+        fs::write(dir.join("model-00001-of-00002.safetensors"), b"s1").unwrap();
+        fs::write(dir.join("model-00002-of-00002.safetensors"), b"s2").unwrap();
+        let err = check_snapshot(&dir).unwrap_err();
+        assert!(err.contains("model.safetensors.index.json"), "unexpected err={err}");
+        assert!(!snapshot_complete(&dir));
+
+        // Even with a standalone file present, stray numbered shards without an index fail closed.
+        fs::write(dir.join("model.safetensors"), b"solo").unwrap();
+        assert!(!snapshot_complete(&dir));
+        fs::remove_file(dir.join("model.safetensors")).unwrap();
+
+        // Adding a complete index makes the sharded snapshot valid.
+        let idx = r#"{"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}}"#;
+        fs::write(dir.join("model.safetensors.index.json"), idx).unwrap();
+        assert!(snapshot_complete(&dir));
+
+        // Removing one indexed shard must mark the snapshot incomplete.
+        fs::remove_file(dir.join("model-00002-of-00002.safetensors")).unwrap();
+        let err = check_snapshot(&dir).unwrap_err();
+        assert!(err.contains("model-00002-of-00002.safetensors"), "unexpected err={err}");
+        assert!(!snapshot_complete(&dir));
+
+        // Single-shard numbered pack (00001-of-00001) without an index also fails closed.
+        let solo = dir.join("solo-numbered");
+        fs::create_dir_all(&solo).unwrap();
+        fs::write(solo.join("config.json"), r#"{"model_type":"glm5_next"}"#).unwrap();
+        fs::write(solo.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(solo.join("model-00001-of-00001.safetensors"), b"only").unwrap();
+        assert!(!snapshot_complete(&solo));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deepseek_v41_snapshot_requires_1017_sidecar_or_1214_split_engram_shards() {
+        let dir = std::env::temp_dir().join(format!("crucible-hf-dsv41-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 1. 1017 unindexed sidecar layout: index maps model weights only, Engram lives in ngram_embedding.safetensors.
+        let snap_1017 = dir.join("1017");
+        fs::create_dir_all(&snap_1017).unwrap();
+        fs::write(snap_1017.join("config.json"), r#"{"model_type":"deepseek_v41"}"#).unwrap();
+        fs::write(snap_1017.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(snap_1017.join("model-00001-of-00001.safetensors"), b"weights").unwrap();
+        fs::write(
+            snap_1017.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"embed.weight":"model-00001-of-00001.safetensors"}}"#,
+        )
+        .unwrap();
+        let err = check_snapshot(&snap_1017).unwrap_err();
+        assert!(err.contains("ngram_embedding.safetensors"), "unexpected err={err}");
+        assert!(!snapshot_complete(&snap_1017));
+
+        // Empty sidecar still fails.
+        fs::write(snap_1017.join("ngram_embedding.safetensors"), b"").unwrap();
+        assert!(!snapshot_complete(&snap_1017));
+
+        // Non-empty sidecar completes the 1017 snapshot.
+        fs::write(snap_1017.join("ngram_embedding.safetensors"), b"engram-table").unwrap();
+        assert!(snapshot_complete(&snap_1017));
+
+        // 2. 1214 split layout: index maps layers.{1,14}.engram.embed.{weight,scale} to engram-0000{1,2}-of-00002.safetensors.
+        let snap_1214 = dir.join("1214");
+        fs::create_dir_all(&snap_1214).unwrap();
+        fs::write(snap_1214.join("config.json"), r#"{"model_type":"deepseek_v41"}"#).unwrap();
+        fs::write(snap_1214.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(snap_1214.join("model-00001-of-00001.safetensors"), b"weights").unwrap();
+        fs::write(snap_1214.join("engram-00001-of-00002.safetensors"), b"eng1").unwrap();
+        let full_1214_index = r#"{"weight_map":{
+            "embed.weight":"model-00001-of-00001.safetensors",
+            "layers.1.engram.embed.weight":"engram-00001-of-00002.safetensors",
+            "layers.1.engram.embed.scale":"engram-00001-of-00002.safetensors",
+            "layers.14.engram.embed.weight":"engram-00002-of-00002.safetensors",
+            "layers.14.engram.embed.scale":"engram-00002-of-00002.safetensors"
+        }}"#;
+        fs::write(snap_1214.join("model.safetensors.index.json"), full_1214_index).unwrap();
+        // Missing engram-00002-of-00002.safetensors must fail.
+        let err = check_snapshot(&snap_1214).unwrap_err();
+        assert!(err.contains("engram-00002-of-00002.safetensors"), "unexpected err={err}");
+        assert!(!snapshot_complete(&snap_1214));
+
+        // Adding engram-00002 completes 1214 without needing ngram_embedding.safetensors.
+        fs::write(snap_1214.join("engram-00002-of-00002.safetensors"), b"eng2").unwrap();
+        assert!(snapshot_complete(&snap_1214));
+
+        // Partial indexed split (layer 14 missing from weight_map) must fail even if stale 1017 sidecar exists.
+        fs::write(snap_1214.join("ngram_embedding.safetensors"), b"stale").unwrap();
+        fs::write(
+            snap_1214.join("model.safetensors.index.json"),
+            r#"{"weight_map":{
+                "embed.weight":"model-00001-of-00001.safetensors",
+                "layers.1.engram.embed.weight":"engram-00001-of-00002.safetensors",
+                "layers.1.engram.embed.scale":"engram-00001-of-00002.safetensors"
+            }}"#,
+        )
+        .unwrap();
+        let err = check_snapshot(&snap_1214).unwrap_err();
+        assert!(err.contains("layers.14.engram.embed"), "unexpected err={err}");
+        assert!(!snapshot_complete(&snap_1214));
+
+        // 3. External Engram manifest layout (external_engram.json with shards under external_engram/ or root).
+        let snap_ext = dir.join("ext-engram");
+        fs::create_dir_all(snap_ext.join("external_engram")).unwrap();
+        fs::write(snap_ext.join("config.json"), r#"{"model_type":"deepseek_v41"}"#).unwrap();
+        fs::write(snap_ext.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(snap_ext.join("model-00001-of-00001.safetensors"), b"weights").unwrap();
+        fs::write(
+            snap_ext.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"embed.weight":"model-00001-of-00001.safetensors"}}"#,
+        )
+        .unwrap();
+        let ext_manifest = r#"{"source":"DeepSeek-V4.1-Flash-1214","weight_map":{
+            "layers.1.engram.embed.weight":"model-00047-of-00048.safetensors",
+            "layers.1.engram.embed.scale":"model-00047-of-00048.safetensors",
+            "layers.14.engram.embed.weight":"model-00048-of-00048.safetensors",
+            "layers.14.engram.embed.scale":"model-00048-of-00048.safetensors"
+        }}"#;
+        fs::write(snap_ext.join("external_engram.json"), ext_manifest).unwrap();
+        fs::write(snap_ext.join("external_engram/model-00047-of-00048.safetensors"), b"eng1").unwrap();
+        // Missing shard 48 fails even if stale ngram_embedding.safetensors is present.
+        fs::write(snap_ext.join("ngram_embedding.safetensors"), b"stale").unwrap();
+        let err = check_snapshot(&snap_ext).unwrap_err();
+        assert!(err.contains("model-00048-of-00048.safetensors"), "unexpected err={err}");
+        fs::remove_file(snap_ext.join("ngram_embedding.safetensors")).unwrap();
+        // Adding shard 48 under external_engram/ completes the snapshot.
+        fs::write(snap_ext.join("external_engram/model-00048-of-00048.safetensors"), b"eng2").unwrap();
+        assert!(snapshot_complete(&snap_ext));
+        // Moving shards to the checkpoint root also completes the snapshot.
+        fs::rename(
+            snap_ext.join("external_engram/model-00047-of-00048.safetensors"),
+            snap_ext.join("model-00047-of-00048.safetensors"),
+        )
+        .unwrap();
+        fs::rename(
+            snap_ext.join("external_engram/model-00048-of-00048.safetensors"),
+            snap_ext.join("model-00048-of-00048.safetensors"),
+        )
+        .unwrap();
+        assert!(snapshot_complete(&snap_ext));
+        // Invalid external shard paths and incomplete manifests fail.
+        for bad in [
+            r#"{"weight_map":{"layers.1.engram.embed.weight":"../x.safetensors","layers.1.engram.embed.scale":"model-00047-of-00048.safetensors","layers.14.engram.embed.weight":"model-00048-of-00048.safetensors","layers.14.engram.embed.scale":"model-00048-of-00048.safetensors"}}"#,
+            r#"{"weight_map":{"layers.1.engram.embed.weight":"model-00047-of-00048.safetensors","layers.1.engram.embed.scale":"model-00047-of-00048.safetensors"}}"#,
+            r#"{"weight_map":{"layers.1.engram.embed.weight":"model-00047-of-00048.safetensors","layers.1.engram.embed.scale":"model-00047-of-00048.safetensors","layers.14.engram.embed.weight":"model-00048-of-00048.safetensors","layers.14.engram.embed.scale":"model-00048-of-00048.safetensors","extra":"model-00048-of-00048.safetensors"}}"#,
+            r#"{"weight_map":{"layers.1.engram.embed.weight":".hidden.safetensors","layers.1.engram.embed.scale":"model-00047-of-00048.safetensors","layers.14.engram.embed.weight":"model-00048-of-00048.safetensors","layers.14.engram.embed.scale":"model-00048-of-00048.safetensors"}}"#,
+            "{",
+        ] {
+            fs::write(snap_ext.join("external_engram.json"), bad).unwrap();
+            assert!(!snapshot_complete(&snap_ext), "expected invalid manifest to fail: {bad}");
+        }
+        // Oversized external_engram.json (> 64 KiB) fails closed.
+        fs::write(snap_ext.join("external_engram.json"), vec![b' '; 65 * 1024]).unwrap();
+        assert!(!snapshot_complete(&snap_ext));
+        // Duplicate engram_layer_ids in config.json fail closed (matching C++ config.h).
+        fs::write(snap_ext.join("external_engram.json"), ext_manifest).unwrap();
+        fs::write(snap_ext.join("config.json"), r#"{"model_type":"deepseek_v41","engram_layer_ids":[1,1]}"#).unwrap();
+        let err = check_snapshot(&snap_ext).unwrap_err();
+        assert!(err.contains("duplicate engram_layer_id"), "unexpected err={err}");
+
+        // 4. DeepSeek-V4.1 checkpoint with explicit empty engram_layer_ids does not require Engram files.
+        let snap_no_engram = dir.join("no-engram");
+        fs::create_dir_all(&snap_no_engram).unwrap();
+        fs::write(snap_no_engram.join("config.json"), r#"{"model_type":"deepseek_v41","engram_layer_ids":[]}"#).unwrap();
+        fs::write(snap_no_engram.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(snap_no_engram.join("model.safetensors"), b"weights").unwrap();
+        assert!(snapshot_complete(&snap_no_engram));
+
+        // 4. Offline resolve_or_pull rejects an incomplete cached 1017 snapshot and advises re-running pull.
+        let commit = "c".repeat(40);
+        let spec = parse_repo_spec(&format!("org/dsv41@{commit}")).unwrap();
+        let hub_root = dir.join("hub");
+        let cached = hub_root.join(spec.cache_folder_name()).join("snapshots").join(&commit);
+        fs::create_dir_all(&cached).unwrap();
+        fs::write(cached.join("config.json"), r#"{"model_type":"deepseek_v41"}"#).unwrap();
+        fs::write(cached.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(cached.join("model-00001-of-00001.safetensors"), b"weights").unwrap();
+        fs::write(
+            cached.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"embed.weight":"model-00001-of-00001.safetensors"}}"#,
+        )
+        .unwrap();
+        assert!(cached_snapshot(&spec, &hub_root).is_none());
+        let offline_opts = HfOptions { offline: true, cache_dir: hub_root.clone(), ..Default::default() };
+        let err = resolve_or_pull(&spec, &offline_opts, &mut |_| {}).unwrap_err();
+        assert!(err.contains("ngram_embedding.safetensors") && err.contains("--offline"), "unexpected err={err}");
+        fs::write(cached.join("ngram_embedding.safetensors"), b"engram").unwrap();
+        assert_eq!(cached_snapshot(&spec, &hub_root), Some(cached.clone()));
+        assert_eq!(resolve_or_pull(&spec, &offline_opts, &mut |_| {}).unwrap(), cached);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn space_guard_refuses_when_below_remaining_plus_16_gib_and_accounts_for_partial_blobs() {
+        let dir = std::env::temp_dir().join(format!("crucible-hf-space-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let commit = "d".repeat(40);
+        let cfg = br#"{"model_type":"qwen4_moe","hidden_size":2048}"#;
+        let payload = vec![0x55u8; 4096];
+        let payload_sha = hex_digest(&Sha256::digest(&payload));
+        let tree_json = format!(
+            r#"[
+              {{"type":"file","path":"config.json","size":{},"oid":"cfg"}},
+              {{"type":"file","path":"tokenizer.json","size":2,"oid":"tok"}},
+              {{"type":"file","path":"model.safetensors","size":{},"oid":"wt","lfs":{{"oid":"{payload_sha}","size":{}}}}}
+            ]"#,
+            cfg.len(),
+            payload.len(),
+            payload.len()
+        );
+        let mut routes = HashMap::new();
+        routes.insert(format!("/api/models/org/space/tree/{commit}?recursive=1"), tree_json.into_bytes());
+        routes.insert(format!("/org/space/resolve/{commit}/config.json"), cfg.to_vec());
+        routes.insert(format!("/org/space/resolve/{commit}/tokenizer.json"), b"{}".to_vec());
+        routes.insert(format!("/org/space/resolve/{commit}/model.safetensors"), payload.clone());
+
+        let spec = parse_repo_spec(&format!("org/space@{commit}")).unwrap();
+
+        // Fail closed when free space is below remaining + 16 GiB reserve (never fetches any blob).
+        let total_needed = cfg.len() as u64 + 2 + payload.len() as u64;
+        let (endpoint, handle) = spawn_mock_hf(routes.clone(), 1, true);
+        let low_opts = HfOptions {
+            endpoint,
+            cache_dir: dir.clone(),
+            offline: false,
+            allow_insecure_local: true,
+            free_space_override: Some(DEFAULT_PULL_SPACE_RESERVE_BYTES + total_needed - 1024),
+            progress_tty_override: Some(false),
+            ..HfOptions::default()
+        };
+        let err = resolve_or_pull(&spec, &low_opts, &mut |_| {}).unwrap_err();
+        let _ = handle.join();
+        assert!(err.contains("insufficient free disk space") && err.contains("16.0 GiB"), "err={err}");
+        assert!(!dir.join(spec.cache_folder_name()).exists());
+
+        // Pre-seed a partial .incomplete blob of 2048 bytes: remaining bytes drop by 2048,
+        // so the exact same available disk budget now passes the space guard and finishes cleanly.
+        let blobs_dir = dir.join(spec.cache_folder_name()).join("blobs");
+        fs::create_dir_all(&blobs_dir).unwrap();
+        fs::write(blobs_dir.join(format!("{payload_sha}.incomplete")), &payload[..2048]).unwrap();
+        let (endpoint, handle) = spawn_mock_hf(routes.clone(), 4, true);
+        let resumed_opts = HfOptions {
+            endpoint,
+            cache_dir: dir.clone(),
+            offline: false,
+            allow_insecure_local: true,
+            free_space_override: Some(DEFAULT_PULL_SPACE_RESERVE_BYTES + total_needed - 1024),
+            progress_tty_override: Some(false),
+            limit_rate_bps: Some(512 * 1024),
+            ..HfOptions::default()
+        };
+        let mut logs = Vec::new();
+        let snap = resolve_or_pull(&spec, &resumed_opts, &mut |s| logs.push(s.to_string())).unwrap();
+        let _ = handle.join();
+        assert!(snapshot_complete(&snap));
+        assert!(logs.iter().all(|l| !l.contains('\r') && !l.contains('\x1b')), "non-TTY logs had control chars: {logs:?}");
+        assert!(logs.iter().any(|l| l.contains("MB/s") && l.contains("ETA")), "missing progress summary: {logs:?}");
+
+        // --force-space also bypasses the guard cleanly on a fresh cache.
+        let dir2 = std::env::temp_dir().join(format!("crucible-hf-space-force-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir2);
+        fs::create_dir_all(&dir2).unwrap();
+        let (endpoint, handle) = spawn_mock_hf(routes, 4, true);
+        let force_opts = HfOptions {
+            endpoint,
+            cache_dir: dir2.clone(),
+            offline: false,
+            allow_insecure_local: true,
+            force_space: true,
+            free_space_override: Some(1024),
+            progress_tty_override: Some(false),
+            ..HfOptions::default()
+        };
+        let snap2 = resolve_or_pull(&spec, &force_opts, &mut |_| {}).unwrap();
+        let _ = handle.join();
+        assert!(snapshot_complete(&snap2));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn progress_formatting_reports_gb_percent_speed_eta_and_total() {
+        assert_eq!(format_eta(0, 1e6), "0s");
+        assert_eq!(format_eta(1000, 0.0), "--");
+        assert_eq!(format_eta(45_000_000, 1_000_000.0), "45s");
+        assert_eq!(format_eta(125_000_000, 1_000_000.0), "2m05s");
+        assert_eq!(format_eta(3_660_000_000, 1_000_000.0), "1h01m");
+
+        let line = format_progress_line(
+            2,
+            5,
+            "model-00002-of-00005.safetensors",
+            2_500_000_000,
+            5_000_000_000,
+            7_500_000_000,
+            25_000_000_000,
+            50_000_000.0,
+        );
+        assert!(line.contains("[2/5] model-00002-of-00005.safetensors"), "{line}");
+        assert!(line.contains("2.50 / 5.00 GB (50.0%)"), "{line}");
+        assert!(line.contains("50.0 MB/s"), "{line}");
+        assert!(line.contains("ETA 5m50s"), "{line}");
+        assert!(line.contains("total 30.0%"), "{line}");
+
+        // Unknown file total (0) does not print fake 100.0% / ETA 0s (M3 regression).
+        let unk = format_progress_line(1, 1, "bundle.tar.gz", 5_000_000, 0, 5_000_000, 0, 10_000_000.0);
+        assert!(unk.contains("5.00 MB") && !unk.contains("100.0%") && !unk.contains("ETA 0s"), "{unk}");
+    }
+
+    #[test]
+    fn regression_h1_h8_control_char_paths_and_relative_or_dangling_statvfs() {
+        // H1: control characters (ANSI ESC, BEL, CR, LF, C1 CSI) in HF tree filenames are rejected.
+        let evil_tree = br#"[{"type":"file","path":"evil\u001b[31m\r\nb.bin","size":4,"oid":"deadbeef"}]"#;
+        assert!(parse_tree(evil_tree).is_err());
+        let cleaned = sanitize_terminal_str("a\x1b]52;c;X\x07\r\nb\u{009b}c");
+        assert!(!cleaned.chars().any(char::is_control), "cleaned={cleaned:?}");
+
+        // H8: nonexistent relative cache path resolves cleanly via current_dir() instead of ENOENT.
+        let rel = Path::new("nonexistent-crucible-rel-cache-dir-99999/hub");
+        assert!(!rel.exists());
+        assert!(available_disk_bytes(rel).unwrap() > 0);
+
+        // H8: dangling symlink along target path fails closed instead of probing parent FS.
+        let tmp = std::env::temp_dir().join(format!("crucible-hf-dangling-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let bad_link = tmp.join("broken");
+        std::os::unix::fs::symlink(tmp.join("does-not-exist"), &bad_link).unwrap();
+        let err = available_disk_bytes(&bad_link.join("hub")).unwrap_err();
+        assert!(err.contains("broken symlink"), "err={err}");
+        // L-R2-2: trailing slash on a dangling symlink also returns broken-symlink error.
+        let slash_link = PathBuf::from(format!("{}/", bad_link.display()));
+        let err_slash = available_disk_bytes(&slash_link).unwrap_err();
+        assert!(err_slash.contains("broken symlink"), "err_slash={err_slash}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn deepseek_v41_check_snapshot_accepts_tokenizer_compat_json() {
+        let dir = std::env::temp_dir().join(format!("crucible-hf-dsv41-compat-tok-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("tokenizer-compat")).unwrap();
+        fs::write(dir.join("config.json"), r#"{"model_type":"deepseek_v41","engram_layer_ids":[]}"#).unwrap();
+        fs::write(dir.join("model.safetensors"), b"weights").unwrap();
+
+        // Missing both tokenizer.json and tokenizer-compat/tokenizer.json fails with actionable message.
+        let err = check_snapshot(&dir).unwrap_err();
+        assert!(err.contains("tokenizer-compat/tokenizer.json"), "unexpected err={err}");
+
+        // Empty tokenizer-compat/tokenizer.json still fails closed.
+        fs::write(dir.join("tokenizer-compat/tokenizer.json"), b"").unwrap();
+        assert!(!snapshot_complete(&dir));
+
+        // Non-empty tokenizer-compat/tokenizer.json passes check_snapshot for deepseek_v41.
+        fs::write(dir.join("tokenizer-compat/tokenizer.json"), b"{}").unwrap();
+        assert_eq!(check_snapshot(&dir), Ok(()));
+        assert!(snapshot_complete(&dir));
+
+        // Families without compat tokenizer support (e.g. glm5_next) still require root tokenizer.json.
+        fs::write(dir.join("config.json"), r#"{"model_type":"glm5_next"}"#).unwrap();
+        assert!(check_snapshot(&dir).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -1,5 +1,6 @@
 // CPU-only validation must finish before device allocation or tensor conversion.
 #pragma once
+#include <algorithm>
 #include <filesystem>
 
 #include "../../exl3/safetensors.h"
@@ -96,6 +97,19 @@ inline bool CheckpointIsNativeFp8Bf16(const st::Checkpoint& ck) {
          ck.Has("model.language_model.layers.0.linear_attn.in_proj_qkv.weight");
 }
 
+// True when mtp.layers.0 uses native BF16 dense + FP8 128x128 MoE weights (either a native FP8
+// checkpoint or a mixed Qwen4 EXL3 checkpoint paired with an official BF16/FP8 mtp4.safetensors).
+inline bool MtpLayerIsNativeFp8Bf16(const st::Checkpoint& ck) {
+  if (CheckpointIsNativeFp8Bf16(ck)) return true;
+#ifdef QWEN4_MODEL_TARGET
+  return !ck.Has("mtp.layers.0.self_attn.q_proj.trellis") &&
+         (ck.Has("mtp.layers.0.self_attn.q_proj.weight") ||
+          ck.Has("mtp.layers.0.mlp.experts.0.gate_proj.weight_scale_inv"));
+#else
+  return false;
+#endif
+}
+
 inline void ValidateBf16Linear(st::Checkpoint& ck, const std::string& p, int I, int O) {
   ck.Require(p + ".weight", {"BF16"}, {O, I});
 }
@@ -169,36 +183,48 @@ inline void ValidateLayer(st::Checkpoint& ck, const std::string& p, bool attn, b
     }
     return;
   }
-  // MoeFusedKernel<R, KR> (moe_rows.h) runs every routed projection at one width KR (3 or 4) and
-  // every shared projection at KR + 2. MoeFusedKernelWide runs the h6_ng8 packs' K8 shared expert with
-  // K4 or K5 routed experts, their K7 shared expert with K3, K3.5 or K4 routed experts and their K6
-  // shared expert with K2, K2.5 or K3 routed experts.
-  // kSupportedMoeWidths lists every pair.
-  const std::string e0 = m + "experts.0.gate_proj";
-  const int kr = ValidateLinear(ck, e0, kHidden, kMoeInter, true);
+  // MoeFusedKernel<R, KR> (moe_rows.h) runs uniform routed width KR (3 or 4) with shared width KR + 2.
+  // MoeFusedKernelWide runs all other entries in kSupportedMoeWidths, including uniform K4+5/K2.5+5/K4+4
+  // and split routed gate/up vs down widths (e.g. K3/K5+K8, K3.5/K5+K8).
+  const std::string e0_gu = m + "experts.0.gate_proj";
+  const std::string e0_dn = m + "experts.0.down_proj";
+  const int kr_gu = ValidateLinear(ck, e0_gu, kHidden, kMoeInter, true);
+  const int kr_dn = ValidateLinear(ck, e0_dn, kMoeInter, kHidden, true);
   std::string pairs;
   bool routed = false;
   for (const MoeWidths& w : kSupportedMoeWidths) {
-    pairs += (pairs.empty() ? "" : ", ") + KName(w.kr) + "+" + KName(w.ks);
-    routed = routed || w.kr == kr;
+    const std::string tag = w.UniformRouted() ? KName(w.kr) + "+" + KName(w.ks)
+                                              : KName(w.kr) + "/" + KName(w.kr_dn) + "+" + KName(w.ks);
+    pairs += (pairs.empty() ? "" : ", ") + tag;
+    routed = routed || (w.kr == kr_gu && w.kr_dn == kr_dn);
   }
+  const std::string routed_desc =
+      kr_gu == kr_dn ? "K" + KName(kr_gu) : "K" + KName(kr_gu) + "/K" + KName(kr_dn);
   if (!routed)
-    ck.Error(e0 + ".trellis", "routed experts of K" + KName(kr) +
-                                  " are not supported on this engine (routed+shared K: " + pairs + ")");
+    ck.Error((kr_gu == kr_dn ? e0_gu : e0_dn) + ".trellis",
+             "routed experts of " + routed_desc +
+                 " are not supported on this engine (routed+shared K: " + pairs + ")");
+  int ks0 = -1;
   for (const std::string proj : {"gate_proj", "up_proj", "down_proj"}) {
     const bool down = proj == "down_proj";
     const std::string sp = m + "shared_expert." + proj;
     const int ks = ValidateLinear(ck, sp, down ? kMoeInter : kHidden, down ? kHidden : kMoeInter);
-    if (!SupportedMoeWidths({kr, ks}))
-      ck.Error(sp + ".trellis", "a K" + KName(ks) + " shared expert with K" + KName(kr) +
+    if (!SupportedMoeWidths(MoeWidths::Split(kr_gu, kr_dn, ks)))
+      ck.Error(sp + ".trellis", "a K" + KName(ks) + " shared expert with " + routed_desc +
                                     " routed experts is not supported on this engine (routed+shared K: " + pairs + ")");
+    if (ks0 < 0) ks0 = ks;
+    else if (ks != ks0)
+      ck.Error(sp + ".trellis", "all shared expert projections require one K on this engine");
   }
   for (int e = 0; e < kExperts; ++e) {
     const std::string ep = m + "experts." + std::to_string(e) + ".";
     for (const std::string proj : {"gate_proj", "up_proj", "down_proj"}) {
       const bool down = proj == "down_proj";
-      if (ValidateLinear(ck, ep + proj, down ? kMoeInter : kHidden, down ? kHidden : kMoeInter, true) != kr)
-        ck.Error(ep + proj + ".trellis", "all routed expert projections require one K on this engine");
+      const int want = down ? kr_dn : kr_gu;
+      if (ValidateLinear(ck, ep + proj, down ? kMoeInter : kHidden, down ? kHidden : kMoeInter, true) != want)
+        ck.Error(ep + proj + ".trellis",
+                 down ? "all routed expert down projections require one K on this engine"
+                      : "all routed expert gate/up projections require one K on this engine");
     }
   }
 }
@@ -399,21 +425,62 @@ inline void ValidateCheckpoint(st::Checkpoint& ck) {
   }
   for (int l = 0; l < kLayers; ++l)
     ValidateLayer(ck, p + "layers." + std::to_string(l) + ".", IsQsa(l), native_fp8_bf16);
-  if (native_fp8_bf16 || (ck.Has("mtp.fc_embedding.weight") && ck.Info("mtp.fc_embedding.weight").dtype == "BF16"))
+  const bool mtp_native_fp8 = MtpLayerIsNativeFp8Bf16(ck);
+  if (mtp_native_fp8 || (ck.Has("mtp.fc_embedding.weight") && ck.Info("mtp.fc_embedding.weight").dtype == "BF16"))
     ValidateBf16Linear(ck, "mtp.fc_embedding", kHidden, kHidden);
   else
     ValidateLinear(ck, "mtp.fc_embedding", kHidden, kHidden);
-  if (native_fp8_bf16 || (ck.Has("mtp.fc_hidden.weight") && ck.Info("mtp.fc_hidden.weight").dtype == "BF16"))
+  if (mtp_native_fp8 || (ck.Has("mtp.fc_hidden.weight") && ck.Info("mtp.fc_hidden.weight").dtype == "BF16"))
     ValidateBf16Linear(ck, "mtp.fc_hidden", kHidden, kHidden);
   else
     ValidateLinear(ck, "mtp.fc_hidden", kHidden, kHidden);
   ck.Require("mtp.pre_fc_norm_embedding.weight", {"F16", "BF16"}, {kHidden});
   ck.Require("mtp.pre_fc_norm_hidden.weight", {"F16", "BF16"}, {kWide});
-  ValidateLayer(ck, "mtp.layers.0.", IsQsa(kMtpLayer), native_fp8_bf16);
+  ValidateLayer(ck, "mtp.layers.0.", IsQsa(kMtpLayer), mtp_native_fp8);
   ValidateHc(ck, "mtp.hyper_connection_mixer.", false);
   ValidateHc(ck, p + "hyper_connection_mixer.", false);
   if (native_fp8_bf16) ValidateBf16Linear(ck, "lm_head", kHidden, kVocab);
   else ValidateLinear(ck, "lm_head", kHidden, kVocab);
   ValidatePle(ck, p + kPleTensor);
+}
+
+// Attach optional sidecar safetensors files in `dir` onto `ck` before any indexed shard header loads.
+// Returns true when `mtp_fc_hidden_bf16.safetensors` was attached.
+inline bool AttachCheckpointSidecars(st::Checkpoint& ck, const std::string& dir, bool vision = false) {
+  const std::filesystem::path root(dir);
+  if (std::filesystem::exists(root / "ngram_embedding.safetensors")) {
+    ck.AddFile("ngram_embedding.safetensors");
+  } else {
+    std::error_code ec;
+    std::vector<std::string> ple_shards;
+    for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+      const std::string name = entry.path().filename().string();
+      // Matches ngram_embedding-<shard>.safetensors (for example ngram_embedding-00001-of-00002.safetensors).
+      if (name.rfind("ngram_embedding-", 0) == 0 && name.size() > 28 &&
+          name.compare(name.size() - 12, 12, ".safetensors") == 0) {
+        std::error_code fec;
+        if (std::filesystem::is_regular_file(entry.path(), fec)) ple_shards.push_back(name);
+      }
+    }
+    std::sort(ple_shards.begin(), ple_shards.end());
+    for (const std::string& shard : ple_shards) ck.AddFile(shard);
+  }
+  // The 4.05 pack keeps its 6-bit tower outside the index; 3.05 keeps it in a shard.
+  if (vision && std::filesystem::exists(root / "vision_k6.safetensors"))
+    ck.AddFile("vision_k6.safetensors", /*wins=*/true);
+  // Some Qwen4 EXL3 packs ship updated MTP weights in mtp4.safetensors alongside an older index.json.
+  // Replace the full mtp.* prefix so stale EXL3 (.mul1/.trellis) or BF16 (.weight) index entries are pruned.
+  if (std::filesystem::exists(root / "mtp4.safetensors"))
+    ck.ReplacePrefixWithFile("mtp4.safetensors", "mtp.");
+  if (!ck.Has("mtp.hyper_connection_mixer.hc_norm.weight") &&
+      std::filesystem::exists(root / "mtp_hyper_connection_mixer_patch.safetensors"))
+    ck.AddFile("mtp_hyper_connection_mixer_patch.safetensors");
+  // Skip mtp_fc_hidden_bf16.safetensors when mtp4.safetensors or the checkpoint already ships mtp.fc_hidden.weight.
+  if (!ck.Has("mtp.fc_hidden.weight") &&
+      std::filesystem::exists(root / "mtp_fc_hidden_bf16.safetensors")) {
+    ck.AddFile("mtp_fc_hidden_bf16.safetensors", /*wins=*/true);
+    return true;
+  }
+  return false;
 }
 }  // namespace crucible

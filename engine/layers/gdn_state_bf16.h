@@ -99,8 +99,21 @@ GDN_BF16_HD void UnpackBf16x2(uint32_t w, float& lo, float& hi) {
 #endif
 }
 
-// Reads CRUCIBLE_GDN_STATE_BF16 through NumericsOn (off by default, off when CRUCIBLE_EXACT=1).
-inline bool GdnStateBf16On() { return NumericsOn("CRUCIBLE_GDN_STATE_BF16"); }
+// Reads CRUCIBLE_GDN_STATE_BF16 through GdnStateBf16FromEnv (default on for Qwen4 in numerics B,
+// off on Flash-Next and under CRUCIBLE_EXACT=1).
+inline bool GdnStateBf16On(bool use_pgdn = false) { return GdnStateBf16FromEnv(use_pgdn); }
+
+// State transition predicates for SequenceState::gstate (idempotent BF16 tag check in DRAM):
+// an unknown-format restored snapshot may hold BF16 even when gdn_state_bf16_ is false.
+constexpr bool NeedGdnUnpackToFp32(bool gdn_bf16, bool gdn_bf16_unknown) {
+  return gdn_bf16 || gdn_bf16_unknown;
+}
+constexpr bool NeedGdnMaterializeFp32Unpack(bool gdn_state_bf16, bool gdn_bf16, bool gdn_bf16_unknown) {
+  return !gdn_state_bf16 && NeedGdnUnpackToFp32(gdn_bf16, gdn_bf16_unknown);
+}
+constexpr bool NeedGdnPackToBf16(bool gdn_state_bf16, bool gdn_bf16, bool gdn_bf16_unknown) {
+  return gdn_state_bf16 && (!gdn_bf16 || gdn_bf16_unknown);
+}
 
 #ifdef __HIPCC__
 

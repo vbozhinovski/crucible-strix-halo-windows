@@ -23,6 +23,9 @@ import layout
 IDENT = re.compile(r'[A-Za-z_]\w*')
 DEFINE = re.compile(r'^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)', re.M)
 TYPE_HEAD = re.compile(r'\b(?:struct|class|union|enum(?:[ \t]+(?:class|struct))?)\s+(?:\[\[[^\]]*\]\]\s*)?([A-Za-z_]\w*)')
+TEMPLATE_ARGS = re.compile(r'<[^<>;{}]+>')
+# `void Session<E>::Open(`: a member of a class template, declared in its class. It defines no top-level name.
+TEMPLATE_MEMBER = re.compile(r'[^(=]*\w<>::~?[A-Za-z_]\w*\s*\(')
 KEYWORDS = frozenset({
     'if', 'for', 'while', 'switch', 'return', 'sizeof', 'alignof', 'static_assert', 'decltype',
     'operator', 'template', 'typename', 'noexcept', 'requires', 'main', 'catch', 'defined',
@@ -73,12 +76,19 @@ def _header_names(header: str, body: bool = True) -> set[str]:
     flat = header.strip()
     if not flat or flat.startswith(('namespace', 'using namespace', 'extern', 'static_assert', 'friend')):
         return set()
+    while (short := TEMPLATE_ARGS.sub('<>', flat)) != flat:  # innermost first; the < of an operator stays
+        flat = short
+    if TEMPLATE_MEMBER.match(flat):
+        return set()
     paren = flat.find('(')
     eq = flat.find('=')
     if re.match(r'(?:using|typedef)\b', flat):
         m = re.match(r'using\s+([A-Za-z_]\w*)\s*=', flat)
         if m:
             return {m.group(1)}
+        fnptr = re.search(r'\(\s*\*\s*([A-Za-z_]\w*)\s*\)', flat)
+        if fnptr:
+            return {fnptr.group(1)}
         names = IDENT.findall(re.sub(r'\([^)]*\)', ' ', flat))
         return {names[-1]} if names else set()
     types = TYPE_HEAD.search(flat)

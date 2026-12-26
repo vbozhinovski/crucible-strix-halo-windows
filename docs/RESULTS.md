@@ -2,7 +2,8 @@
 
 Measured speed of Crucible on one AMD Strix Halo machine. This page has the data behind the tables in the
 [README](../README.md), the method of each run, the hardware limits and a dated history of the earlier tables.
-The data file is [results.tsv](results.tsv). The README blocks, its charts and [History](HISTORY.md) are made from it.
+The historical Flash-Next tables use [results.tsv](results.tsv). The five-family `v0.58.2` sweep charts use [results.json](results.json).
+See [Benchmarks](BENCHMARKS.md) for the full five-family `v0.58.2` tables, sampling presets, power, and GPU clocks.
 The comparison with other engines is in [Rivals](RIVALS.md). Quality is in [Quality](QUALITY.md).
 The ideas behind the numbers are in [How it got fast](how-it-got-fast.md).
 

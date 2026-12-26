@@ -204,8 +204,8 @@ def next_messages(reply, result, keep_reasoning=True):
 
 
 def request_body(model, messages, tools, args):
-    # With thinking on, max_tokens is Pi's 32768: a small max_tokens makes the answer room (max(1024, 15%)) close
-    # the think block after one token. A thinking budget bounds the turn instead (Crucible and Halogen field).
+    # With thinking on, max_tokens is Pi's 32768: with a small max_tokens the answer room closes the
+    # think block early. A thinking budget bounds the turn instead (Crucible and Halogen field).
     default = 32768 if args.thinking == "on" else 384
     body = dict(model=model, messages=messages, tools=tools, max_tokens=args.max_tokens or default, temperature=0,
                 seed=7, stream=True, stream_options=dict(include_usage=True))
@@ -264,15 +264,9 @@ def run_session(name, kind, args, model, rows, lock):
                                   args.reasoning_history == "keep")
 
 
-LAUNCH = """import sys, http.server
-tree, port = sys.argv[1], int(sys.argv[2]); sys.path.insert(0, tree)
-import server.__main__ as entry
-class Bound(http.server.ThreadingHTTPServer):
-    def __init__(self, address, handler): super().__init__(("127.0.0.1", port), handler)
-entry.ThreadingHTTPServer = Bound
-sys.argv = ["server"] + sys.argv[3:]
-raise SystemExit(entry.main())
-"""
+def _crucible_bin(tree):
+    binary = Path(tree) / "build" / "crucible"
+    return str(binary) if binary.is_file() else "crucible"
 
 
 # A copy of kill_tree and its helpers from the process tree module of the private tools (a test there checks the copy).
@@ -412,7 +406,7 @@ def stop_failed_start(process, mark, grace=None):
 def start_server(args, log):
     """(process, model id) of a ready server. A start that fails stops what it started before the error goes on: the
     caller gets no process to stop (brief rule 3)."""
-    command = [args.python, "-c", LAUNCH, str(args.tree), str(args.port), str(args.checkpoint), "--engine", str(args.engine)]
+    command = [_crucible_bin(args.tree), "serve", str(args.checkpoint), "--host", "127.0.0.1", "--port", str(args.port), "--engine", str(args.engine)]
     command += shlex.split(args.server_args)
     env, mark = _tree_mark()   # the engine inherits the mark, so the stop finds it after its server exited
     process = None

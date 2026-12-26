@@ -4,6 +4,7 @@
 #include "../layers/cache_storage.h"
 #include "../gfx1151/pinned_allocator.h"
 #include "lazy_snapshot.h"
+#include "paged_snapshot_io.h"
 #include "snapshot_bytes.h"
 #include <memory>
 #include <span>
@@ -15,6 +16,8 @@ struct ConversationSnapshot {
   ConversationResume resume;
   SnapshotBytes bytes;
   std::vector<std::pair<int, int>> qsa_layout;
+  bool qsa_pool_bf16 = kQsaPoolBf16;
+  int kv_layout = kQsaKvLayoutFp16;
 };
 // a held snapshot whose rows [0, rows) the stream still holds bit for bit (BatchPrefixCache tracks it per slot).
 struct SaveBase {
@@ -22,6 +25,22 @@ struct SaveBase {
   size_t rows = 0;
 };
 struct ConversationStateIO {
+  static bool StatePoolBf16(const auto& s) {
+    if constexpr (requires { s.qsa_pool_bf16; }) return s.qsa_pool_bf16;
+    return kQsaPoolBf16;
+  }
+  static bool CachePoolBf16(const auto& c) {
+    if constexpr (requires { c.pool_bf16; }) return c.pool_bf16;
+    return kQsaPoolBf16;
+  }
+  static int StateKvLayout(const auto& s) {
+    if constexpr (requires { s.qsa_kv_layout; }) return s.qsa_kv_layout;
+    return kQsaKvLayoutFp16;
+  }
+  static int CacheKvLayout(const auto& c) {
+    if constexpr (requires { c.kv_layout; }) return c.kv_layout;
+    return kQsaKvLayoutFp16;
+  }
   // The bytes that a save of `n` rows takes from `base` instead of the device: per trunk QSA layer, K and V rows,
   // raw key rows (not the compact ring) and the pool blocks below the shared rows. The MTP layer, the fixed-size state
   // and the stacks are always copied. Empty when the trunk layouts or the base size do not match.
@@ -40,6 +59,8 @@ struct ConversationStateIO {
     size_t rows = std::min({base.rows, n, held_rows > replay ? held_rows - replay : 0});
     rows -= rows % kSharedRowStep;
     if (!rows) return {};
+    if (held.qsa_pool_bf16 != StatePoolBf16(state)) return {};
+    if (held.kv_layout != StateKvLayout(state)) return {};
     auto trunk = held.qsa_layout;
     std::erase_if(trunk, [](const auto& item) { return item.first == kLayers; });
     if (trunk != Layout(state, false)) return {};
@@ -48,9 +69,10 @@ struct ConversationStateIO {
     const auto mtp = std::find_if(held.qsa_layout.begin(), held.qsa_layout.end(),
                                   [](const auto& item) { return item.first == kLayers; });
     const size_t mpos = size_t(std::max(held.resume.mpos, 0));
+    const auto state_kv = KvqLayoutDesc(StateKvLayout(state));
     const size_t mtp_bytes = (mtp != held.qsa_layout.end())
-                                 ? (2 * mpos * 512 * sizeof(__half) + QsaRawSnapshotBytes(mtp->second, mpos) +
-                                    (mpos ? QsaPoolBytes(int(mpos)) : 0))
+                                 ? (mpos * state_kv.TotalPosBytes() + QsaRawSnapshotBytes(mtp->second, mpos) +
+                                    (mpos ? QsaPoolBytes(int(mpos), StatePoolBf16(state)) : 0))
                                  : 0;
     bool mtp_accounted = (mtp == held.qsa_layout.end());
     std::vector<SharedSpan> shared;
@@ -62,13 +84,17 @@ struct ConversationStateIO {
         mtp_accounted = true;
       }
       if (l == kLayers) continue;
-      const size_t kv = held_rows * 512 * sizeof(__half), raw = QsaRawSnapshotBytes(c.raw_slots, held_rows);
-      const size_t pool = QsaPoolBytes(int(held_rows));
-      shared.push_back({c.k, offset, rows * 512 * sizeof(__half)});
-      shared.push_back({c.v, offset + kv, rows * 512 * sizeof(__half)});
-      if (!c.raw_slots) shared.push_back({c.ik_raw, offset + 2 * kv, QsaRawSnapshotBytes(0, rows)});
-      shared.push_back({c.ik_pool, offset + 2 * kv + raw, QsaPoolBytes(int(rows))});
-      offset += 2 * kv + raw + pool;
+      const bool bf16 = CachePoolBf16(c);
+      const auto kv_desc = KvqLayoutDesc(CacheKvLayout(c));
+      const size_t k_held = held_rows * kv_desc.k_pos_bytes;
+      const size_t v_held = held_rows * kv_desc.v_pos_bytes;
+      const size_t raw = QsaRawSnapshotBytes(c.raw_slots, held_rows);
+      const size_t pool = QsaPoolBytes(int(held_rows), bf16);
+      shared.push_back({c.k, offset, rows * kv_desc.k_pos_bytes});
+      shared.push_back({c.v, offset + k_held, rows * kv_desc.v_pos_bytes});
+      if (!c.raw_slots) shared.push_back({c.ik_raw, offset + k_held + v_held, QsaRawSnapshotBytes(0, rows)});
+      shared.push_back({c.ik_pool, offset + k_held + v_held + raw, QsaPoolBytes(int(rows), bf16)});
+      offset += k_held + v_held + raw + pool;
     }
     // The rest of the base: trailing MTP rows (when no looped QSA layers >= kLayers exist) and the two stacks.
     if (!mtp_accounted) offset += mtp_bytes;
@@ -96,7 +122,13 @@ struct ConversationStateIO {
     const bool owned = std::any_of(e.sequences_.begin(), e.sequences_.end(),
                                   [&](const auto& s) { return s.get() == &state; });
     if (!owned || !stk || !carry) throw std::runtime_error("snapshot needs an owned stream and request stacks");
-    if (r.length != length || length > size_t(state.capacity) || r.mpos < 0 || r.mpos > state.mtp_capacity)
+    const int max_rows = [](const auto& s) {
+      if constexpr (requires { s.borrowed_loop_ctx; }) {
+        if (s.borrowed_loop_ctx > 0) return std::min(s.capacity, s.borrowed_loop_ctx);
+      }
+      return s.capacity;
+    }(state);
+    if (r.length != length || length > size_t(max_rows) || r.mpos < 0 || r.mpos > state.mtp_capacity)
       throw std::runtime_error("invalid conversation snapshot position");
     if (require_mtp && r.mpos > 0 && !state.qc.contains(kLayers))
       throw std::runtime_error("snapshot MTP position needs an allocated MTP cache");
@@ -130,7 +162,7 @@ struct ConversationStateIO {
       if (l == kLayers && !include_mtp) continue;
       const size_t length = l == kLayers ? size_t(mpos) : n;
       // The sizes of the NVMe tier's block plan (state_blocks.h): one formula for both.
-      const auto sizes = QsaSnapshotSpans(0, c.raw_slots, length);
+      const auto sizes = QsaSnapshotSpans(CacheKvLayout(c), c.raw_slots, length, CachePoolBf16(c));
       add(c.k, sizes[0].bytes);
       add(c.v, sizes[1].bytes);
       add(c.ik_raw, sizes[2].bytes);
@@ -142,7 +174,9 @@ struct ConversationStateIO {
   }
   // The MTP rows that a restore allocates the MTP cache for (the snapshot holds them; the stream does not yet).
   static size_t MtpBytes(const SequenceState& state, size_t n) {
-    return n * 2048 + QsaRawSnapshotBytes(state.compact_state ? kQsaRawSlots : 0, n) + QsaPoolBytes(int(n));
+    return n * KvqTotalPositionBytes(StateKvLayout(state)) +
+           QsaRawSnapshotBytes(state.compact_state ? kQsaRawSlots : 0, n) +
+           QsaPoolBytes(int(n), StatePoolBf16(state));
   }
   // The bytes that Save copies for `rows` rows of this stream, with MTP rows up to `rows` when `mtp`, also before the
   // stream has its MTP cache.
@@ -195,6 +229,8 @@ struct ConversationStateIO {
     snapshot->retained = retained;
     snapshot->resume = r;
     snapshot->qsa_layout = Layout(state);
+    snapshot->qsa_pool_bf16 = StatePoolBf16(state);
+    snapshot->kv_layout = StateKvLayout(state);
     auto spans = Spans(state, r.length, r.mpos, stk, carry);
     UseSources(spans, sources);
     const auto shared = SharedSpans(state, Settled(r), base);
@@ -240,6 +276,8 @@ struct ConversationStateIO {
     geometry.mpos = size_t(std::max(r.mpos, 0));
     geometry.head = head;
     geometry.tail = tail;
+    geometry.kvl = StateKvLayout(state);
+    geometry.qsa_pool_bf16 = StatePoolBf16(state);
     for (const auto& span : Spans(state, r.length, r.mpos, nullptr, nullptr)) geometry.total += span.bytes;
     const size_t settled = Settled(r);
     plan.intervals = LazyIntervals(geometry, block_rows, settled);
@@ -258,6 +296,8 @@ struct ConversationStateIO {
     snapshot->retained = state.retained;
     snapshot->resume = r;
     snapshot->qsa_layout = Layout(state);
+    snapshot->qsa_pool_bf16 = StatePoolBf16(state);
+    snapshot->kv_layout = StateKvLayout(state);
     const auto spans = Spans(state, r.length, r.mpos, stk, carry);
     const auto parts = SplitLazyParts(spans, plan.intervals, source);
     // Shadow mode (CRUCIBLE_LAZY_SHADOW, soaks): the eager copy of the lazy rows, as the old path took it. LazySource compares
@@ -281,6 +321,8 @@ struct ConversationStateIO {
     geometry.mpos = size_t(std::max(r.mpos, 0));
     geometry.head = head;
     geometry.tail = tail;
+    geometry.kvl = StateKvLayout(state);
+    geometry.qsa_pool_bf16 = StatePoolBf16(state);
     for (const auto& span : Spans(state, r.length, r.mpos, nullptr, nullptr)) geometry.total += span.bytes;
     return LazyIntervals(geometry, block_rows, blocks * block_rows);
   }
@@ -321,6 +363,8 @@ struct ConversationStateIO {
     snapshot->retained = retained;
     snapshot->resume = r;
     snapshot->qsa_layout = Layout(state);
+    snapshot->qsa_pool_bf16 = StatePoolBf16(state);
+    snapshot->kv_layout = StateKvLayout(state);
     const auto spans = SplitAtSources(Spans(state, r.length, r.mpos, stk, carry), sources);
     const auto parts = SplitLazyParts(spans, derived, source);
     std::vector<SnapshotRange> copies;
@@ -347,6 +391,10 @@ struct ConversationStateIO {
     for (const auto& span : Spans(state, snapshot.hist.size(), snapshot.resume.mpos, stk, carry, mtp))
       total += span.bytes;
     if (mtp && !state.qc.contains(kLayers) && snapshot.resume.mpos > 0) total += MtpBytes(state, snapshot.resume.mpos);
+    if (snapshot.qsa_pool_bf16 != StatePoolBf16(state))
+      throw std::runtime_error("snapshot QSA pool format changed");
+    if (snapshot.kv_layout != StateKvLayout(state))
+      throw std::runtime_error("snapshot QSA KV layout changed");
     if (total != snapshot.bytes.size()) throw std::runtime_error("snapshot state layout changed");
     if (mtp && !state.qc.contains(kLayers)) e.EnsureMtpCache(state, 0);
     const auto spans = Spans(state, snapshot.hist.size(), snapshot.resume.mpos, stk, carry, mtp);
@@ -359,6 +407,9 @@ struct ConversationStateIO {
     }(state);
     state.hist = snapshot.hist;
     state.retained = snapshot.retained;
+    e.overlap_logits_.Clear();
+    e.head_screen_ws_.active = false;
+    e.head_screen_plan_ = nullptr;
     if (!snapshot.resume.logits.empty()) {
       const PinnedVector<float> logits(snapshot.resume.logits.begin(), snapshot.resume.logits.end());
       HIP_OK(hipMemcpy(e.logits_, logits.data(), sizeof(float) * kVocab, hipMemcpyHostToDevice));
@@ -371,5 +422,184 @@ struct ConversationStateIO {
   // private, and this struct is its friend.
   static void EnsureMtpCache(Engine& e, SequenceState& state) {
     if (!state.qc.contains(kLayers)) e.EnsureMtpCache(state, 0);
+  }
+  // Paged-KV PD export: serializes FixedSpans, trunk ik_raw, optional MTP layer, stk/carry via GPU copy
+  // and scatters 64-token trunk QSA pages from `kv_pool` into the wire-compatible ConversationSnapshot format.
+  // Single-threaded on the engine loop (default HIP stream).
+  template <class KvPool>
+  static std::shared_ptr<const ConversationSnapshot> SavePaged(Engine& e, const SequenceState& state, KvPool& kv_pool,
+                                                               int slot, const ConversationResume& r, float* stk,
+                                                               float* carry) {
+    Validate(e, state, r, state.hist.size(), stk, carry);
+    auto snapshot = std::make_shared<ConversationSnapshot>();
+    snapshot->hist = state.hist;
+    snapshot->retained = state.retained;
+    snapshot->resume = r;
+    snapshot->qsa_layout = Layout(state);
+    snapshot->qsa_pool_bf16 = StatePoolBf16(state);
+    snapshot->kv_layout = StateKvLayout(state);
+
+    std::vector<SnapshotRange> ranges;
+    std::vector<crucible::PagedQsaLayerOffsets> paged_layers;
+    size_t offset = 0;
+    const auto add_dev = [&](const void* p, size_t bytes) {
+      if (!bytes) return;
+      ranges.push_back({p, bytes, offset});
+      offset += bytes;
+    };
+    for (const auto& span : state.FixedSpans()) add_dev(span.pointer, span.bytes);
+    for (const auto& [l, c] : state.qc) {
+      const size_t length = l == kLayers ? size_t(r.mpos) : r.length;
+      const auto sizes = QsaSnapshotSpans(CacheKvLayout(c), c.raw_slots, length, CachePoolBf16(c));
+      if (l < kLayers && c.k == nullptr) {
+        crucible::PagedQsaLayerOffsets lo;
+        lo.k_off = offset;
+        offset += sizes[0].bytes;
+        lo.v_off = offset;
+        offset += sizes[1].bytes;
+        add_dev(c.ik_raw, sizes[2].bytes);
+        lo.pool_off = offset;
+        offset += sizes[3].bytes;
+        paged_layers.push_back(lo);
+      } else {
+        add_dev(c.k, sizes[0].bytes);
+        add_dev(c.v, sizes[1].bytes);
+        add_dev(c.ik_raw, sizes[2].bytes);
+        add_dev(c.ik_pool, sizes[3].bytes);
+      }
+    }
+    add_dev(stk, sizeof(float) * (kMaxRows + 1) * kWide);
+    add_dev(carry, sizeof(float) * kWide);
+
+    snapshot->bytes = SnapshotBytes(offset);
+    CopySnapshotRanges(ranges, snapshot->bytes, /*to_host=*/true);
+
+    if (!paged_layers.empty() && r.length > 0) {
+      const auto pages = kv_pool.SlotPages(slot);
+      const size_t num_pages = (r.length + 63u) / 64u;
+      if (pages.size() < num_pages) {
+        throw std::runtime_error("SavePaged: slot page table shorter than prompt length");
+      }
+      const auto layout = crucible::PagedQsaLayout::Make(static_cast<int>(paged_layers.size()), StateKvLayout(state),
+                                                         StatePoolBf16(state), kIdxDim);
+      if (kv_pool.PagePayloadBytes() != layout.page_payload_bytes) {
+        throw std::runtime_error("SavePaged: KV pool page payload size mismatch");
+      }
+      std::vector<uint8_t> page_buf(layout.page_payload_bytes);
+      for (size_t p = 0; p < num_pages; ++p) {
+        kv_pool.ExtractPage(pages[p], page_buf.data());
+        crucible::ScatterPagedQsaPageToSnapshot(layout, p, r.length, paged_layers, page_buf.data(), snapshot->bytes);
+      }
+      crucible::ZeroTrailingHalfTileInSnapshot(layout, num_pages, paged_layers, snapshot->bytes);
+    }
+    return snapshot;
+  }
+
+  // Paged-KV PD import: restores FixedSpans, trunk ik_raw, optional MTP layer, stk/carry via GPU copy
+  // and gathers 64-token trunk QSA pages from `snapshot` into `kv_pool` on the engine loop (default HIP stream).
+  template <class KvPool>
+  static ConversationResume RestorePaged(Engine& e, SequenceState& state, KvPool& kv_pool, int slot,
+                                         const ConversationSnapshot& snapshot, float* stk, float* carry) {
+    Validate(e, state, snapshot.resume, snapshot.hist.size(), stk, carry, false);
+    const bool mtp = std::any_of(snapshot.qsa_layout.begin(), snapshot.qsa_layout.end(),
+                                 [](const auto& item) { return item.first == kLayers; });
+    auto trunk_layout = snapshot.qsa_layout;
+    std::erase_if(trunk_layout, [](const auto& item) { return item.first == kLayers; });
+    if (trunk_layout != Layout(state, false) || (snapshot.resume.mpos > 0 && !mtp))
+      throw std::runtime_error("snapshot cache layout or MTP presence changed");
+    if (mtp) {
+      auto expected = Layout(state, false);
+      expected.emplace_back(kLayers, state.compact_state ? kQsaRawSlots : 0);
+      std::sort(expected.begin(), expected.end());
+      if (expected != snapshot.qsa_layout) throw std::runtime_error("snapshot raw cache layout changed");
+    }
+    if (snapshot.qsa_pool_bf16 != StatePoolBf16(state))
+      throw std::runtime_error("snapshot QSA pool format changed");
+    if (snapshot.kv_layout != StateKvLayout(state))
+      throw std::runtime_error("snapshot QSA KV layout changed");
+    if (mtp && !state.qc.contains(kLayers)) e.EnsureMtpCache(state, 0);
+
+    std::vector<SnapshotRange> ranges;
+    std::vector<crucible::PagedQsaLayerOffsets> paged_layers;
+    size_t offset = 0;
+    const auto add_dev = [&](const void* p, size_t bytes) {
+      if (!bytes) return;
+      ranges.push_back({p, bytes, offset});
+      offset += bytes;
+    };
+    for (const auto& span : state.FixedSpans()) add_dev(span.pointer, span.bytes);
+    for (const auto& [l, c] : state.qc) {
+      if (l == kLayers && !mtp) continue;
+      const size_t length = l == kLayers ? size_t(snapshot.resume.mpos) : snapshot.hist.size();
+      const auto sizes = QsaSnapshotSpans(CacheKvLayout(c), c.raw_slots, length, CachePoolBf16(c));
+      if (l < kLayers && c.k == nullptr) {
+        crucible::PagedQsaLayerOffsets lo;
+        lo.k_off = offset;
+        offset += sizes[0].bytes;
+        lo.v_off = offset;
+        offset += sizes[1].bytes;
+        add_dev(c.ik_raw, sizes[2].bytes);
+        lo.pool_off = offset;
+        offset += sizes[3].bytes;
+        paged_layers.push_back(lo);
+      } else {
+        add_dev(c.k, sizes[0].bytes);
+        add_dev(c.v, sizes[1].bytes);
+        add_dev(c.ik_raw, sizes[2].bytes);
+        add_dev(c.ik_pool, sizes[3].bytes);
+      }
+    }
+    add_dev(stk, sizeof(float) * (kMaxRows + 1) * kWide);
+    add_dev(carry, sizeof(float) * kWide);
+    if (offset != snapshot.bytes.size()) throw std::runtime_error("snapshot state layout changed");
+
+    state.Reset();
+    CopySnapshotRanges(ranges, snapshot.bytes, /*to_host=*/false);
+
+    if (!paged_layers.empty() && !snapshot.hist.empty()) {
+      const auto pages = kv_pool.SlotPages(slot);
+      const size_t n = snapshot.hist.size();
+      const size_t num_pages = (n + 63u) / 64u;
+      if (pages.size() < num_pages) {
+        throw std::runtime_error("RestorePaged: slot page table shorter than snapshot length");
+      }
+      const auto layout = crucible::PagedQsaLayout::Make(static_cast<int>(paged_layers.size()), StateKvLayout(state),
+                                                         StatePoolBf16(state), kIdxDim);
+      if (kv_pool.PagePayloadBytes() != layout.page_payload_bytes) {
+        throw std::runtime_error("RestorePaged: KV pool page payload size mismatch");
+      }
+      std::vector<uint8_t> page_buf(layout.page_payload_bytes);
+      for (size_t p = 0; p < num_pages; ++p) {
+        crucible::GatherSnapshotToPagedQsaPage(layout, p, n, paged_layers, snapshot.bytes, page_buf.data());
+        kv_pool.RestorePage(pages[p], page_buf.data());
+      }
+      kv_pool.Synchronize();
+      if constexpr (requires { kv_pool.PromotePdRestoredSlot(slot); }) {
+        kv_pool.PromotePdRestoredSlot(slot);
+      }
+      kv_pool.CanonicalizeCompleted(slot, n);
+      kv_pool.PrepareSlotForDecode(slot);
+    }
+
+    state.gdn_lazy = true;  // the saved GDN state may hold a lazy scale
+    [](auto& s) {
+      if constexpr (requires { s.gdn_bf16; }) s.gdn_bf16 = false;
+      if constexpr (requires { s.gdn_bf16_unknown; }) s.gdn_bf16_unknown = true;
+    }(state);
+    state.hist = snapshot.hist;
+    state.retained = snapshot.retained;
+    if (!paged_layers.empty() && !snapshot.hist.empty() && (snapshot.hist.size() % 64u) == 0) {
+      if constexpr (requires { kv_pool.SaveRecurrentCheckpointAt(slot, snapshot.hist.size()); }) {
+        kv_pool.SaveRecurrentCheckpointAt(slot, snapshot.hist.size());
+      }
+    }
+    e.overlap_logits_.Clear();
+    e.head_screen_ws_.active = false;
+    e.head_screen_plan_ = nullptr;
+    if (!snapshot.resume.logits.empty()) {
+      const PinnedVector<float> logits(snapshot.resume.logits.begin(), snapshot.resume.logits.end());
+      HIP_OK(hipMemcpy(e.logits_, logits.data(), sizeof(float) * kVocab, hipMemcpyHostToDevice));
+    }
+    return snapshot.resume;
   }
 };

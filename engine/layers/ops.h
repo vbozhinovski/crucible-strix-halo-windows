@@ -5,13 +5,17 @@
 #include "../gfx1151/common.h"
 #include "../exl3/exl3.h"
 #include "cache_storage.h"
+#include "gdn_pend.h"
 #include "gdn_state_bf16.h"
+#include "moe_routing_config.h"
 #include "nonfinite_probe.h"
 #include "packed_state.h"
 #include "ple_args.h"
 #include "rope_tables.h"
 #ifndef MODULAR_SKIP_SHARED_GLOBALS
+#include "../gfx1151/huffman_bf16_gemv.cuh"
 #include "ple_row_codec.h"
+#include "head_argmax.h"
 #endif
 
 namespace crucible {
@@ -26,6 +30,27 @@ __global__ void EmbedKernel(const uint16_t* __restrict__ table, const int* __res
   const float e = Bf16(table[(size_t)tokens[r] * kHidden + d]);
 #pragma unroll
   for (int s = 0; s < kStreams; ++s) H[(size_t)r * ldh + s * kHidden + d] = e;
+}
+
+__global__ void EmbedFp16Kernel(const uint16_t* __restrict__ table, const int* __restrict__ tokens,
+                                uint16_t* __restrict__ H, int ldh = kWide) {
+  const int r = blockIdx.y;
+  const int d = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint16_t e = Fp16FromFloat(Bf16(table[(size_t)tokens[r] * kHidden + d]));
+#pragma unroll
+  for (int s = 0; s < kStreams; ++s) H[(size_t)r * ldh + s * kHidden + d] = e;
+}
+
+__global__ void __launch_bounds__(256) Fp16RowsToFp32Kernel(const uint16_t* __restrict__ src, int lds,
+                                                            float* __restrict__ dst, int ldd, int rows) {
+  const int r = blockIdx.y;
+  const int c = (blockIdx.x * 256 + threadIdx.x) * 4;
+  if (r >= rows || c >= kWide) return;
+  const uint2 raw = *reinterpret_cast<const uint2*>(src + (size_t)r * lds + c);
+  float4 out;
+  Fp16Unpack2(raw.x, out.x, out.y);
+  Fp16Unpack2(raw.y, out.z, out.w);
+  *reinterpret_cast<float4*>(dst + (size_t)r * ldd + c) = out;
 }
 
 // ---- dense fp16 matvec: y[r][o] = W[o] . x[r] ---------------------------------
@@ -271,6 +296,165 @@ __global__ void __launch_bounds__(256) HcMixKernel(const __half* __restrict__ up
   }
 }
 
+// 0-ULP Wave32 BF16 Huffman-in-LDS HC read (non-INT8 exact-F16 sites where fn and up pass 0-ULP F16->BF16).
+// fn_huff stores [M * kStreams, kHidden] row-major (row = m * kStreams + s); trailing kStreams waves compute ss.
+template <int R_MAX>
+__global__ void __launch_bounds__(128) HcHuffmanDotsKernel(huff_bf16::Bf16HuffmanDeviceView fn_huff, int M,
+                                                           const float* __restrict__ H, float* __restrict__ dots,
+                                                           float* __restrict__ ss, int R) {
+  constexpr bool kExact = (R_MAX <= 4);
+  __shared__ uint32_t lds_lut[huff_bf16::kBf16LutEntries];
+  for (int i = threadIdx.x; i < huff_bf16::kBf16LutEntries; i += blockDim.x) lds_lut[i] = fn_huff.lut_u32[i];
+  __syncthreads();
+
+  const int lane = threadIdx.x & 31;
+  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int row = blockIdx.x * 4 + wave;
+  const int total_fn = M * kStreams;
+  if (row >= total_fn + kStreams) return;
+
+  if (row >= total_fn) {
+    const int s = row - total_fn;
+    for (int r = 0; r < R; ++r) {
+      float sq = 0.f;
+      const float* hr = H + static_cast<size_t>(r) * kWide + static_cast<size_t>(s) * kHidden;
+      for (int c = lane * 4; c < kHidden; c += 128) {
+        const float4 v = *reinterpret_cast<const float4*>(hr + c);
+        sq = fmaf(v.x, v.x, sq);
+        sq = fmaf(v.y, v.y, sq);
+        sq = fmaf(v.z, v.z, sq);
+        sq = fmaf(v.w, v.w, sq);
+      }
+      sq = WaveSum(sq);
+      if (lane == 0) ss[r * kStreams + s] = sq;
+    }
+    return;
+  }
+
+  const int m = row / kStreams;
+  const int s = row % kStreams;
+  const int n_chunks = kHidden >> 8;
+  const uint32_t* sm_row = fn_huff.sm_u32x2 + static_cast<size_t>(row) * static_cast<size_t>(n_chunks) * 64;
+  const uint32_t w0 = __builtin_amdgcn_readfirstlane(fn_huff.sb_word_off[row]);
+
+  huff_bf16::WaveBitReader br;
+  br.Init(fn_huff.huff_words, fn_huff.huff_total_bytes, w0, lane);
+
+  float acc[R_MAX];
+#pragma unroll
+  for (int r = 0; r < R_MAX; ++r) acc[r] = 0.f;
+
+  const float* H_s = H + static_cast<size_t>(s) * kHidden;
+  for (int g = 0; g < n_chunks; ++g) {
+    const huff_bf16::U32x2 sm2 = huff_bf16::LoadSmU32x2NT(sm_row + (static_cast<size_t>(g) * 32 + lane) * 2);
+    const int k_base = g * huff_bf16::kBf16ChunkWeights + lane * 8;
+    br.Refill();
+    {
+      const float w0v = huff_bf16::ReconstructBf16F32<0x00000404u>(sm2.x, br.NextEntryS1(lds_lut));
+      const float w1v = huff_bf16::ReconstructBf16F32<0x01010404u>(sm2.x, br.NextEntryS1(lds_lut));
+      huff_bf16::AccumPair<R_MAX, false, kExact>(w0v, w1v, H_s, kWide, k_base + 0, R, acc);
+    }
+    br.Refill();
+    {
+      const float w2v = huff_bf16::ReconstructBf16F32<0x02020404u>(sm2.x, br.NextEntryS1(lds_lut));
+      const float w3v = huff_bf16::ReconstructBf16F32<0x03030404u>(sm2.x, br.NextEntryS1(lds_lut));
+      huff_bf16::AccumPair<R_MAX, false, kExact>(w2v, w3v, H_s, kWide, k_base + 2, R, acc);
+    }
+    br.Refill();
+    {
+      const float w4v = huff_bf16::ReconstructBf16F32<0x00000404u>(sm2.y, br.NextEntryS1(lds_lut));
+      const float w5v = huff_bf16::ReconstructBf16F32<0x01010404u>(sm2.y, br.NextEntryS1(lds_lut));
+      huff_bf16::AccumPair<R_MAX, false, kExact>(w4v, w5v, H_s, kWide, k_base + 4, R, acc);
+    }
+    br.Refill();
+    {
+      const float w6v = huff_bf16::ReconstructBf16F32<0x02020404u>(sm2.y, br.NextEntryS1(lds_lut));
+      const float w7v = huff_bf16::ReconstructBf16F32<0x03030404u>(sm2.y, br.NextEntryS1(lds_lut));
+      huff_bf16::AccumPair<R_MAX, false, kExact>(w6v, w7v, H_s, kWide, k_base + 6, R, acc);
+    }
+  }
+
+  for (int r = 0; r < R_MAX; ++r) {
+    if constexpr (!kExact) {
+      if (r >= R) break;
+    }
+    const float v = WaveSum(acc[r]);
+    if (lane == 0) dots[(static_cast<size_t>(r) * M + m) * kStreams + s] = v;
+  }
+}
+
+__global__ void __launch_bounds__(256) HcHuffmanPrepMixKernel(const float* __restrict__ dots, int M,
+                                                              const float* __restrict__ ss, int R,
+                                                              float* __restrict__ inv_out, float* __restrict__ t_out,
+                                                              float* __restrict__ post) {
+  const int r = blockIdx.x;
+  if (r >= R) return;
+  __shared__ float inv_s[kStreams];
+  if (threadIdx.x < kStreams) {
+    const float iv = rsqrtf(ss[r * kStreams + threadIdx.x] / kHidden + kEps);
+    inv_s[threadIdx.x] = iv;
+    inv_out[r * kStreams + threadIdx.x] = iv;
+  }
+  __syncthreads();
+  for (int m = threadIdx.x; m < kRank; m += blockDim.x) {
+    const float* dm = dots + (static_cast<size_t>(r) * M + m) * kStreams;
+    float a = 0.f;
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) a += inv_s[s] * dm[s];
+    t_out[static_cast<size_t>(r) * kRank + m] = Silu(a / kStreams);
+  }
+  if (post != nullptr && threadIdx.x < kStreams) {
+    const float* dm = dots + (static_cast<size_t>(r) * M + kRank + threadIdx.x) * kStreams;
+    float a = 0.f;
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) a += inv_s[s] * dm[s];
+    post[r * kStreams + threadIdx.x] = 2.f * Sigmoid(a / kStreams);
+  }
+}
+
+__global__ void __launch_bounds__(256) HcHuffmanFinishMixKernel(const float* __restrict__ g_buf,
+                                                                const float* __restrict__ inv_in,
+                                                                const float* __restrict__ w1,
+                                                                const float* __restrict__ H, int R,
+                                                                float* __restrict__ mixed) {
+  const int d = blockIdx.x * 256 + threadIdx.x;
+  const int r = blockIdx.y;
+  if (d >= kHidden || r >= R) return;
+  float sum = 0.f;
+#pragma unroll
+  for (int s = 0; s < kStreams; ++s) {
+    const size_t idx = static_cast<size_t>(r) * kWide + static_cast<size_t>(s) * kHidden + d;
+    sum += Sigmoid(g_buf[idx]) * H[idx] * inv_in[r * kStreams + s] * w1[s * kHidden + d];
+  }
+  mixed[static_cast<size_t>(r) * kHidden + d] = RoundH(sum / kStreams);
+}
+
+inline void LaunchHcHuffmanDots(const huff_bf16::Bf16HuffmanDeviceView& fn_huff, int M, const float* H,
+                                float* dots, float* ss, int R, hipStream_t stream = nullptr) {
+  const int blocks = ((M + 1) * kStreams + 3) / 4;
+  for (int r0 = 0; r0 < R; r0 += 16) {
+    const int n = (R - r0 < 16) ? (R - r0) : 16;
+    const float* hc = H + static_cast<size_t>(r0) * kWide;
+    float* dc = dots + static_cast<size_t>(r0) * M * kStreams;
+    float* sc = ss + static_cast<size_t>(r0) * kStreams;
+    if (n == 1) HcHuffmanDotsKernel<1><<<blocks, 128, 0, stream>>>(fn_huff, M, hc, dc, sc, n);
+    else if (n == 2) HcHuffmanDotsKernel<2><<<blocks, 128, 0, stream>>>(fn_huff, M, hc, dc, sc, n);
+    else if (n == 3) HcHuffmanDotsKernel<3><<<blocks, 128, 0, stream>>>(fn_huff, M, hc, dc, sc, n);
+    else if (n == 4) HcHuffmanDotsKernel<4><<<blocks, 128, 0, stream>>>(fn_huff, M, hc, dc, sc, n);
+    else if (n <= 8) HcHuffmanDotsKernel<8><<<blocks, 128, 0, stream>>>(fn_huff, M, hc, dc, sc, n);
+    else HcHuffmanDotsKernel<16><<<blocks, 128, 0, stream>>>(fn_huff, M, hc, dc, sc, n);
+  }
+}
+
+inline void LaunchHcHuffmanMix(const huff_bf16::Bf16HuffmanDeviceView& up_huff, const float* w1, const float* dots,
+                               int M, const float* ss, const float* H, int R, float* mixed, float* post,
+                               float* inv_buf, float* t_buf, float* g_buf, hipStream_t stream = nullptr) {
+  HcHuffmanPrepMixKernel<<<R, 256, 0, stream>>>(dots, M, ss, R, inv_buf, t_buf, post);
+  huff_bf16::LaunchBf16HuffmanGemv(up_huff, t_buf, kRank, g_buf, kWide, nullptr, R, false, false, kWide, kStreams,
+                                   R > 4, stream);
+  HcHuffmanFinishMixKernel<<<dim3((kHidden + 255) / 256, R), 256, 0, stream>>>(g_buf, inv_buf, w1, H, R, mixed);
+}
+
 #endif  // MODULAR_SKIP_SHARED_GLOBALS
 
 // ---- Gated DeltaNet ------------------------------------------------------------
@@ -294,6 +478,7 @@ struct GdnArgs {
   int commit;             // rows of this forward whose state update is certain
   int pack_rows = 0, pack_off = 0;  // prefill: xh_out in the packed GEMM layout
   const float* ab_delta = nullptr;  // optional [R][96] LoRA delta for in_proj_a (0..47) and in_proj_b (48..95)
+  float* hist_side = nullptr;       // optional [3][kGdnQkvWidth] side buffer for solo span rows 13..15
 };
 
 // Out-projection input index: row-major [R][6144], or (pack_rows > 0) the
@@ -310,26 +495,41 @@ constexpr int kPend = 258;
 // column j = t % 128, rows [64 hf, 64 hf + 64) with hf = t / 128, so the
 // column half stays in 64 registers without spilling.
 __device__ __forceinline__ GdnArgs GdnRowArgs(GdnArgs a, unsigned) { return a; }
-__device__ __forceinline__ GdnArgs GdnRowArgs(PackedStateArgs<GdnArgs, kMaxRows> a, unsigned row) {
+template <size_t N>
+__device__ __forceinline__ GdnArgs GdnRowArgs(PackedStateArgs<GdnArgs, N> a, unsigned row) {
   return a.rows[row];
 }
 
-// The arguments of GdnKernel for the sequences of an engine with a verify span (CRUCIBLE_SPEC_SPAN,
-// runtime/spec_span.h): the same fields, but a.pend holds kPackedRows pending rows per head. A type of its own keeps
-// the names and the code of the default GdnKernel instances (kMaxRows pending rows) those of trunk.
+// The arguments of GdnKernel for a pass that writes or reads more than kMaxRows pending rows (WidePend,
+// gdn_pend.h): the same fields, but rows 8..15 of a.pend are in a second part (SpanPendRow). A type of its
+// own keeps the names and the code of the default GdnKernel instances those of trunk.
 struct GdnSpanArgs { GdnArgs a; };
-struct GdnSpanPackedArgs { PackedStateArgs<GdnArgs, kMaxRows> p; };
+struct GdnSpanPackedArgs { PackedStateArgs<GdnArgs, kMaxStreams> p; };
+// Wrapper arg types for SiLU output gate (Qwen4-27B dense when output_gate_type is "silu").
+// Separate wrapper types keep GdnKernel's default symbols and ISA unchanged for Flash-Next and Qwen4-35B-A3B.
+struct GdnSiluArgs { GdnArgs a; };
+struct GdnSiluPackedArgs { PackedStateArgs<GdnArgs, kMaxStreams> p; };
 __device__ __forceinline__ GdnArgs GdnRowArgs(GdnSpanArgs a, unsigned) { return a.a; }
 __device__ __forceinline__ GdnArgs GdnRowArgs(GdnSpanPackedArgs a, unsigned row) { return a.p.rows[row]; }
+__device__ __forceinline__ GdnArgs GdnRowArgs(GdnSiluArgs a, unsigned) { return a.a; }
+__device__ __forceinline__ GdnArgs GdnRowArgs(GdnSiluPackedArgs a, unsigned row) { return a.p.rows[row]; }
 template <class Args> inline constexpr int kGdnPendRows = kMaxRows;
-template <> inline constexpr int kGdnPendRows<GdnSpanArgs> = kPackedRows;
-template <> inline constexpr int kGdnPendRows<GdnSpanPackedArgs> = kPackedRows;
+template <> inline constexpr int kGdnPendRows<GdnSpanArgs> = 2 * kMaxRows;
+template <> inline constexpr int kGdnPendRows<GdnSpanPackedArgs> = 2 * kMaxRows;
+// The offset of pending row `row` of head `head` in a.pend.
+template <class Args>
+__device__ __forceinline__ size_t GdnPendAt(int head, int row) {
+  if constexpr (kGdnPendRows<Args> == kMaxRows) return ((size_t)head * kMaxRows + row) * kPend;
+  else return SpanPendRow(kGdnHeads, head, row) * kPend;
+}
+template <class Args> inline constexpr bool kGdnSiluGate = false;
+template <> inline constexpr bool kGdnSiluGate<GdnSiluArgs> = true;
+template <> inline constexpr bool kGdnSiluGate<GdnSiluPackedArgs> = true;
 
 template <int CACHE = 0, bool STREAM_STORE = false, class Args = GdnArgs, class StateT = float>
 __global__ void __launch_bounds__(256) GdnKernel(Args args) {
   static_assert(sizeof(StateT) == sizeof(float) || sizeof(StateT) == sizeof(uint16_t));
   constexpr bool kBf16State = sizeof(StateT) == sizeof(uint16_t);
-  constexpr int PEND = kGdnPendRows<Args>;  // pending rows per head in a.pend
   const GdnArgs a = GdnRowArgs(args, blockIdx.y);
   PublishWeights(a.ab);
   __shared__ float qs[128], ks[128], red[8], ob[128], part[2][128];
@@ -373,7 +573,7 @@ __global__ void __launch_bounds__(256) GdnKernel(Args args) {
   // update they computed there, so rollback costs no state traffic and the
   // committed state is bitwise what serial decoding would hold.
   for (int i = 0; i < a.replay; ++i) {
-    const float* pe = a.pend + ((size_t)h * PEND + i) * kPend;
+    const float* pe = a.pend + GdnPendAt<Args>(h, i);
     if (t < 128) ks[t] = pe[t];
     __syncthreads();
     const float decay = pe[256], beta = pe[257], cv = pe[128 + j];
@@ -397,6 +597,11 @@ __global__ void __launch_bounds__(256) GdnKernel(Args args) {
       for (int ii = 0; ii < 64; ii += 4) {
 #pragma unroll
         for (int e = 0; e < 4; ++e) S[ii + e] = RoundBf16Rne(S[ii + e]);
+#if defined(__clang_major__) && __clang_major__ >= 24
+        // Keep RoundBf16Rne live ranges inside each 4-element group so clang 24 does not
+        // interleave them with kq[64] across the replay loop edge (198 -> <=168 VGPRs, 7 -> 9 waves).
+        asm volatile("" : "+v"(S[ii]), "+v"(S[ii + 1]), "+v"(S[ii + 2]), "+v"(S[ii + 3]));
+#endif
         __builtin_amdgcn_sched_barrier(0);
       }
     }
@@ -443,7 +648,7 @@ __global__ void __launch_bounds__(256) GdnKernel(Args args) {
     const float decay = expf(A * softplus);
     const float beta = Sigmoid(pb);
     if (r >= a.commit) {
-      float* pe = a.pend + ((size_t)h * PEND + (r - a.commit)) * kPend;
+      float* pe = a.pend + GdnPendAt<Args>(h, r - a.commit);
       if (t < 128) {
         pe[t] = ks[t];
         pe[128 + t] = cv;
@@ -504,7 +709,12 @@ __global__ void __launch_bounds__(256) GdnKernel(Args args) {
     const float yy = BlockSum<256>(hf ? 0.f : y * y, red);
     if (hf == 0) {
       const float yn = y * rsqrtf(yy / 128.f + kEps) * g;
-      const float o = yn * Sigmoid(a.z[(size_t)r * kGdnValueWidth + h * 128 + j]);
+      float o;
+      if constexpr (kGdnSiluGate<Args>) {
+        o = yn * Silu(a.z[(size_t)r * kGdnValueWidth + h * 128 + j]);
+      } else {
+        o = yn * Sigmoid(a.z[(size_t)r * kGdnValueWidth + h * 128 + j]);
+      }
 #ifdef QWEN4_MODEL_TARGET
       if (!a.suh_out) {
         a.xh_out[(size_t)r * kGdnValueWidth + h * 128 + j] = __float2half(o);
@@ -536,15 +746,20 @@ __global__ void __launch_bounds__(256) GdnKernel(Args args) {
         for (int i = 0; i < 64; i += 4) {
 #pragma unroll
           for (int e = 0; e < 4; ++e) S[i + e] = RoundBf16Rne(S[i + e]);
+#if defined(__clang_major__) && __clang_major__ >= 24
+          asm volatile("" : "+v"(S[i]), "+v"(S[i + 1]), "+v"(S[i + 2]), "+v"(S[i + 3]));
+#endif
           __builtin_amdgcn_sched_barrier(0);
         }
       }
     }
   }
-  // Ring slots of this forward never alias the three slots any block reads.
+  // Ring slots of this forward never alias the three slots any block reads; rows >= 13 write to hist_side when set.
   if (hf == 0) {
     for (int r = 0; r < a.R; ++r) {
-      float* hs = a.hist + (size_t)((a.pos0 + r) & 15) * kGdnQkvWidth;
+      float* hs = (a.hist_side && r >= 13)
+                      ? (a.hist_side + (size_t)(r - 13) * kGdnQkvWidth)
+                      : (a.hist + (size_t)((a.pos0 + r) & 15) * kGdnQkvWidth);
       const float* q = a.qkv + (size_t)r * kGdnQkvWidth;
       hs[chv] = q[chv];
       if (h % kGdnVPerK == 0) {
@@ -562,38 +777,136 @@ __global__ void __launch_bounds__(256) GdnKernel(Args args) {
 // The QSA geometry (heads, dims, RoPE, kSelBlocks) is in geometry.h.
 
 struct QsaCache {
-  __half* k;        // [ctx][2][256]
-  __half* v;        // [ctx][2][256]
-  float* ik_raw;    // [ctx][128], or a retained raw ring
-  QsaPoolElem* ik_pool;  // [ceil(ctx/128)] tiles of 4096 FP32 or BF16 elements (cache_storage.h)
+  __half* k = nullptr;        // [ctx][2][256] (kv_layout==0) or byte buffer [ctx][2][272] (kv_layout==1 or 5)
+  __half* v = nullptr;        // [ctx][2][256] (kv_layout==0), [ctx][2][272] (kv_layout==1), or [ctx][2][160] (kv_layout==5)
+  float* ik_raw = nullptr;    // [ctx][128], or a retained raw ring
+  QsaPoolElem* ik_pool = nullptr;  // [ceil(ctx/128)] tiles of 4096 FP32 or BF16 elements (cache_storage.h)
   int raw_slots = 0;  // zero keeps the full-prefix layout
+  bool pool_bf16 = kQsaPoolBf16;  // runtime pool element format (cache_storage.h)
+  int kv_layout = kQsaKvLayoutFp16;  // 0: fp16 (512/512 B), 1: Q8_0-g32 (272/272 B), 5: Q8_0 K / Q4_1 V (272/160 B)
+  const QsaPagedLayerSegs* paged_segs = nullptr;  // non-null => chunked dynamic paged GPU KV segments
+  const int32_t* page_ids = nullptr;              // device page table [logical_pages], encoded `(seg << 8) | loc`
 };
 
+// Zero-udiv bitshift addressing for chunked dynamic paged QSA KV segments.
 // The unit of a pool load in the score kernels: one FP32 dim, or one word of two BF16 dims (CRUCIBLE_QSA_POOL_BF16).
-// A kernel loads kQsaPoolDimsPerWord dims at a time and keeps the serial dimension-order FMA chain of each dot.
-using QsaPoolWord = std::conditional_t<kQsaPoolBf16, uint32_t, float>;
-// The element types differ per layout, so each helper has one body per build (#if, not if constexpr).
-#if CRUCIBLE_QSA_POOL_BF16
-// The word that holds dim d (a multiple of kQsaPoolDimsPerWord) of block b.
-__device__ __forceinline__ QsaPoolWord QsaPoolLoadWord(const QsaPoolElem* pool, int b, int d) {
-  return reinterpret_cast<const uint32_t*>(pool)[QsaPoolWordOffset(b, d)];
+// Parameterized on PoolBf16 so host launch sites dispatch FP32 vs BF16 once per kernel with zero hot-loop branch.
+template <bool PoolBf16>
+using QsaPoolWordOf = std::conditional_t<PoolBf16, uint32_t, float>;
+using QsaPoolWord = QsaPoolWordOf<kQsaPoolBf16>;
+
+template <bool PoolBf16>
+__device__ __forceinline__ QsaPoolWordOf<PoolBf16> QsaPoolLoadWordOf(const void* pool, int b, int d) {
+  if constexpr (PoolBf16) {
+    return reinterpret_cast<const uint32_t*>(pool)[QsaPoolWordOffsetOf<true>(b, d)];
+  } else {
+    return reinterpret_cast<const float*>(pool)[QsaPoolOffsetOf<false>(b, d)];
+  }
 }
-// A word from a raw 32-bit buffer load.
-__device__ __forceinline__ QsaPoolWord QsaPoolWordFromBits(uint32_t bits) { return bits; }
-// Dim e (below kQsaPoolDimsPerWord) of a word, as FP32: exact for both layouts.
-__device__ __forceinline__ float QsaPoolWordDim(QsaPoolWord w, int e) { return Bf16ToFloat(uint16_t(e ? w >> 16 : w)); }
-// The pool kernels' store of dim d of block b: BF16 rounds to nearest even.
+template <bool PoolBf16>
+__device__ __forceinline__ QsaPoolWordOf<PoolBf16> QsaPoolWordFromBitsOf(uint32_t bits) {
+  if constexpr (PoolBf16) return bits;
+  else return __uint_as_float(bits);
+}
+template <bool PoolBf16>
+__device__ __forceinline__ float QsaPoolWordDimOf(QsaPoolWordOf<PoolBf16> w, int e) {
+  if constexpr (PoolBf16) return Bf16ToFloat(uint16_t(e ? w >> 16 : w));
+  else return w;
+}
+template <bool PoolBf16>
+__device__ __forceinline__ void QsaPoolStoreOf(void* pool, int b, int d, float x) {
+  if constexpr (PoolBf16) {
+    reinterpret_cast<QsaPoolBf16*>(pool)[QsaPoolOffsetOf<true>(b, d)].bits = FloatToBf16Rne(x);
+  } else {
+    reinterpret_cast<float*>(pool)[QsaPoolOffsetOf<false>(b, d)] = x;
+  }
+}
+
+__device__ __forceinline__ QsaPoolWord QsaPoolLoadWord(const QsaPoolElem* pool, int b, int d) {
+  return QsaPoolLoadWordOf<kQsaPoolBf16>(pool, b, d);
+}
+__device__ __forceinline__ QsaPoolWord QsaPoolWordFromBits(uint32_t bits) {
+  return QsaPoolWordFromBitsOf<kQsaPoolBf16>(bits);
+}
+__device__ __forceinline__ float QsaPoolWordDim(QsaPoolWord w, int e) {
+  return QsaPoolWordDimOf<kQsaPoolBf16>(w, e);
+}
 __device__ __forceinline__ void QsaPoolStore(QsaPoolElem* pool, int b, int d, float x) {
-  pool[QsaPoolOffset(b, d)].bits = FloatToBf16Rne(x);
+  QsaPoolStoreOf<kQsaPoolBf16>(pool, b, d, x);
 }
-#else
-__device__ __forceinline__ QsaPoolWord QsaPoolLoadWord(const QsaPoolElem* pool, int b, int d) {
-  return pool[QsaPoolOffset(b, d)];
+template <int IdxDim, bool PoolBf16 = kQsaPoolBf16>
+__device__ __forceinline__ QsaPoolWordOf<PoolBf16> QsaPoolLoadWordDim(const QsaPoolElem* pool, int b, int d) {
+  if constexpr (PoolBf16) {
+    return reinterpret_cast<const uint32_t*>(pool)[QsaPoolWordOffsetDimOf<true, IdxDim>(b, d)];
+  } else {
+    return reinterpret_cast<const float*>(pool)[QsaPoolOffsetDimOf<false, IdxDim>(b, d)];
+  }
 }
-__device__ __forceinline__ QsaPoolWord QsaPoolWordFromBits(uint32_t bits) { return __uint_as_float(bits); }
-__device__ __forceinline__ float QsaPoolWordDim(QsaPoolWord w, int) { return w; }
-__device__ __forceinline__ void QsaPoolStore(QsaPoolElem* pool, int b, int d, float x) { pool[QsaPoolOffset(b, d)] = x; }
-#endif
+template <int IdxDim, bool PoolBf16 = kQsaPoolBf16>
+__device__ __forceinline__ void QsaPoolStoreDim(QsaPoolElem* pool, int b, int d, float x) {
+  if constexpr (PoolBf16) {
+    reinterpret_cast<QsaPoolBf16*>(pool)[QsaPoolOffsetDimOf<true, IdxDim>(b, d)].bits = FloatToBf16Rne(x);
+  } else {
+    reinterpret_cast<float*>(pool)[QsaPoolOffsetDimOf<false, IdxDim>(b, d)] = x;
+  }
+}
+
+// Unified dynamic paged QSA KV + indexer pool addressing helpers (zero udiv: pure bitshifts).
+template <size_t PosBytes>
+__device__ __forceinline__ uint8_t* QsaCacheKPosPtr(const QsaCache& c, int pos) {
+  if (!c.page_ids) return reinterpret_cast<uint8_t*>(c.k) + size_t(pos) * PosBytes;
+  const uint32_t pid = static_cast<uint32_t>(c.page_ids[pos >> 6]);
+  return c.paged_segs->k[pid >> kQsaSegShift] + (size_t(pid & kQsaSegMask) * 64 + size_t(pos & 63)) * PosBytes;
+}
+template <size_t PosBytes>
+__device__ __forceinline__ uint8_t* QsaCacheVPosPtr(const QsaCache& c, int pos) {
+  if (!c.page_ids) return reinterpret_cast<uint8_t*>(c.v) + size_t(pos) * PosBytes;
+  const uint32_t pid = static_cast<uint32_t>(c.page_ids[pos >> 6]);
+  return c.paged_segs->v[pid >> kQsaSegShift] + (size_t(pid & kQsaSegMask) * 64 + size_t(pos & 63)) * PosBytes;
+}
+__device__ __forceinline__ __half* QsaCacheKHalfPosPtr(const QsaCache& c, int pos) {
+  return reinterpret_cast<__half*>(QsaCacheKPosPtr<size_t(kKvHeads) * size_t(kHeadDim) * sizeof(__half)>(c, pos));
+}
+__device__ __forceinline__ __half* QsaCacheVHalfPosPtr(const QsaCache& c, int pos) {
+  return reinterpret_cast<__half*>(QsaCacheVPosPtr<size_t(kKvHeads) * size_t(kHeadDim) * sizeof(__half)>(c, pos));
+}
+template <bool PoolBf16, int IdxDim = kIdxDim>
+__device__ __forceinline__ uint8_t* QsaPoolPageBaseOf(const QsaCache& c, int b) {
+  const uint32_t pid = static_cast<uint32_t>(c.page_ids[b >> 4]);
+  constexpr size_t kPageBytes = size_t(16) * size_t(IdxDim) * (PoolBf16 ? 2u : 4u);
+  return c.paged_segs->pool[pid >> kQsaSegShift] + size_t(pid & kQsaSegMask) * kPageBytes;
+}
+template <bool PoolBf16, int IdxDim = kIdxDim>
+__device__ __forceinline__ QsaPoolWordOf<PoolBf16> QsaPoolLoadPagedWordOf(const uint8_t* page_base, int b_local, int d) {
+  if constexpr (PoolBf16) {
+    return reinterpret_cast<const uint32_t*>(page_base)[(d >> 1) * 16 + b_local];
+  } else {
+    return reinterpret_cast<const float*>(page_base)[d * 16 + b_local];
+  }
+}
+template <bool PoolBf16, int IdxDim = kIdxDim>
+__device__ __forceinline__ QsaPoolWordOf<PoolBf16> QsaCachePoolLoadWordOf(const QsaCache& c, int b, int d) {
+  if (!c.page_ids) {
+    if constexpr (IdxDim == kIdxDim) return QsaPoolLoadWordOf<PoolBf16>(c.ik_pool, b, d);
+    else return QsaPoolLoadWordDim<IdxDim, PoolBf16>(c.ik_pool, b, d);
+  }
+  return QsaPoolLoadPagedWordOf<PoolBf16, IdxDim>(QsaPoolPageBaseOf<PoolBf16, IdxDim>(c, b), b & 15, d);
+}
+template <bool PoolBf16, int IdxDim = kIdxDim>
+__device__ __forceinline__ void QsaCachePoolStoreOf(const QsaCache& c, int b, int d, float x) {
+  if (!c.page_ids) {
+    if constexpr (IdxDim == kIdxDim) QsaPoolStoreOf<PoolBf16>(c.ik_pool, b, d, x);
+    else QsaPoolStoreDim<IdxDim, PoolBf16>(c.ik_pool, b, d, x);
+    return;
+  }
+  uint8_t* page_base = QsaPoolPageBaseOf<PoolBf16, IdxDim>(c, b);
+  const int bl = b & 15;
+  if constexpr (PoolBf16) {
+    reinterpret_cast<QsaPoolBf16*>(page_base)[(d >> 1) * 32 + bl * 2 + (d & 1)].bits = FloatToBf16Rne(x);
+  } else {
+    reinterpret_cast<float*>(page_base)[d * 16 + bl] = x;
+  }
+}
 
 struct QsaArgs {
   float* q;          // [R][24][512] q_proj output: per head [q 256 | gate 256]; q normed in place
@@ -625,9 +938,11 @@ struct QsaArgs {
 // each block reads only its span's arguments, so the arithmetic equals one launch per span. base is the span's
 // first row in the pass, for scratch laid out by row. Blocks past a span's rows exit at once.
 struct PackedQsaArgs {
-  QsaArgs rows[kMaxRows]{};
-  int base[kMaxRows]{};
+  QsaArgs rows[kMaxStreams]{};
+  int base[kMaxStreams]{};
 };
+static_assert(sizeof(PackedStateArgs<GdnArgs, kMaxStreams>) <= 4096, "packed GDN kernarg must stay within 4 KB");
+static_assert(sizeof(PackedQsaArgs) <= 4096, "packed QSA kernarg must stay within 4 KB");
 template <class Args> inline constexpr bool kPackedQsa = false;
 template <> inline constexpr bool kPackedQsa<PackedQsaArgs> = true;
 __device__ __forceinline__ QsaArgs QsaSpanArgs(const QsaArgs& a, unsigned) { return a; }
@@ -728,21 +1043,144 @@ __device__ __forceinline__ void CNormLds(float* x, int n, const float* w1, float
 }
 
 __device__ __forceinline__ float QsaRawValue(const QsaArgs& a, int position, int dimension);
-template <int R>
+template <int R, bool PoolBf16 = kQsaPoolBf16>
 __device__ __forceinline__ void QsaPoolTail(const QsaArgs& a, float own, float* x, float* red);
 
-// Blocks (unit, r): units 0..23 query heads, 24..25 key heads, 26..27 value
-// heads, 28..31 indexer query heads, 32 indexer raw key. U0 = 24 runs the
-// cache units only (grid x 9), for the prefill query kernel.
+__device__ __forceinline__ float QsaWaveMaxAbs(float v) {
+  float m = fabsf(v);
+  m = fmaxf(m, __shfl_xor(m, 16));
+  m = fmaxf(m, __shfl_xor(m, 8));
+  m = fmaxf(m, __shfl_xor(m, 4));
+  m = fmaxf(m, __shfl_xor(m, 2));
+  m = fmaxf(m, __shfl_xor(m, 1));
+  return m;
+}
+
+using QsaHalf2 = _Float16 __attribute__((ext_vector_type(2)));
+
+// Flipping each sign bit maps [-128,127] to [0,255]. Inserting those bytes
+// under 0x64 produces halves in [1024,1279] with unit spacing. The packed
+// subtraction is exact, including 0, before the one rounding by the scale.
+struct QsaQ8Bytes {
+  QsaHalf2 lo, hi;
+  __device__ __forceinline__ explicit QsaQ8Bytes(uint32_t word) {
+    const uint32_t u = word ^ 0x80808080u;
+    const QsaHalf2 bias = {1152, 1152};
+    lo = __builtin_bit_cast(QsaHalf2, __builtin_amdgcn_perm(0x64646464u, u, 0x04010400u)) - bias;
+    hi = __builtin_bit_cast(QsaHalf2, __builtin_amdgcn_perm(0x64646464u, u, 0x04030402u)) - bias;
+  }
+};
+
+__device__ __forceinline__ uint2 QsaQ8Unpack4(uint32_t word, QsaHalf2 scale) {
+  const QsaQ8Bytes q(word);
+  return {__builtin_bit_cast(uint32_t, q.lo * scale), __builtin_bit_cast(uint32_t, q.hi * scale)};
+}
+
+__device__ __forceinline__ uint2 QsaQ8Unpack4(uint32_t word, _Float16 scale) {
+  return QsaQ8Unpack4(word, QsaHalf2{scale, scale});
+}
+
+// Unpacks 8 unsigned 4-bit Q4_1 codes from one uint32_t (even channel in bits 0..3, odd in bits 4..7)
+// into 8 contiguous _Float16 values [0..7] via packed half fma(q, scale, minv) (single FP16 rounding).
+__device__ __forceinline__ uint4 QsaQ4_1Unpack8(uint32_t word, QsaHalf2 scale, QsaHalf2 minv) {
+  const QsaHalf2 bias = {1024, 1024};
+  const uint32_t ue = word & 0x0f0f0f0fu;
+  const uint32_t uo = (word >> 4) & 0x0f0f0f0fu;
+  const QsaHalf2 e02 = (__builtin_bit_cast(QsaHalf2, __builtin_amdgcn_perm(0x64646464u, ue, 0x04010400u)) - bias) * scale + minv;
+  const QsaHalf2 e46 = (__builtin_bit_cast(QsaHalf2, __builtin_amdgcn_perm(0x64646464u, ue, 0x04030402u)) - bias) * scale + minv;
+  const QsaHalf2 o13 = (__builtin_bit_cast(QsaHalf2, __builtin_amdgcn_perm(0x64646464u, uo, 0x04010400u)) - bias) * scale + minv;
+  const QsaHalf2 o57 = (__builtin_bit_cast(QsaHalf2, __builtin_amdgcn_perm(0x64646464u, uo, 0x04030402u)) - bias) * scale + minv;
+  const QsaHalf2 p01 = {e02[0], o13[0]}, p23 = {e02[1], o13[1]};
+  const QsaHalf2 p45 = {e46[0], o57[0]}, p67 = {e46[1], o57[1]};
+  return {__builtin_bit_cast(uint32_t, p01), __builtin_bit_cast(uint32_t, p23),
+          __builtin_bit_cast(uint32_t, p45), __builtin_bit_cast(uint32_t, p67)};
+}
+
+__device__ __forceinline__ uint4 QsaQ4_1Unpack8(uint32_t word, _Float16 scale, _Float16 minv) {
+  return QsaQ4_1Unpack8(word, QsaHalf2{scale, scale}, QsaHalf2{minv, minv});
+}
+
+__device__ __forceinline__ float QsaWaveMin(float v) {
+#pragma unroll
+  for (int m = 16; m > 0; m >>= 1) v = fminf(v, __shfl_xor(v, m));
+  return v;
+}
+
+__device__ __forceinline__ float QsaWaveMax(float v) {
+#pragma unroll
+  for (int m = 16; m > 0; m >>= 1) v = fmaxf(v, __shfl_xor(v, m));
+  return v;
+}
+
+// Inline affine Q4_1-g32 head write (160 B/head: uint8_t[128] nibbles, __half[8] scales at 128, __half[8] mins at 144).
+// Even channel j in bits 0..3, odd j+1 in bits 4..7. Wave32 == 32-element group (0 LDS, 0 barriers).
+__device__ __forceinline__ void QsaStoreQ4_1HeadPtr(uint8_t* dst, int j, float val) {
+  // fminf/fmaxf drop NaN when paired with a finite lane; propagate any partial-wave NaN into scale_h and min_h.
+  const bool any_nan = __any(isnan(val)) != 0;
+  const float vmin = any_nan ? NAN : QsaWaveMin(val);
+  const float vmax = any_nan ? NAN : QsaWaveMax(val);
+  const __half min_h = __float2half(vmin);
+  const __half scale_h = __float2half((vmax - vmin) * (1.f / 15.f));
+  const float mf = __half2float(min_h);
+  const float df = __half2float(scale_h);
+  const float inv = (!any_nan && df > 0.f) ? (1.f / df) : 0.f;
+  const unsigned q = any_nan
+                         ? 0u
+                         : static_cast<unsigned>(static_cast<int>(fminf(fmaxf(rintf((val - mf) * inv), 0.f), 15.f)));
+  const unsigned peer = __shfl_xor(q, 1);
+  if ((j & 1) == 0) {
+    dst[j >> 1] = static_cast<uint8_t>((q & 15u) | ((peer & 15u) << 4));
+  }
+  if ((j & 31) == 0) {
+    reinterpret_cast<__half*>(dst + kQsaQ4_1ScaleOffset)[j >> 5] = scale_h;
+    reinterpret_cast<__half*>(dst + kQsaQ4_1MinOffset)[j >> 5] = min_h;
+  }
+}
+__device__ __forceinline__ void QsaStoreQ4_1Head(__half* cache_base, int p, int g, int j, float val) {
+  uint8_t* dst = reinterpret_cast<uint8_t*>(cache_base) + ((size_t)p * kKvHeads + g) * kQsaQ4_1HeadBytes;
+  QsaStoreQ4_1HeadPtr(dst, j, val);
+}
+
+// Inline Q8_0-g32 head write (272 B/head: int8_t[256] followed by __half[8] scales).
+// Wave32 == 32-element group on gfx1151, so per-group absmax uses 5 wave shuffles (0 LDS, 0 barriers).
+__device__ __forceinline__ void QsaStoreQ8HeadPtr(uint8_t* dst, int j, float val) {
+  const bool any_nan = __any(isnan(val)) != 0;
+  const float amax = any_nan ? NAN : QsaWaveMaxAbs(val);
+  const __half scale_h = __float2half(amax * (1.f / 127.f));
+  const float scale = __half2float(scale_h);
+  const float inv = (!any_nan && scale > 0.f) ? (1.f / scale) : 0.f;
+  const float qf = any_nan ? 0.f : fminf(fmaxf(rintf(val * inv), -127.f), 127.f);
+  reinterpret_cast<int8_t*>(dst)[j] = static_cast<int8_t>(static_cast<int>(qf));
+  if ((j & 31) == 0) {
+    reinterpret_cast<__half*>(dst + kHeadDim)[j >> 5] = scale_h;
+  }
+}
+__device__ __forceinline__ void QsaStoreQ8Head(__half* cache_base, int p, int g, int j, float val) {
+  uint8_t* dst = reinterpret_cast<uint8_t*>(cache_base) + ((size_t)p * kKvHeads + g) * kQsaQ8HeadBytes;
+  QsaStoreQ8HeadPtr(dst, j, val);
+}
+
+// Blocks (unit, r): units 0..kQHeads-1 query heads, next kKvHeads key heads, next kKvHeads value
+// heads, next kIdxHeads indexer query heads, last unit indexer raw key. U0 = kQHeads runs the
+// cache units only, for the prefill query kernel.
+// KvOnly = true (with U0 = kQHeads) runs only K, V, and raw IK units (skipping Q and IQ).
 // Tail (R = 1 decode): unit 32 also runs QsaPoolKernel and,
 // at short context, QsaTopKernel's result, so neither is launched.
-template <class Args = QsaArgs, int U0 = 0, bool Tail = false, bool PUBLISH = true>
+template <class Args = QsaArgs, int U0 = 0, bool Tail = false, bool PUBLISH = true, bool PoolBf16 = kQsaPoolBf16,
+          bool KvOnly = false, int KvLayout = kQsaKvLayoutFp16>
 __global__ void __launch_bounds__(256) QsaPrepKernel(Args args) {
+  static_assert(!(Tail && KvOnly), "KvOnly prefill cache does not use decode tail pooling");
+  static_assert(KvLayout == kQsaKvLayoutFp16 || KvLayout == kQsaKvLayoutQ8 || KvLayout == kQsaKvLayoutQ8Q4_1,
+                "unsupported QSA KV layout");
   const QsaArgs a = QsaSpanArgs(args, blockIdx.z);
   if constexpr (kPackedQsa<Args>) if ((int)blockIdx.y >= a.R) return;
   if constexpr (PUBLISH) PublishWeights(a.q_norm1);
   __shared__ float x[256], red[8];
-  const int u = blockIdx.x + U0, r = blockIdx.y, j = threadIdx.x, p = a.pos0 + r;
+  int u = blockIdx.x + U0;
+  if constexpr (KvOnly) {
+    if (u >= kQHeads + 2 * kKvHeads) u += kIdxHeads;
+  }
+  const int r = blockIdx.y, j = threadIdx.x, p = a.pos0 + r;
   if (u < kQHeads) {
     float* q = a.q + ((size_t)r * kQHeads + u) * 512;
     x[j] = q[j];
@@ -756,11 +1194,21 @@ __global__ void __launch_bounds__(256) QsaPrepKernel(Args args) {
     __syncthreads();
     CNormLds(x, 256, a.k_norm1, red);
     RopeAt(x, a.rope, a.mrope, p);
-    a.c.k[((size_t)p * kKvHeads + g) * kHeadDim + j] = __float2half(x[j]);
+    if constexpr (KvLayout == kQsaKvLayoutQ8 || KvLayout == kQsaKvLayoutQ8Q4_1) {
+      QsaStoreQ8HeadPtr(QsaCacheKPosPtr<kQsaQ8PosBytes>(a.c, p) + size_t(g) * kQsaQ8HeadBytes, j, x[j]);
+    } else {
+      QsaCacheKHalfPosPtr(a.c, p)[g * kHeadDim + j] = __float2half(x[j]);
+    }
   } else if (u < kQHeads + 2 * kKvHeads) {
     const int g = u - (kQHeads + kKvHeads);
-    a.c.v[((size_t)p * kKvHeads + g) * kHeadDim + j] =
-        __float2half(a.v[(size_t)r * kQsaKvWidth + g * kHeadDim + j]);
+    const float val = a.v[(size_t)r * kQsaKvWidth + g * kHeadDim + j];
+    if constexpr (KvLayout == kQsaKvLayoutQ8Q4_1) {
+      QsaStoreQ4_1HeadPtr(QsaCacheVPosPtr<kQsaQ4_1PosBytes>(a.c, p) + size_t(g) * kQsaQ4_1HeadBytes, j, val);
+    } else if constexpr (KvLayout == kQsaKvLayoutQ8) {
+      QsaStoreQ8HeadPtr(QsaCacheVPosPtr<kQsaQ8PosBytes>(a.c, p) + size_t(g) * kQsaQ8HeadBytes, j, val);
+    } else {
+      QsaCacheVHalfPosPtr(a.c, p)[g * kHeadDim + j] = __float2half(val);
+    }
   } else if (u < kQHeads + 2 * kKvHeads + kIdxHeads) {
     float* iq = a.idx + (size_t)r * kQsaIdxWidth + (u - (kQHeads + 2 * kKvHeads)) * kIdxDim;
     if (j < kIdxDim) x[j] = iq[j];
@@ -772,7 +1220,7 @@ __global__ void __launch_bounds__(256) QsaPrepKernel(Args args) {
     // QsaRawUsesChunk is false at R = 1 (kQsaRawDecodeRows), so the raw key always goes to the cache.
     const float own = j < kIdxDim ? a.idx[kIdxHeads * kIdxDim + j] : 0.f;
     if (j < kIdxDim) a.c.ik_raw[QsaRawOffset(a.c.raw_slots, p, j)] = own;
-    QsaPoolTail<1>(a, own, x, red);
+    QsaPoolTail<1, PoolBf16>(a, own, x, red);
   } else if (j < kIdxDim && !QsaRawUsesChunk(a.c.raw_slots, a.R)) {
     a.c.ik_raw[QsaRawOffset(a.c.raw_slots, p, j)] = a.idx[(size_t)r * kQsaIdxWidth + kIdxHeads * kIdxDim + j];
   }
@@ -787,6 +1235,7 @@ __device__ __forceinline__ float QsaRawValue(const QsaArgs& a, int position, int
 // Bulk preparation must not overwrite the old tail before every pool reads it.
 #if defined(MODULAR_BUILD) && !defined(MODULAR_QSA_TU)
 void LaunchQsaRetainRaw(const QsaArgs& a, hipStream_t stream = nullptr);
+void LaunchQsaRetainRawSpan(const QsaArgs& a, float* raw_side, hipStream_t stream = nullptr);
 #else
 __global__ void QsaRetainRawKernel(QsaArgs a) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -796,6 +1245,14 @@ __global__ void QsaRetainRawKernel(QsaArgs a) {
   a.c.ik_raw[QsaRawOffset(a.c.raw_slots, a.pos0 + row, dimension)] =
       a.idx[(size_t)row * kQsaIdxWidth + 512 + dimension];
 }
+__global__ void QsaRetainRawSpanKernel(QsaArgs a, float* raw_side) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= a.R * kIdxDim) return;
+  const int row = i / kIdxDim, dimension = i % kIdxDim;
+  const float val = a.idx[(size_t)row * kQsaIdxWidth + 512 + dimension];
+  if (row >= 13) raw_side[(size_t)(row - 13) * kIdxDim + dimension] = val;
+  else a.c.ik_raw[QsaRawOffset(a.c.raw_slots, a.pos0 + row, dimension)] = val;
+}
 #ifndef MODULAR_BUILD
 inline
 #endif
@@ -803,10 +1260,17 @@ void LaunchQsaRetainRaw(const QsaArgs& a, hipStream_t stream = nullptr) {
   if (QsaRawUsesChunk(a.c.raw_slots, a.R))
     QsaRetainRawKernel<<<(a.c.raw_slots * kIdxDim + 255) / 256, 256, 0, stream>>>(a);
 }
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchQsaRetainRawSpan(const QsaArgs& a, float* raw_side, hipStream_t stream = nullptr) {
+  if (QsaRawUsesChunk(a.c.raw_slots, a.R))
+    QsaRetainRawSpanKernel<<<(a.R * kIdxDim + 255) / 256, 256, 0, stream>>>(a, raw_side);
+}
 #endif
 
 // Pools every 4-token block completed by this forward's rows. One block.
-template <class Args = QsaArgs>
+template <class Args = QsaArgs, bool PoolBf16 = kQsaPoolBf16>
 __global__ void __launch_bounds__(256) QsaPoolKernel(Args args) {
   const QsaArgs a = QsaSpanArgs(args, blockIdx.z);
   __shared__ float x[256], red[8];
@@ -824,7 +1288,7 @@ __global__ void __launch_bounds__(256) QsaPoolKernel(Args args) {
     __syncthreads();
     CNormLds(x, kIdxDim, a.ik_norm1, red);
     RopeAt(x, a.rope, a.mrope, blk * 4);
-    if (j < kIdxDim) QsaPoolStore(a.c.ik_pool, blk, j, x[j]);
+    if (j < kIdxDim) QsaCachePoolStoreOf<PoolBf16>(a.c, blk, j, x[j]);
     __syncthreads();
   }
 }
@@ -832,7 +1296,7 @@ __global__ void __launch_bounds__(256) QsaPoolKernel(Args args) {
 // QsaPoolKernel's row and QsaTopKernel's short-context result for a one-row
 // forward, in Prep's unit-32 block. own: this thread's raw key value at pos0,
 // which the pool reads from the cache in QsaPoolKernel (the same float).
-template <int R>
+template <int R, bool PoolBf16>
 __device__ __forceinline__ void QsaPoolTail(const QsaArgs& a, float own, float* x, float* red) {
   static_assert(R == 1, "rows of other blocks are not visible here");
   const int j = threadIdx.x, p = a.pos0;
@@ -850,7 +1314,7 @@ __device__ __forceinline__ void QsaPoolTail(const QsaArgs& a, float own, float* 
   __syncthreads();
   CNormLds(x, kIdxDim, a.ik_norm1, red);
   RopeAt(x, a.rope, a.mrope, blk * 4);
-  if (j < kIdxDim) QsaPoolStore(a.c.ik_pool, blk, j, x[j]);
+  if (j < kIdxDim) QsaCachePoolStoreOf<PoolBf16>(a.c, blk, j, x[j]);
 }
 
 // ---- MoE ------------------------------------------------------------------------
@@ -931,6 +1395,47 @@ __global__ void __launch_bounds__(kExperts) MoeRouteKernel(const float* __restri
     wts[r * kSlots + e] = __expf(sl[e] - sl[0]) / sum;
   }
   if (e == 0) wts[r * kSlots + kTopK] = Sigmoid(lg[kExperts]);
+}
+
+// Runtime top_k + Eq. 4 per-token alpha_norm router (CRUCIBLE_MOE_TOP_K, CRUCIBLE_MOE_ALPHA_NORM).
+// Preserves exact (logit desc, expert_id asc) tie-breaking. When alpha_norm != 0, sums exp(sl[k] - sl[0])
+// over the trained top-kTopK experts (Z_k) while emitting top_k experts weighted by exp(sl[e] - sl[0]) / Z_k.
+__global__ void __launch_bounds__(kExperts) MoeRouteDynKernel(const float* __restrict__ logits,
+                                                              int* __restrict__ sel,
+                                                              float* __restrict__ wts,
+                                                              int top_k, int alpha_norm) {
+  __shared__ float lv[kExperts];
+  __shared__ float sl[kMaxRuntimeMoeTopK];
+  const int r = blockIdx.x, e = threadIdx.x;
+  const int denom_k = alpha_norm ? kTopK : top_k;
+  const int need_k = top_k > denom_k ? top_k : denom_k;
+  if (top_k < 1 || need_k > kMaxRuntimeMoeTopK || need_k > kExperts) __builtin_trap();
+  const float* lg = logits + (size_t)r * (kExperts + 1);
+  const float v = lg[e];
+#if CRUCIBLE_DEBUG_NONFINITE & 1
+  if (NanOrPosInf(v)) FlagNonfinite(kNfDecodeRoute);
+#endif
+  if (e < need_k) sl[e] = 0.f;
+  if (e < top_k) sel[(size_t)r * top_k + e] = 0;
+  lv[e] = v;
+  __syncthreads();
+  int rank = 0;
+  for (int i = 0; i < kExperts; ++i) {
+    const float o = lv[i];
+    rank += (o > v) || (o == v && i < e);
+  }
+  if (rank < need_k) {
+    if (rank < top_k) sel[(size_t)r * top_k + rank] = e;
+    sl[rank] = v;
+  }
+  __syncthreads();
+  const int slots = top_k + 1;
+  if (e < top_k) {
+    float sum = 0.f;
+    for (int k = 0; k < denom_k; ++k) sum += __expf(sl[k] - sl[0]);
+    wts[(size_t)r * slots + e] = __expf(sl[e] - sl[0]) / sum;
+  }
+  if (e == 0) wts[(size_t)r * slots + top_k] = Sigmoid(lg[kExperts]);
 }
 
 // ---- PLE (layer 1) ------------------------------------------------------------
@@ -1097,13 +1602,27 @@ __global__ void __launch_bounds__(256) PleSideCommitKernel(float* ring, const fl
   if (i < kWide) ring[(size_t)((pos0 + kMaxRows + j) & 15) * kWide + i] = side[(size_t)j * kWide + i];
 }
 
+// Copies side rows [0, count) of a verify span that started at pos0 into the 16-slot GDN qkv ring (rows 13..).
+__global__ void __launch_bounds__(256) GdnHistSideCommitKernel(float* hist, const float* side, int pos0) {
+  const int i = blockIdx.x * 256 + threadIdx.x, j = blockIdx.y;
+  if (i < kGdnQkvWidth) hist[(size_t)((pos0 + 13 + j) & 15) * kGdnQkvWidth + i] = side[(size_t)j * kGdnQkvWidth + i];
+}
+
+// Copies side rows [0, count) of a verify span that started at pos0 into the 16-slot QSA raw-key ring (rows 13..).
+__global__ void __launch_bounds__(256) QsaRawSideCommitKernel(float* ik_raw, int raw_slots, const float* side, int pos0) {
+  const int i = threadIdx.x, j = blockIdx.y;
+  if (i < kIdxDim)
+    ik_raw[QsaRawOffset(raw_slots, pos0 + 13 + j, i)] = side[(size_t)j * kIdxDim + i];
+}
+
 // ---- MTP input fusion ------------------------------------------------------------
 
 // E = CN(embed[tok], 1 + w_e) over 2560 and N = CN(stack, 1 + w_h) over all
 // 10240 features (one full-width norm, not grouped). One block per row.
+template <class Stack>
 __global__ void __launch_bounds__(1024) MtpPrepKernel(const uint16_t* __restrict__ embed,
                                                       const int* __restrict__ tok,
-                                                      const float* __restrict__ stack,
+                                                      Stack stack,
                                                       const float* __restrict__ ne1,
                                                       const float* __restrict__ nh1,
                                                       float* __restrict__ E,
@@ -1116,7 +1635,9 @@ __global__ void __launch_bounds__(1024) MtpPrepKernel(const uint16_t* __restrict
     const float v = Bf16(er[d]);
     se += v * v;
   }
-  const float* hr = stack + (size_t)r * kWide;
+  const float* hr;
+  if constexpr (std::is_pointer_v<Stack>) hr = stack + (size_t)r * kWide;
+  else hr = stack.rows[r];
   for (int c = t; c < kWide; c += 1024) sh += hr[c] * hr[c];
   se = BlockSum<1024>(se, red);
   sh = BlockSum<1024>(sh, red);
@@ -1159,6 +1680,12 @@ __global__ void MtpFuseStrideKernel(const float* __restrict__ hp, const float* _
   H[(size_t)r * ldh + c] = hp[(size_t)r * kWide + c] + ep[(size_t)r * kHidden + c % kHidden];
 }
 
+__global__ void MtpFuseStrideFp16Kernel(const float* __restrict__ hp, const float* __restrict__ ep,
+                                        uint16_t* __restrict__ H, int ldh) {
+  const int r = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
+  H[(size_t)r * ldh + c] = Fp16FromFloat(hp[(size_t)r * kWide + c] + ep[(size_t)r * kHidden + c % kHidden]);
+}
+
 // H[r][s][d] = fc_hidden(N[s])[d] + fc_embedding(E)[d].
 __global__ void MtpFuseKernel(const float* __restrict__ hp, const float* __restrict__ ep,
                               float* __restrict__ H) {
@@ -1166,56 +1693,6 @@ __global__ void MtpFuseKernel(const float* __restrict__ hp, const float* __restr
   H[(size_t)r * kWide + c] = hp[(size_t)r * kWide + c] + ep[(size_t)r * kHidden + c % kHidden];
 }
 
-// ---- sampling --------------------------------------------------------------------
-
-// The greedy head's ID for a row with a NaN or +Inf logit. sampling::RequireFiniteHeadIds turns it into an error.
-inline constexpr int kNonfiniteId = -1;
-
-// Writes kNonfiniteId for a row with a NaN or +Inf logit: `>` skips a NaN, so without the flag such
-// a row gave its best finite token, or token 0, with no error. -Inf stays a masked logit, as in sampling.h.
-// The flag does not change b or i0, so a finite row gives the same ID as before.
-__global__ void __launch_bounds__(1024) ArgmaxKernel(const float* __restrict__ logits, int V,
-                                                     int* __restrict__ out) {
-  __shared__ float bv[32];
-  __shared__ int bi[32];
-  const int r = blockIdx.x, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-  const float* lg = logits + (size_t)r * V;
-  float b = -INFINITY;
-  int i0 = 0;
-  bool bad = false;
-  for (int i = threadIdx.x; i < V; i += 1024) {
-    const float x = lg[i];
-    bad |= !(x < INFINITY);  // NaN or +Inf
-    if (x > b) {
-      b = x;
-      i0 = i;
-    }
-  }
-#pragma unroll
-  for (int m = 1; m < 32; m <<= 1) {
-    const float ov = __shfl_xor(b, m);
-    const int oi = __shfl_xor(i0, m);
-    if (ov > b || (ov == b && oi < i0)) {
-      b = ov;
-      i0 = oi;
-    }
-  }
-  if (lane == 0) {
-    bv[w] = b;
-    bi[w] = i0;
-  }
-  const bool row_bad = __syncthreads_or(bad);
-  if (threadIdx.x == 0) {
-    b = bv[0];
-    i0 = bi[0];
-    for (int i = 1; i < 32; ++i)
-      if (bv[i] > b || (bv[i] == b && bi[i] < i0)) {
-        b = bv[i];
-        i0 = bi[i];
-      }
-    out[r] = row_bad ? kNonfiniteId : i0;
-  }
-}
 #endif  // MODULAR_SKIP_SHARED_GLOBALS
 
 }  // namespace crucible

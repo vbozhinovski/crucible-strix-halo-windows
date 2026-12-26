@@ -28,6 +28,7 @@ constexpr int hipMemcpyDeviceToHost = 0, hipMemcpyHostToDevice = 1;
 int hipMemcpy(void* out, const void* in, size_t n, int) { std::memcpy(out, in, n); return 0; }
 int hipStreamSynchronize(int) { return 0; }
 #define HIP_OK(expr) assert((expr) == 0)
+#define HIP_OK_CLEANUP(x) HIP_OK(x)  // the destructor form (engine/gfx1151/common.h)
 #include "../engine/serve/batch_state_disk.h"
 #include "../engine/serve/handover_spill.h"
 #include "../engine/runtime/rope_policy.h"
@@ -785,6 +786,34 @@ void HoldSendsReleasedTailToDisk() {
   tier.Consume(ready);
 }
 
+// A 29,471-token tail on disk exceeds the remaining entry budget. Stage it once,
+// restore its original bytes and release the staging charge without a host insertion.
+void TightDiskResume() {
+  auto options = Options();
+  options.root = Home() / "states-tight-resume";
+  Tier tier(options, false);
+  Cache cache(4096);
+  cache.SetOutside([&] { return tier.Disk().StagedBytes(); });
+  const auto ids = Tokens(1, 29480);
+  const auto key = std::span(ids).first(29471);
+  const auto saved = Make(key, true, 0);
+  const size_t bytes = saved->bytes.size();
+  assert(!cache.CaptureTail(key, Policy(), bytes, UINT64_MAX, [&] { return saved; }));
+  assert(tier.SpillDirect(key, Policy(), false, cache.LastRefusal(), bytes, bytes, UINT64_MAX,
+                          [&] { return saved; }) == "queued");
+  assert(tier.Drain(kDrainS));
+  const auto status = tier.StageWith(Query(ids), 0, [&](const StateMeta& meta) {
+    assert(meta.payload == bytes && cache.MakeRoom(bytes, kStageKeepFree + bytes, {}, {}, kStageKeepFree));
+    return StageAdmit{StageRoom(0, kStageKeepFree + bytes, cache.HostReserve())};
+  });
+  assert(status.state != StageState::None && StageWait(tier, Query(ids), 0).state == StageState::Ready);
+  const auto ready = tier.Take(Query(ids), 0);
+  assert(ready.snapshot && ready.snapshot->bytes == saved->bytes && ready.snapshot->hist == saved->hist);
+  assert(!Capture(cache, ids, 16) && cache.Bytes() == 0);
+  tier.Consume(ready);
+  assert(tier.Disk().StagedBytes() == 0 && Capture(cache, ids, 16));
+}
+
 // Fix 3: an open on a slot sends the slot's old session (2) to disk in two direct
 // spills: its grid frontier (16 tokens; 49,152 in G) and then its turn-1 tail (30 tokens, off the 8-row grid; 50,341
 // in G). The writer writes session 1's tail, and session 1's frontier waits, so the frontier takes the last queue
@@ -978,6 +1007,38 @@ void ForkPointChecks() {
   assert(tier.SpillFork(point, Policy(), false, tail, true, 1, 100, UINT64_MAX, save) == "present" && saves == 1);
 }
 
+// Write completion moves a state from queued_names_/writing_meta_ into index_ on the writer thread.
+// Presence(), Holds(), BestAndPending(), and StageWith() must never report absent/nostate during that transition.
+void HoldsAndStageAcrossWriteCompletion() {
+  auto options = Options();
+  options.root = Home() / "states-transition";
+  Tier tier(options, false);
+  const auto any = [](const StateMeta&) { return true; };
+  for (int i = 0; i < 32; ++i) {
+    const auto prompt = Tokens(90000 + i * 100, 40);
+    const std::span<const int> tail(prompt.data(), 30);
+    const auto snap = Make(tail, true, 0);
+    assert(tier.Disk().Presence(tail, Policy(), false) == -1);
+    assert(tier.Disk().Spill(snap->hist, Policy(), false, false, false, snap, *snap).empty());
+    // Poll atomically until the state reaches disk.
+    for (;;) {
+      const int p = tier.Disk().Presence(tail, Policy(), false);
+      assert(p == 0 || p == 1);
+      assert(tier.Holds(tail, Policy()));
+      const auto [best, pending] = tier.Disk().BestAndPending(prompt, Policy(), false, any, Tier::kPendingSeconds);
+      assert((best && best->key.size() == 30) || (pending && pending->key.size() == 30));
+      const auto st = tier.StageWith(Query(prompt), 0, [](const StateMeta&) {
+        return StageAdmit{0, nullptr, true};  // observe admission without starting a read
+      });
+      assert(st.state == StageState::Reading && (st.reason == "writing" || st.reason == "freeing"));
+      if (p == 1) break;
+    }
+    assert(tier.Disk().Presence(tail, Policy(), false) == 1);
+    assert(tier.Holds(tail, Policy()));
+  }
+  assert(tier.Drain(kDrainS));
+}
+
 int main() {
   ForkPointChecks();
   HandoverDrainBound();
@@ -1073,9 +1134,11 @@ int main() {
   HoldKeepsPromptEntries();
   FloorOrderReadsDiskTier();
   HoldSendsReleasedTailToDisk();
+  TightDiskResume();
   TailTakesPrefixQueuePlace();
   PrefixStaysWithoutRoom();
   YarnStatesStayOffDisk();
+  HoldsAndStageAcrossWriteCompletion();
   fs::remove_all(Home());
   {
     // the disk identity names the MTP slot rows, so a state saved with another MTP bound

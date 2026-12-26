@@ -55,7 +55,27 @@ int main() {
         # kCombBlocks = kHidden / 128; Flash-Next compiles identical constants 5 and 20 with identical MoE ISA).
         # Repinned on purpose by Wht128Dpp in MoeRowsInSlots/MoeFused/MoeRowsCombine (bit-exact wave-uniform
         # DPP Hadamard replacing LDS ds_bpermute; verified 128/128 exact tokens and -0.045 ms/fwd on Qwen4 EXL3).
-        expected="1b29ee4469464f416020228092c115cd28819b953663e0dcde8061ceb962c9d0"
+        # Repinned on purpose by v0.44.9 Qwen4 expert-ordered route compaction (MoeExpertOrder in moe_rows.h;
+        # 1,155/1,155 zero-spill ROCm 10.2 kernels, 100% CRUCIBLE_EXACT=1 raw token-ID parity across 16 streams,
+        # +3.73% C12 and +4.34% C16 on Qwen4 4.08 HQ; Flash-Next MoE kernels unchanged).
+        # Repinned on purpose by Flash-Next expert-ordered route compaction (MoeExpertOrder generalized to
+        # kExperts with 512-int occ in moe_rows.h; 974/974 zero-spill ROCm 10.2 kernels, 11/11 CRUCIBLE_EXACT=1
+        # SHA-256 parity across 16K/C1/C8, packed_moe_map_gpu_test PASS; Qwen4 MoE kernels unchanged).
+        # Repinned on purpose by v0.44.24 runtime MoE top_k override (MoeRowsUniqueDynKernel, MoeRowsInSlotsDynKernel,
+        # MoeRowsCombineDynKernel added for CRUCIBLE_MOE_TOP_K != kTopK; all native kTopK kernels unchanged, 0-ULP
+        # default invariance verified, 0 scratch/VGPR/SGPR spills across Qwen4 and Flash-Next plugins).
+        # Repinned on purpose by v0.44.25 EXL3 format unlocks (MoeFusedKernelWide adds trailing KRDN=KR and KS in 4..8,
+        # MoeAnyBody/MoeAnyBodyChunked guard KS!=KR for K4+K4 MTP0, kWideMoeGroupASize balances Group A/B; ROCm 10.2
+        # isa_diff verifies 26/26 narrow and 46/46 existing wide R1-2 kernels ISA- and resource-identical on both Qwen4
+        # and Flash-Next, with 0 scratch/VGPR/SGPR spills across 1,353 Qwen4 and 1,121 Flash-Next kernels).
+        # Repinned on purpose by v0.46.0 gfx1151 cache-hint refinement (MoeGemvCols and MoeGemvColsChunked route
+        # raw_buffer_load_b32 through DecodeStreamCacheHint(CACHE) so streaming decode loads use aux=6 SLC/DLC bypass;
+        # verified 0-ULP on live gfx1151 silicon and 0 scratch/VGPR/SGPR spills across 1,615 Qwen4 Bookworm ROCm 10.2 kernels).
+        # Repinned on purpose by Issue #356 (explicit IEEE-754 fmaf() in MoeRowsCombineKernel and MoeRowsCombineDynKernel;
+        # ROCm 10.2 tools/isa_diff.py against trunk ee73cf3 confirms MoeRowsCombineKernel<false/true>, all 16/16
+        # MoeFusedKernel K4 instances, and all 72/72 MoeFusedKernelWide R1-2 instances are SAME ISA on both Qwen4 and
+        # Flash-Next, with only MoeRowsCombineDynKernel<false/true> and MoeStageKernel<1,3/4> text changing and 0 spills).
+        expected="650206739e4c87b2ab95f59b2908af582f8e26b6fa6234dda4828d462ff513d7"
         # A LIVE contract, not the bytes of one commit: this pin must change only with an ISA review. It stays a working-tree
         # check on purpose.
         self.assertEqual(hashlib.sha256((ROOT/"engine/layers/moe_rows.h").read_bytes()).hexdigest(),expected,

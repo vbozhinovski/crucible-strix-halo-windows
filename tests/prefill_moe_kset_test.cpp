@@ -57,11 +57,13 @@ int main() {
   assert(!crucible::PrefillMoePairKSet(true,5,5,5,Make(3,5).experts));
   // prefill-moe: every supported MoE width set has a tile kernel set; no KMAX code outside the RM6 sets does.
   for (const auto w : crucible::kSupportedMoeWidths) {
-    assert(crucible::PrefillMoeTileKmax(crucible::PrefillMoeKmax(std::array<int,2>{w.kr,w.ks})));
+    assert(crucible::PrefillMoeTileKmax(crucible::PrefillMoeKmax(std::array<int,3>{w.kr,w.kr_dn,w.ks})));
   }
-  for (const int k : {0,1,2,3,4,9,25,35,55,85}) assert(!crucible::PrefillMoeTileKmax(k));
-  // prefill-rows: the tile path starts at 8,192 launch rows (the 8192+128 default and larger launches).
-  static_assert(!crucible::PrefillMoeTileLaunch(4096) && !crucible::PrefillMoeTileLaunch(8191));
-  static_assert(crucible::PrefillMoeTileLaunch(8192) && crucible::PrefillMoeTileLaunch(8320) &&
+  assert(crucible::PrefillMoeTileKmax(crucible::kPrefillMoeK8Half));
+  for (const int k : {0,1,2,3,4,9,25,35,55,95}) assert(!crucible::PrefillMoeTileKmax(k));
+  // prefill-rows: the tile path starts at kPrefillMoeTileRows (1,536 on Flash-Next, 3,072 on Qwen4).
+  static_assert(!crucible::PrefillMoeTileLaunch(crucible::kPrefillMoeTileRows - 1));
+  static_assert(crucible::PrefillMoeTileLaunch(crucible::kPrefillMoeTileRows) &&
+                crucible::PrefillMoeTileLaunch(8192) && crucible::PrefillMoeTileLaunch(8320) &&
                 crucible::PrefillMoeTileLaunch(32768));
 }

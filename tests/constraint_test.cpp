@@ -2,12 +2,19 @@
 // A synthetic character vocabulary always runs. The real tokenizer runs when CRUCIBLE_TOKENIZER_JSON names it, or
 // from the test machine copy of the checkpoint folder; otherwise that part prints SKIP.
 #include "../engine/runtime/constraint_vocab.h"
+#include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <random>
+#include <sstream>
 #include <string>
+#include <string_view>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 using namespace crucible;
@@ -140,12 +147,144 @@ void StructuralTag(ConstraintVocab& vocab) {
   auto d = MakeConstraint(vocab, {"structural_tag", tag, false});
   for (const int id : Ids("<f>\n")) assert(d->Accept(id));
   assert(!d->Allows(Id(' ')) && !d->Allows(kNewline));  // no whitespace that the call parser refuses
-  std::puts("PASS: a structural tag keeps its exact newlines");
+  // Qwen4 </think><tool_call> with NO intervening newline: grammar arms on </think> and accepts <tool_call> directly.
+  const std::string q4_tag =
+      R"({"type":"structural_tag","format":{"type":"tag","begin":"<tool_call>\n<function=f>\n","content":)"
+      R"({"type":"const_string","value":"<parameter=x>\n1\n</parameter>\n"},"end":"</function>\n</tool_call>"}})";
+  auto qt = MakeConstraint(vocab, {"structural_tag", q4_tag, true}, kThink);
+  assert(!qt->Armed());
+  for (const int id : Ids("think")) assert(qt->Accept(id));
+  assert(qt->Accept(kThink) && qt->Armed());
+  // Immediate '<' of <tool_call> with zero newlines after </think>.
+  for (const int id : Ids("<tool_call>\n<function=f>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>"))
+    assert(qt->Accept(id));
+  assert(qt->Accept(kStop) && qt->Terminated());
+  // Draft walk across </think><tool_call> boundary with rollback leaves state unarmed.
+  auto qtw = MakeConstraint(vocab, {"structural_tag", q4_tag, true}, kThink);
+  std::vector<int> span = Ids("ok");
+  span.push_back(kThink);
+  for (const int id : Ids("<tool_call>\n")) span.push_back(id);
+  assert(qtw->WalkDrafts(span) == int(span.size()));
+  assert(!qtw->Armed());
+  std::puts("PASS: a structural tag keeps its exact newlines and allows </think><tool_call> without newline");
+}
+
+// Match the exact structural tag that the server sends for the public example.
+constexpr char kVerdict[] =
+    R"({"type":"structural_tag","format":{"type":"sequence","elements":[)"
+    R"({"type":"any_text","excludes":["VERDICT: "]},{"type":"const_string","value":"VERDICT: "},)"
+    R"({"type":"or","elements":[{"type":"const_string","value":"PASS"},{"type":"const_string","value":"FAIL"}]}]}})";
+
+// Compare arbitrary draft cuts and rollbacks against the first literal occurrence, independent of the matcher.
+void VerdictDrafts(ConstraintVocab& vocab) {
+  std::mt19937 rng(283);
+  constexpr std::string_view trigger = "VERDICT: ";
+  for (int trial = 0; trial < 256; ++trial) {
+    auto c = MakeConstraint(vocab, {"structural_tag", kVerdict, false});
+    std::string text = "VVERDICT:\n";
+    text += trigger.substr(0, rng() % trigger.size());
+    text += trigger;
+    text += rng() % 2 ? "PASS" : "FAIL";
+    auto ids = Ids(text);
+    ids.push_back(kStop);
+    for (size_t i = 0; i < ids.size();) {
+      const auto prefix = text.substr(0, i);
+      const auto marker = prefix.find(trigger);
+      const auto mask = Mask(*c);
+      for (int t : {Id('P'), Id('F'), Id('X'), Id('S'), Id(' '), kStop}) {
+        bool legal = t != kStop;
+        if (marker != std::string::npos) {
+          const auto suffix = prefix.substr(marker + trigger.size());
+          const auto next = suffix + char(t + 32);
+          legal = t == kStop ? suffix == "PASS" || suffix == "FAIL" :
+              std::string_view("PASS").starts_with(next) || std::string_view("FAIL").starts_with(next);
+        }
+        assert(c->Allows(t) == legal && MaskAllows(mask, t) == legal);
+      }
+      const size_t width = std::min<size_t>(1 + rng() % 8, ids.size() - i);
+      auto span = std::span(ids).subspan(i, width);
+      assert(c->WalkDrafts(span) == int(width) && Mask(*c) == mask);
+      for (int id : span) assert(c->Accept(id));
+      const int back = int(rng() % width);
+      c->Rollback(back);
+      i += width - back;
+    }
+    assert(c->Terminated());
+  }
+  std::puts("PASS: 256 verdict draft and rollback schedules agree with the first-marker rule");
+}
+
+void TriggeredSuffix() {
+  auto tokens = CharTokens();
+  constexpr int partial = 100, pass = 101, conflict = 102, wrong = 103, other_stop = 104;
+  tokens.insert(tokens.end(), {"notes\nVERD", "ICT: PASS", "ICT: PASS\nVERDICT: FAIL", "ICT: NONE", ""});
+  auto vocab = MakeConstraintVocab(tokens, kStop);
+  auto c = MakeConstraint(*vocab, {"structural_tag", kVerdict, false});
+  assert(!c->Allows(kStop) && c->Accept(partial));
+  const auto before = Mask(*c);
+  assert(MaskAllows(before, pass) && !MaskAllows(before, conflict) && !MaskAllows(before, wrong));
+  assert(!c->Accept(conflict) && !c->Accept(wrong));
+  assert(c->WalkDrafts(std::vector<int>{pass, kStop, Id('V')}) == 2 && Mask(*c) == before);
+  for (const int id : Ids("ICT: ")) assert(c->Accept(id));
+  const auto suffix = Mask(*c);
+  for (int t = 0; t < c->Vocab(); ++t) {
+    const bool legal = t == Id('P') || t == Id('F');
+    assert(MaskAllows(suffix, t) == legal && c->Allows(t) == legal);
+  }
+  assert(c->WalkDrafts(Ids("PASS|FAIL")) == 4 && Mask(*c) == suffix);
+  for (const int id : Ids("FAIL")) assert(c->Accept(id));
+  const auto done = Mask(*c);
+  for (int t = 0; t < c->Vocab(); ++t) assert(MaskAllows(done, t) == (t == kStop));
+  assert(c->Accept(kStop) && c->Terminated());
+  c->Rollback(10);
+  assert(Mask(*c) == before && c->Accept(pass) && c->Accept(kStop));
+
+  const ConstraintSpec required{"structural_tag", kVerdict, true, true};
+  auto thinking = MakeConstraint(*vocab, required, kThink);
+  assert(thinking->counts.cache_hit && !thinking->Armed());
+  for (auto [end, start] : {std::pair{kStop, -1}, std::pair{kThink, kStop}}) {
+    bool rejected = false;
+    try { MakeConstraint(*vocab, required, end, start); }
+    catch (const ConstraintError& error) { rejected = std::string_view(error.what()).starts_with("constraint_stop:"); }
+    assert(rejected);
+  }
+  assert(!thinking->ExcludeOtherStops(std::vector<int>{kStop, kThink}));
+  for (const int id : Ids("VERDICT: MAYBE")) assert(thinking->Accept(id));
+  const auto free = Mask(*thinking);
+  for (int id : {kStop, other_stop}) {
+    assert(!MaskAllows(free, id) && !thinking->Allows(id) && !thinking->Accept(id));
+  }
+  const std::vector<int> span{kThink, kNewline, kNewline, partial, pass, kStop};
+  assert(thinking->WalkDrafts(span) == int(span.size()) && Mask(*thinking) == free);
+  for (int id : span) assert(thinking->Accept(id));
+  assert(thinking->Terminated());
+  auto ordinary = MakeConstraint(*vocab, {"structural_tag", kVerdict, true}, kThink);
+  assert(!ordinary->counts.cache_hit && ordinary->Allows(kStop));
+  // The highest unmasked target is an early stop. Both samplers must choose the close token instead.
+  for (double temperature : {0.0, 1.0}) {
+    auto verify = MakeConstraint(*vocab, required, kThink);
+    const std::vector<int> input{Id('x'), kThink, partial, pass, kStop, Id('V')};
+    const std::vector<int> greedy(input.size(), kStop);
+    const size_t rows = tokens.size();
+    std::vector<float> logits(rows * input.size(), -100.0f);
+    for (size_t r = 0; r + 1 < input.size(); ++r) {
+      logits[r * rows + input[r + 1]] = 10;
+      logits[r * rows + kStop] = 20;
+    }
+    sampling::Options options;
+    options.temperature = temperature;
+    options.top_k = 1;
+    const auto verified = AcceptRows(verify.get(), input, greedy, options, 0, logits, rows,
+        [](int) -> std::vector<float> { throw std::logic_error("unexpected logit copy"); });
+    assert((verified == std::vector<int>{kThink, partial, pass, kStop}) && verify->Terminated());
+  }
+  std::puts("PASS: a triggered suffix requires one terminal choice, including across reasoning and draft rollback");
 }
 
 void Errors(ConstraintVocab& vocab) {
   for (const auto& spec : std::vector<ConstraintSpec>{{"json_schema", "{not json", false}, {"regex", "a", false},
                                                       {"structural_tag", R"({"type":"structural_tag"})", false},
+                                                      {"structural_tag", R"({"type":"structural_tag","format":{"type":"any_text","excludes":[42]}})", false},
                                                       {"json_schema", R"({"type":"string","minLength":5,"maxLength":2})", false}}) {
     bool thrown = false;
     try { MakeConstraint(vocab, spec); } catch (const ConstraintError& error) {
@@ -428,6 +567,282 @@ void ChooseKeyedFiltered(ConstraintVocab& vocab) {
   std::puts("PASS: ChooseKeyed with top_p masks before filtering and matches MaskedKeyedDraw");
 }
 
+// Reference mask-before-filter draw (copies legal finite logits and calls sampling::FromLogits) for bit-exact parity.
+int ReferenceMaskedKeyedDraw(std::span<const float> logits, const sampling::Options& options,
+                             std::span<const uint32_t> mask, uint64_t seed, uint64_t position) {
+  std::vector<float> legal_logits;
+  std::vector<int> legal_ids;
+  for (size_t id = 0; id < logits.size(); ++id) {
+    const float v = logits[id];
+    if (std::isnan(v) || v == std::numeric_limits<float>::infinity())
+      throw std::invalid_argument("nonfinite model logits");
+    if (MaskAllows(mask, int(id)) && std::isfinite(v)) {
+      legal_logits.push_back(v);
+      legal_ids.push_back(int(id));
+    }
+  }
+  if (legal_logits.empty()) return -1;
+  return sampling::FromLogits(legal_logits, options, legal_ids).KeyedSample(seed, position);
+}
+
+// Grammar stub that counts FillMask calls and enforces an explicit bitmask.
+class CountingMaskGrammar final : public GrammarState {
+ public:
+  explicit CountingMaskGrammar(std::vector<uint32_t> mask) : mask_(std::move(mask)) {}
+  bool Accept(int token) override {
+    ++accept_calls;
+    if (!MaskAllows(mask_, token)) return false;
+    ++accepted_;
+    return true;
+  }
+  void Rollback(int tokens) override { accepted_ -= tokens; }
+  void FillMask(std::span<uint32_t> words) override {
+    ++fill_mask_calls;
+    for (size_t i = 0; i < words.size(); ++i) words[i] = i < mask_.size() ? mask_[i] : 0u;
+  }
+  bool Terminated() const override { return false; }
+  int fill_mask_calls = 0;
+  int accept_calls = 0;
+
+ private:
+  std::vector<uint32_t> mask_;
+  int accepted_ = 0;
+};
+
+void MaskedKeyedDrawBitExactProperty() {
+  std::mt19937_64 rng(0xC0FFEE42ull);
+  std::normal_distribution<float> normal(0.f, 2.f);
+  const float ninf = -std::numeric_limits<float>::infinity();
+  const float pinf = std::numeric_limits<float>::infinity();
+  const float qnan = std::numeric_limits<float>::quiet_NaN();
+
+  // 1. Counting fast-path regression test: armed + top_k > 0 where all global top-k tokens are legal (and >=1 extra
+  //    legal finite token exists) must match ReferenceMaskedKeyedDraw without calling FillMask().
+  {
+    const int vocab = 64;
+    std::vector<uint32_t> mask(2, ~0u);
+    mask[1] &= ~(1u << 31);  // token 63 illegal, tokens 0..62 legal
+    std::vector<float> logits(vocab, -5.f);
+    for (int t = 0; t < 10; ++t) logits[size_t(t)] = 10.f - float(t) * 0.1f;
+    logits[63] = -10.f;  // illegal token well below top-8
+    sampling::Options opt;
+    opt.temperature = 0.7;
+    opt.top_p = 0.8;
+    opt.top_k = 8;
+    auto g = std::make_unique<CountingMaskGrammar>(mask);
+    auto* raw = g.get();
+    Constraint c(std::move(g), vocab, 62, false);
+    for (uint64_t pos = 0; pos < 16; ++pos) {
+      const int got = ChooseKeyed(c, logits, opt, 12345, pos);
+      const int want = ReferenceMaskedKeyedDraw(logits, opt, mask, 12345, pos);
+      assert(got == want);
+    }
+    assert(raw->fill_mask_calls == 0);
+    assert(c.counts.fallback_us == 0.0);
+  }
+
+  // 2. When an illegal token enters the global top-k, ChooseKeyed must fall back to FillMask and stay bit-exact.
+  {
+    const int vocab = 64;
+    std::vector<uint32_t> mask(2, ~0u);
+    mask[0] &= ~(1u << 2);  // token 2 illegal
+    std::vector<float> logits(vocab, -5.f);
+    for (int t = 0; t < 12; ++t) logits[size_t(t)] = 10.f - float(t) * 0.1f;
+    sampling::Options opt;
+    opt.temperature = 0.7;
+    opt.top_p = 0.8;
+    opt.top_k = 8;
+    auto g = std::make_unique<CountingMaskGrammar>(mask);
+    auto* raw = g.get();
+    Constraint c(std::move(g), vocab, 63, false);
+    const int got = ChooseKeyed(c, logits, opt, 99, 7);
+    const int want = ReferenceMaskedKeyedDraw(logits, opt, mask, 99, 7);
+    assert(got == want && got != 2 && raw->fill_mask_calls == 1);
+  }
+
+  // 2b. Large top_k (> kFastTopKMax) must bypass the per-candidate Allows fast path and use FillMask directly,
+  //     avoiding O(k^2) probe stalls while staying bit-identical (H1 regression test).
+  {
+    const int vocab = 256;
+    std::vector<uint32_t> mask(size_t(vocab / 32), ~0u);
+    std::vector<float> tied(size_t(vocab), 1.0f);
+    sampling::Options opt;
+    opt.temperature = 0.7;
+    opt.top_p = 0.8;
+    opt.top_k = 128;
+    auto g = std::make_unique<CountingMaskGrammar>(mask);
+    auto* raw = g.get();
+    Constraint c(std::move(g), vocab, vocab - 1, false);
+    const int got = ChooseKeyed(c, tied, opt, 42, 3);
+    const int want = ReferenceMaskedKeyedDraw(tied, opt, mask, 42, 3);
+    assert(got == want);
+    assert(raw->fill_mask_calls == 1);
+    assert(raw->accept_calls == 1);  // only the final chosen token commit; zero Allows() probes
+  }
+
+  // 2c. Full 248,320-vocab tied logits with top_k=100000 must stay bit-exact and skip per-candidate Allows probes.
+  {
+    const int vocab = 248320;
+    std::vector<uint32_t> mask(size_t(vocab / 32), ~0u);
+    std::vector<float> tied(size_t(vocab), 1.0f);
+    sampling::Options opt;
+    opt.temperature = 0.7;
+    opt.top_p = 0.8;
+    opt.top_k = 100000;
+    auto g = std::make_unique<CountingMaskGrammar>(mask);
+    auto* raw = g.get();
+    Constraint c(std::move(g), vocab, 248046, false);
+    const int got = ChooseKeyed(c, tied, opt, 7, 1);
+    const int want = MaskedKeyedDraw(tied, opt, mask, 7, 1);
+    assert(got == want);
+    assert(raw->fill_mask_calls == 1);
+    assert(raw->accept_calls == 1);
+  }
+
+  // 3. Adversarial edge cases: ties at top_k boundary, legal_count == top_k - 1 / top_k / top_k + 1,
+  //    temperature == 0, short mask, pad bits set, -inf logits, and nonfinite logits on illegal tokens.
+  {
+    const std::vector<int> vocabs{1, 7, 31, 32, 33, 64, 97};
+    for (const int vocab : vocabs) {
+      // Exact ties across legal and illegal tokens.
+      std::vector<float> tied(size_t(vocab), 1.5f);
+      std::vector<uint32_t> mask(size_t(vocab + 31) / 32, ~0u);
+      // Set pad bits deliberately to confirm MaskedKeyedDraw ignores bits past logits.size().
+      if (vocab > 2) mask[0] &= ~(1u << 1);
+      for (const int tk : {0, 1, 2, 4, vocab - 1, vocab, vocab + 5}) {
+        for (const double tp : {0.5, 0.8, 1.0}) {
+          for (const double mp : {0.0, 0.05}) {
+            sampling::Options opt;
+            opt.temperature = 0.7;
+            opt.top_k = tk;
+            opt.top_p = tp;
+            opt.min_p = mp;
+            assert(MaskedKeyedDraw(tied, opt, mask, 777, uint64_t(tk)) ==
+                   ReferenceMaskedKeyedDraw(tied, opt, mask, 777, uint64_t(tk)));
+          }
+        }
+      }
+      // temperature == 0 with MaskedKeyedDraw
+      sampling::Options greedy_opt;
+      greedy_opt.temperature = 0.0;
+      greedy_opt.top_k = 4;
+      assert(MaskedKeyedDraw(tied, greedy_opt, mask, 1, 0) ==
+             ReferenceMaskedKeyedDraw(tied, greedy_opt, mask, 1, 0));
+    }
+
+    // H1 regressions: rank-order summation parity when legal_count <= top_k or top_k >= logits.size() with top_p < 1.
+    {
+      // Repro A: legal_count == top_k < logits.size().
+      const std::vector<float> logits_a{-36.1f, -36.1f, 0.0f, 0.0f, -10.0f};
+      const std::vector<uint32_t> mask_a{0b01111u};
+      const sampling::Options opt_a{.temperature = 1.0, .top_k = 4, .top_p = 0.5};
+      const int want_a = ReferenceMaskedKeyedDraw(logits_a, opt_a, mask_a, 1, 0);
+      const int got_a = MaskedKeyedDraw(logits_a, opt_a, mask_a, 1, 0);
+      assert(got_a == want_a);
+      Constraint ca(std::make_unique<CountingMaskGrammar>(mask_a), 5, 3, false);
+      assert(ChooseKeyed(ca, logits_a, opt_a, 1, 0) == want_a);
+
+      // Repro B: top_k == logits.size() and top_k > logits.size(), all tokens legal.
+      const std::vector<float> logits_b{-36.1f, -36.1f, 0.0f, 0.0f};
+      const std::vector<uint32_t> mask_b{0b1111u};
+      for (const int tk : {4, 5}) {
+        const sampling::Options opt_b{.temperature = 1.0, .top_k = tk, .top_p = 0.5};
+        const int want_b = ReferenceMaskedKeyedDraw(logits_b, opt_b, mask_b, 1, 0);
+        const int free_b = sampling::FromLogits(logits_b, opt_b).KeyedSample(1, 0);
+        const int masked_b = MaskedKeyedDraw(logits_b, opt_b, mask_b, 1, 0);
+        Constraint cb(std::make_unique<CountingMaskGrammar>(mask_b), 4, 3, false);
+        const int armed_b = ChooseKeyed(cb, logits_b, opt_b, 1, 0);
+        assert(free_b == want_b && masked_b == want_b && armed_b == want_b);
+      }
+    }
+
+    // Nonfinite logits on ILLEGAL tokens must still throw "nonfinite model logits" even with top_k > 0.
+    for (const float bad_val : {qnan, pinf}) {
+      for (const int tk : {0, 1, 4}) {
+        std::vector<float> logits(64, 1.0f);
+        logits[50] = bad_val;  // illegal token well after top_k heap fills
+        std::vector<uint32_t> mask{0xFFFFFFFFu, 0x00000000u};  // tokens 32..63 illegal
+        sampling::Options opt;
+        opt.temperature = 0.7;
+        opt.top_k = tk;
+        opt.top_p = 0.8;
+        bool threw = false;
+        try { (void)MaskedKeyedDraw(logits, opt, mask, 1, 0); }
+        catch (const std::invalid_argument& e) { threw = std::string(e.what()) == "nonfinite model logits"; }
+        assert(threw);
+      }
+    }
+
+    // Short mask (fewer words than (vocab+31)/32) and mixed -inf logits.
+    std::vector<float> logits(64, 2.0f);
+    logits[0] = ninf;
+    logits[3] = 5.0f;
+    std::vector<uint32_t> short_mask{0b1001u};  // only tokens 0 (-inf) and 3 (5.0) legal; words >= 1 missing
+    sampling::Options opt;
+    opt.temperature = 0.7;
+    opt.top_k = 2;
+    assert(MaskedKeyedDraw(logits, opt, short_mask, 5, 1) == 3);
+    short_mask[0] = 0b0001u;  // only -inf token 0 legal
+    assert(MaskedKeyedDraw(logits, opt, short_mask, 5, 1) == -1);
+  }
+
+  // 4. 20,000 randomized property trials across densities, ties, -inf, top_k/top_p/min_p/temperature, and ChooseKeyed.
+  const int ks[] = {0, 1, 2, 3, 5, 8, 16, 32, 64, 80};
+  const double ps[] = {0.1, 0.5, 0.8, 0.95, 1.0};
+  const double ms[] = {0.0, 0.02, 0.1, 0.5};
+  for (int trial = 0; trial < 20000; ++trial) {
+    const int vocab = (trial % 7 == 0) ? 33 : 64;
+    std::vector<float> logits(static_cast<size_t>(vocab));
+    const bool quantized_ties = (trial % 5 == 0);
+    for (int t = 0; t < vocab; ++t) {
+      if (trial % 11 == 0 && (rng() % 4 == 0)) logits[size_t(t)] = ninf;
+      else logits[size_t(t)] = quantized_ties ? float(int(rng() % 7) - 3) : normal(rng);
+    }
+    std::vector<uint32_t> mask(size_t(vocab + 31) / 32, 0u);
+    const int mode = trial % 6;
+    if (mode == 0) {
+      std::fill(mask.begin(), mask.end(), ~0u);
+    } else if (mode == 1) {
+      const int one = int(rng() % uint64_t(vocab));
+      mask[size_t(one) / 32] |= 1u << (one % 32);
+    } else if (mode == 2) {
+      // Exact legal_count near top_k
+      const int target = int(rng() % 10);
+      for (int j = 0; j < target; ++j) {
+        const int idx = int(rng() % uint64_t(vocab));
+        mask[size_t(idx) / 32] |= 1u << (idx % 32);
+      }
+    } else {
+      const double density = std::uniform_real_distribution<double>(0.01, 1.0)(rng);
+      for (int t = 0; t < vocab; ++t)
+        if (std::uniform_real_distribution<double>(0, 1)(rng) < density) mask[size_t(t) / 32] |= 1u << (t % 32);
+    }
+    // Preserve unmasked pad bits on half of trials with vocab % 32 != 0.
+    if (vocab % 32 != 0 && (trial & 1)) mask.back() |= ~((1u << (vocab % 32)) - 1u);
+
+    sampling::Options opt;
+    opt.temperature = (trial % 17 == 0) ? 0.0 : std::uniform_real_distribution<double>(0.1, 1.8)(rng);
+    opt.top_k = ks[trial % 10];
+    opt.top_p = ps[(trial / 10) % 5];
+    opt.min_p = ms[(trial / 50) % 4];
+    const uint64_t seed = rng(), pos = rng() % 50000;
+
+    const int want = ReferenceMaskedKeyedDraw(logits, opt, mask, seed, pos);
+    const int got = MaskedKeyedDraw(logits, opt, mask, seed, pos);
+    assert(got == want);
+
+    if (trial < 2000 && opt.temperature > 0 && want >= 0) {
+      std::vector<uint32_t> clean_mask = mask;
+      if (vocab % 32 != 0) clean_mask.back() &= (1u << (vocab % 32)) - 1u;
+      auto g = std::make_unique<CountingMaskGrammar>(clean_mask);
+      Constraint c(std::move(g), vocab, vocab - 1, false);
+      const int chosen = ChooseKeyed(c, logits, opt, seed, pos);
+      assert(chosen == want);
+    }
+  }
+  std::puts("PASS: MaskedKeyedDraw and ChooseKeyed bit-exact parity across 20,000+ trials and edge cases");
+}
+
 std::string RealTokenizer() {
   if (const char* path = std::getenv("CRUCIBLE_TOKENIZER_JSON")) return path;
   const char* home = std::getenv("HOME");
@@ -454,7 +869,18 @@ void Real() {
   c = MakeConstraint(*vocab, {"json_schema", schema, false});
   c->FillMask(mask);
   assert(mask.size() == 248320 / 32 && MaskAllows(mask, 4754) && !MaskAllows(mask, 248046));
-  std::puts("PASS: real tokenizer: recorded stream, stop token, added tokens and pad rows");
+  // Qwen merges the final space of the marker with the entire label in both cases.
+  auto verdict = MakeConstraint(*vocab, {"structural_tag", kVerdict, true, true});
+  assert(!verdict->Free() && !verdict->Allows(248044) && !verdict->Allows(248046));
+  for (int id : {248069, 271, 9592, 793, 13, 198, 3635, 35, 14376, 25}) assert(verdict->Accept(id));
+  const auto boundary = Mask(*verdict);
+  assert(MaskAllows(boundary, 32009) && MaskAllows(boundary, 49125) && !MaskAllows(boundary, 248046));
+  for (int id : {32009, 49125}) {
+    assert(verdict->Accept(id) && !verdict->Allows(198) && verdict->Accept(248046));
+    verdict->Rollback(2);
+    assert(Mask(*verdict) == boundary);
+  }
+  std::puts("PASS: real tokenizer: recorded stream, verdict boundary, stop token, added tokens and pad rows");
 }
 std::string Hy4Tokenizer() {
   if (const char* path = std::getenv("CRUCIBLE_HY4_TOKENIZER_JSON")) return path;
@@ -489,6 +915,102 @@ void Hy4Real() {
   assert(!old->Allows(120035));
   std::puts("PASS: Hy4-flash tokenizer: call tags are text, </think:opensource> arms, <|hy_end|> stops");
 }
+
+long ReadRssAnonKiB(pid_t pid) {
+  std::ifstream in("/proc/" + std::to_string(pid) + "/status");
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.rfind("RssAnon:", 0) == 0) {
+      long kb = -1;
+      if (std::sscanf(line.c_str(), "RssAnon: %ld", &kb) == 1) return kb;
+    }
+  }
+  return -1;
+}
+
+std::vector<pid_t> ListChildPids() {
+  std::vector<pid_t> pids;
+  for (const auto& entry : std::filesystem::directory_iterator("/proc/self/task")) {
+    std::ifstream in(entry.path() / "children");
+    long pid = -1;
+    while (in >> pid) {
+      if (pid > 0) pids.push_back(pid_t(pid));
+    }
+  }
+  return pids;
+}
+
+pid_t FindSpawnedChildPid(const std::vector<pid_t>& before) {
+  for (const pid_t pid : ListChildPids()) {
+    if (std::find(before.begin(), before.end(), pid) == before.end()) return pid;
+  }
+  return -1;
+}
+
+std::string BigToolsSchema(int n_tools) {
+  std::ostringstream os;
+  os << R"({"type":"object","additionalProperties":false,"required":["calls"],"properties":{"calls":{"type":"array","items":{"anyOf":[)";
+  for (int i = 0; i < n_tools; ++i) {
+    if (i) os << ",";
+    os << R"({"type":"object","additionalProperties":false,"required":["name","arguments"],"properties":{"name":{"const":"tool_)"
+       << i
+       << R"("},"arguments":{"type":"object","additionalProperties":false,"required":["path","line"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"flag":{"type":"boolean"},"mode":{"type":"string","enum":["a","b","c","d"]}}}}})";
+  }
+  os << "]}}}}";
+  return os.str();
+}
+
+// Compiling a large grammar must release transient serialized buffers in both the helper and parent processes
+// rather than pinning tens of MiB of glibc high-water heap in RssAnon.
+void HelperAndParentHeapReclaimed() {
+  constexpr int kVocab = 248320;
+  std::vector<std::string> tokens(kVocab);
+  for (int i = 0; i < 128; ++i) tokens[i] = std::string(1, char(i));
+  for (int i = 128; i < kVocab; ++i) tokens[i] = "tok_" + std::to_string(i);
+  tokens[kVocab - 1] = "<|im_end|>";
+  auto vocab = MakeConstraintVocab(tokens, kVocab - 1);
+  tokens.clear();
+  tokens.shrink_to_fit();
+
+  const auto before_children = ListChildPids();
+  const char* small = R"({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]})";
+  auto c_small = MakeConstraint(*vocab, {"json_schema", small, false});
+  assert(c_small->Allows(int('{')));
+  const pid_t helper_pid = FindSpawnedChildPid(before_children);
+  assert(helper_pid > 0);
+  const long parent_before = ReadRssAnonKiB(getpid());
+  const long helper_before = ReadRssAnonKiB(helper_pid);
+
+  auto c_big = MakeConstraint(*vocab, {"json_schema", BigToolsSchema(23), false});
+  assert(c_big->Allows(int('{')) && !c_big->Allows(kVocab - 1));
+  const long parent_after = ReadRssAnonKiB(getpid());
+  long helper_after = ReadRssAnonKiB(helper_pid);
+
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+  bool has_asan = false;
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+  has_asan = true;
+#endif
+#endif
+  if (!has_asan && parent_before > 0 && helper_before > 0 && parent_after > 0 && helper_after > 0) {
+    // The helper trims right after WriteAll returns; wait briefly so heavy CPU load cannot race /proc.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (double(helper_after - helper_before) / 1024.0 >= 4.0 && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      helper_after = ReadRssAnonKiB(helper_pid);
+    }
+    const double parent_delta_mib = double(parent_after - parent_before) / 1024.0;
+    const double helper_delta_mib = double(helper_after - helper_before) / 1024.0;
+    if (helper_delta_mib >= 4.0 || parent_delta_mib >= 25.0) {
+      std::fprintf(stderr, "FAIL: heap retained after 23-tool compile: helper_delta=%.2f MiB, parent_delta=%.2f MiB\n",
+                   helper_delta_mib, parent_delta_mib);
+      std::abort();
+    }
+  }
+#endif
+  std::puts("PASS: helper and parent release transient grammar compile heap");
+}
 }  // namespace
 
 int main() {
@@ -502,6 +1024,8 @@ int main() {
   Thinking(*vocab);
   JsonObject(*vocab);
   StructuralTag(*vocab);
+  TriggeredSuffix();
+  VerdictDrafts(*vocab);
   Errors(*vocab);
   Cache(*vocab);
   Argmax();
@@ -511,7 +1035,30 @@ int main() {
   PenaltySpan(*vocab);
   LazyDraw();
   ChooseKeyedFiltered(*vocab);
+  MaskedKeyedDrawBitExactProperty();
   Real();
   Hy4Real();
+  HelperAndParentHeapReclaimed();
+  // High #1: Constraint with think_min_token > 0 masks control tokens < think_min_token (except think_end) during kInThink.
+  {
+    struct AcceptAny final : GrammarState {
+      bool Accept(int) override { return true; }
+      void Rollback(int) override {}
+      void FillMask(std::span<uint32_t> words) override { std::fill(words.begin(), words.end(), ~0u); }
+      bool Terminated() const override { return false; }
+    };
+    Constraint c(std::make_unique<AcceptAny>(), 128, 2, true, 35, 34, 64);
+    assert(!c.Armed() && !c.Free());
+    assert(c.Accept(34));
+    assert(!c.Armed() && !c.Free());
+    for (int bad : {0, 2, 9, 10, 32, 34, 63}) {
+      assert(!c.Allows(bad) && !c.Accept(bad));
+    }
+    std::vector<uint32_t> mask;
+    c.FillMask(mask);
+    for (int bad : {0, 2, 9, 10, 32, 34, 63}) assert(!MaskAllows(mask, bad));
+    assert(MaskAllows(mask, 35) && MaskAllows(mask, 64) && MaskAllows(mask, 127));
+    assert(c.Accept(64) && c.Accept(35) && c.Armed());
+  }
   std::puts("PASS: constraint");
 }

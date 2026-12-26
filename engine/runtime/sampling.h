@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../layers/keyed_noise.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -13,6 +15,8 @@
 
 namespace crucible::sampling {
 
+inline constexpr int kDryMaxMatches = 4;
+
 struct Options {
   double temperature = 0;
   int top_k = 0;
@@ -24,10 +28,25 @@ struct Options {
   // The IDs of the request before this boundary are its prompt; the IDs after it are output of an earlier job of the
   // same request (a server continuation). -1: every ID is prompt.
   int penalty_prompt = -1;
+  // Anti-cycle DRY penalty (sampling_penalty.h). Neutral dry_multiplier == 0 leaves every path unchanged.
+  double dry_multiplier = 0;
+  double dry_base = 1.75;
+  int dry_allowed_length = 8;
+  int dry_range = 1024;
+  double dry_penalty_cap = 12.0;
+  // The same token must have followed the same context this many times before it gets a penalty.
+  int dry_min_matches = 1;
+  // The last dry_allowed_length tokens need this many different IDs. Number grids and padding have fewer.
+  int dry_min_distinct = 1;
 
-  bool Penalized() const { return presence_penalty != 0 || frequency_penalty != 0 || repetition_penalty != 1; }
-  // The token comes from the host's copy of the logits row, not from the device's greedy ID.
+  bool operator==(const Options&) const = default;
+  bool BasePenalized() const { return presence_penalty != 0 || frequency_penalty != 0 || repetition_penalty != 1; }
+  bool DryActive() const { return dry_multiplier != 0; }
+  bool Penalized() const { return BasePenalized() || DryActive(); }
+  // A host draw is required unless the caller can certify the device result for this row.
   bool HostDraw() const { return temperature > 0 || Penalized(); }
+  // A draft never commits a token. Its target must still check DRY at every accepted prefix.
+  bool GreedyProposal() const { return temperature == 0 && !BasePenalized() && dry_multiplier >= 0; }
 
   std::string Error(int vocabulary) const {
     if (!std::isfinite(temperature) || temperature < 0) return "temperature must be finite and nonnegative";
@@ -39,15 +58,193 @@ struct Options {
     // The floor 0.01 (review H1): a smaller value divides a logit past the float range (1e-50 is 0 as a float).
     if (!(repetition_penalty >= 0.01 && repetition_penalty <= 2)) return "repetition_penalty must be in [0.01, 2]";
     if (penalty_prompt < -1) return "penalty_prompt must be -1 or a prompt length";
+    if (!std::isfinite(dry_multiplier) || dry_multiplier < 0 || dry_multiplier > 10)
+      return "dry_multiplier must be in [0, 10]";
+    if (!std::isfinite(dry_base) || dry_base < 1 || dry_base > 4) return "dry_base must be in [1, 4]";
+    if (dry_allowed_length < 1 || dry_allowed_length > 64) return "dry_allowed_length must be in [1, 64]";
+    if (dry_range < 0 || dry_range > 8192) return "dry_range must be in [0, 8192]";
+    if (!std::isfinite(dry_penalty_cap) || dry_penalty_cap < 0 || dry_penalty_cap > 64)
+      return "dry_penalty_cap must be in [0, 64]";
+    if (dry_min_matches < 1 || dry_min_matches > kDryMaxMatches) return "dry_min_matches must be in [1, 4]";
+    if (dry_min_distinct < 1 || dry_min_distinct > 64) return "dry_min_distinct must be in [1, 64]";
     return {};
   }
 };
 
-// Returns the active sampling options for the current phase: thinking (`base`) while `in_thinking` is true
-// or when no `output` options are configured, and `*output` once the think-end token has been emitted.
-inline const Options& ActiveSampling(const Options& base, const std::optional<Options>& output, bool in_thinking) {
-  return (in_thinking || !output) ? base : *output;
-}
+enum class Phase { Thinking, Output, ToolCall };
+
+inline constexpr size_t kMaxToolDelimiterTokens = 16;
+
+// Phase cursor for multi-token tool delimiter matching. Single-token phases keep match_len == 0.
+struct PhaseState {
+  Phase phase = Phase::Output;
+  uint8_t match_len = 0;
+  constexpr bool operator==(const PhaseState&) const = default;
+};
+
+// Requests share immutable settings. A speculative pass copies only the phase, never the committed cursor.
+struct Phases {
+  std::optional<Options> output_sampling, tool_sampling, thinking_sampling;
+  int think_end_id = -1, tool_start_id = -1, tool_end_id = -1;
+  std::vector<int> tool_start_ids, tool_end_ids;
+  bool in_thinking = false, in_tool_call = false;
+  int think_moe_top_k = 0, think_moe_end = -1;
+  bool think_moe_alpha_norm = false;
+  int tool_match_len = 0;
+  int64_t think_moe_start = -1;
+  // Rules of the family's reply parser. Without them, only think_end_id ends a thought and only the tool end ends a call.
+  // 1: a tool start in an open thought ends the thought. 2: a thinking end in a call shows that it was a rehearsal.
+  bool tool_start_closes_thinking = false, think_end_closes_tool = false;
+
+  std::span<const int> ToolStartSeq() const {
+    if (!tool_start_ids.empty()) return tool_start_ids;
+    if (tool_start_id >= 0) return {&tool_start_id, 1};
+    return {};
+  }
+  std::span<const int> ToolEndSeq() const {
+    if (!tool_end_ids.empty()) return tool_end_ids;
+    if (tool_end_id >= 0) return {&tool_end_id, 1};
+    return {};
+  }
+  bool HasMultiTokenToolDelimiters() const { return !tool_start_ids.empty() || !tool_end_ids.empty(); }
+  // The tool delimiter that can end this phase, or none.
+  std::span<const int> NextDelimiter(Phase p) const {
+    if (p == Phase::ToolCall) return ToolEndSeq();
+    const bool opens = p == Phase::Thinking ? tool_start_closes_thinking : tool_sampling.has_value();
+    return opens ? ToolStartSeq() : std::span<const int>{};
+  }
+
+  Phase Initial() const {
+    return in_thinking ? Phase::Thinking : in_tool_call ? Phase::ToolCall : Phase::Output;
+  }
+  PhaseState InitialState() const { return {Initial(), static_cast<uint8_t>(tool_match_len)}; }
+  // For single-token delimiters, which have no match to carry.
+  Phase Next(Phase p, int token) const { return Step({p, 0}, token).phase; }
+  // Allocation-free KMP advance over a short delimiter sequence (<= kMaxToolDelimiterTokens).
+  static uint8_t AdvanceMatch(std::span<const int> pat, uint8_t matched, int token) {
+    if (pat.empty()) return 0;
+    if (matched == 0) return token == pat[0] ? 1 : 0;
+    while (matched > 0 && (matched >= pat.size() || pat[matched] != token)) {
+      uint8_t next = 0;
+      for (uint8_t cand = static_cast<uint8_t>(matched - 1); cand > 0; --cand) {
+        bool ok = true;
+        for (uint8_t i = 0; i < cand; ++i) {
+          if (pat[i] != pat[matched - cand + i]) { ok = false; break; }
+        }
+        if (ok) { next = cand; break; }
+      }
+      matched = next;
+    }
+    if (matched < pat.size() && pat[matched] == token) ++matched;
+    return matched;
+  }
+  PhaseState Step(PhaseState s, int token) const {
+    if (token < 0) return s;
+    const bool in_tool = s.phase == Phase::ToolCall;
+    if (token == think_end_id && (s.phase == Phase::Thinking || (in_tool && think_end_closes_tool)))
+      return {Phase::Output, 0};
+    const auto pat = NextDelimiter(s.phase);
+    if (pat.empty()) return {s.phase, 0};
+    const uint8_t m = AdvanceMatch(pat, s.match_len, token);
+    if (m < pat.size()) return {s.phase, m};
+    // Without tool settings, a call has the output settings.
+    return {!in_tool && tool_sampling ? Phase::ToolCall : Phase::Output, 0};
+  }
+  const Options& Active(const Options& base, Phase p) const {
+    if (p == Phase::Thinking && thinking_sampling) return *thinking_sampling;
+    if (p == Phase::ToolCall && tool_sampling) return *tool_sampling;
+    return p != Phase::Thinking && output_sampling ? *output_sampling : base;
+  }
+  bool HasSampling() const { return thinking_sampling || output_sampling || tool_sampling; }
+  bool Penalized(const Options& base) const {
+    return base.Penalized() || (thinking_sampling && thinking_sampling->Penalized()) ||
+           (output_sampling && output_sampling->Penalized()) ||
+           (tool_sampling && tool_sampling->Penalized());
+  }
+  template<class F> void Reachable(const Options& base, Phase p, F visit) const {
+    if (p == Phase::Thinking) visit(thinking_sampling ? *thinking_sampling : base);
+    if (output_sampling) visit(*output_sampling);
+    else if (p != Phase::Thinking || thinking_sampling) visit(base);
+    if (tool_sampling) visit(*tool_sampling);
+  }
+  int RouteK(Phase p, int stock, int native) const {
+    if (!think_moe_top_k) return stock;
+    return p == Phase::Thinking ? think_moe_top_k : native;
+  }
+  bool RouteAlpha(Phase p, bool stock) const {
+    return think_moe_top_k ? p == Phase::Thinking && think_moe_alpha_norm : stock;
+  }
+  // A tool start that can end at drafts[i]. The committed tokens before the drafts can hold its first part.
+  bool CompletesDelimiter(std::span<const int> pat, std::span<const int> drafts, size_t i) const {
+    const size_t seen = std::min(i + 1, pat.size());
+    return seen && std::equal(pat.end() - ptrdiff_t(seen), pat.end(), drafts.begin() + ptrdiff_t(i + 1 - seen));
+  }
+  // A forward pass has one router. The row that predicts the token that ends the thought still uses the thinking router;
+  // the next pass consumes that token under native routing. A rejected close does not change the cursor.
+  void LimitDrafts(std::vector<int>& drafts, Phase phase, int native, std::vector<int>& buckets) const {
+    if (phase == Phase::Thinking && think_moe_top_k && think_moe_top_k != native) {
+      const auto pat = NextDelimiter(phase);
+      size_t keep = 0;
+      while (keep < drafts.size() && drafts[keep] != think_end_id && !CompletesDelimiter(pat, drafts, keep)) ++keep;
+      drafts.resize(keep);
+    }
+    // Only value chains have a margin bucket for each retained draft.
+    if (buckets.size() > drafts.size()) buckets.resize(drafts.size());
+  }
+  std::string Error(int vocab, int max_route_k, bool allow_multi_tool = false, bool router_bias = false) const {
+    for (const auto* opts : {&thinking_sampling, &output_sampling, &tool_sampling}) {
+      if (*opts) {
+        auto err = (*opts)->Error(vocab);
+        if (!err.empty()) return err;
+      }
+    }
+    const bool routed_thinking = think_moe_top_k != 0 || router_bias;
+    if (think_end_id < -1 || think_end_id >= vocab) return "think_end_id must be in [0, vocabulary)";
+    if (in_thinking && think_end_id < 0 && (HasSampling() || routed_thinking))
+      return "in_thinking with a phase override requires think_end_id";
+    if (!allow_multi_tool && HasMultiTokenToolDelimiters())
+      return "multi-token tool delimiters are not supported by this engine";
+    if ((tool_start_id >= 0 && !tool_start_ids.empty()) || (tool_end_id >= 0 && !tool_end_ids.empty()))
+      return "specify either tool_start_id/tool_end_id or tool_start_ids/tool_end_ids, not both";
+    if (tool_start_id < -1 || tool_start_id >= vocab || tool_end_id < -1 || tool_end_id >= vocab)
+      return "tool token IDs must be in [0, vocabulary)";
+    if (tool_start_ids.size() > kMaxToolDelimiterTokens || tool_end_ids.size() > kMaxToolDelimiterTokens)
+      return "tool token delimiter sequences must have 1 to 16 token IDs";
+    for (int id : tool_start_ids) {
+      if (id < 0 || id >= vocab) return "tool token IDs must be in [0, vocabulary)";
+    }
+    for (int id : tool_end_ids) {
+      if (id < 0 || id >= vocab) return "tool token IDs must be in [0, vocabulary)";
+    }
+    if (tool_sampling) {
+      const auto start = ToolStartSeq();
+      const auto end = ToolEndSeq();
+      const bool same = start.size() == end.size() && std::equal(start.begin(), start.end(), end.begin());
+      if (start.empty() || end.empty() || same) {
+        if (HasMultiTokenToolDelimiters()) return "tool_sampling requires distinct tool delimiter sequences";
+        return "tool_sampling requires distinct tool_start_id and tool_end_id";
+      }
+    }
+    if (in_tool_call && (!tool_sampling || in_thinking)) return "invalid in_tool_call phase";
+    // A resume can split a delimiter. A full match must already have advanced the phase.
+    if (tool_match_len && (tool_match_len < 0 || size_t(tool_match_len) >= NextDelimiter(Initial()).size()))
+      return "invalid tool delimiter prefix length";
+    if (tool_start_closes_thinking || think_end_closes_tool) {
+      const auto start = ToolStartSeq();
+      if (think_end_id < 0 || start.empty() || std::find(start.begin(), start.end(), think_end_id) != start.end())
+        return "thinking tool markers require think_end_id and a tool start without it";
+    }
+    if (think_moe_top_k < 0 || think_moe_top_k > std::min(32, max_route_k))
+      return "think_moe_top_k exceeds the model routing limit";
+    if (!think_moe_top_k && think_moe_alpha_norm) return "think_moe_alpha_norm requires think_moe_top_k";
+    if (think_moe_start < -1) return "think_moe_start must be nonnegative";
+    if (think_moe_start >= 0 && !routed_thinking) return "think_moe_start requires think_moe_top_k";
+    if (think_moe_end >= 0 && think_moe_start > think_moe_end) return "think_moe_start exceeds think_moe_end";
+    if (think_moe_end < -1 || (think_moe_end >= 0 && (!routed_thinking || in_thinking)))
+      return "think_moe_end requires a routed continuation";
+    return {};
+  }
+};
 
 class Rng {
  public:
@@ -57,20 +254,6 @@ class Rng {
  private:
   std::mt19937_64 state_;
 };
-
-// Keyed sampling law (G6b). A draw depends only on (seed, absolute position, token),
-// so a sampled request's output does not depend on speculation depth, spec=0, or batch packing.
-inline uint64_t Mix64(uint64_t x) {
-  x += 0x9e3779b97f4a7c15ull;
-  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
-  x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
-  return x ^ (x >> 31);
-}
-inline double KeyedUniform(uint64_t seed, uint64_t position, int token) {
-  const uint64_t hash = Mix64(Mix64(Mix64(seed) ^ position) ^ uint64_t(uint32_t(token)));
-  // 52 bits keep k + 0.5 exact, so U lies in [2^-53, 1 - 2^-53] and both logarithms stay finite.
-  return (double(hash >> 12) + 0.5) * 0x1p-52;
-}
 
 class Distribution {
  public:
@@ -83,7 +266,17 @@ class Distribution {
       if (weights[i] > 0) { ids_.push_back(ids[i]); probabilities_.push_back(weights[i]); sum += weights[i]; }
     }
     if (!(sum > 0) || !std::isfinite(sum)) throw std::invalid_argument("distribution has no finite positive mass");
-    for (double& p : probabilities_) p /= sum;
+    // A positive weight can round to zero during normalization. Keep the
+    // support exact for constrained draws, including an empty legal subset.
+    size_t kept = 0;
+    for (size_t i = 0; i < probabilities_.size(); ++i) {
+      const double p = probabilities_[i] / sum;
+      if (p == 0) continue;
+      if (kept != i) ids_[kept] = ids_[i];
+      probabilities_[kept++] = p;
+    }
+    ids_.resize(kept);
+    probabilities_.resize(kept);
   }
 
   static Distribution Point(int token) { return Distribution({token}, {1}); }
@@ -151,6 +344,7 @@ class Distribution {
 };
 
 struct Candidate { int token; double value; };
+using CandidateRows = std::vector<std::vector<Candidate>>;
 
 inline bool Higher(const Candidate& a, const Candidate& b) {
   return a.value > b.value || (a.value == b.value && a.token < b.token);
@@ -234,22 +428,16 @@ inline std::vector<Candidate> TopCandidates(std::span<const float> logits, std::
   return heap;
 }
 
-// Filter order: temperature, top-k, top-p, min-p, then final normalization.
-// top-p keeps the crossing token. Ties use the lower global token ID.
-inline Distribution FromLogits(std::span<const float> logits, const Options& options,
-                               std::span<const int> mapping = {}) {
-  if (logits.empty() || (!mapping.empty() && mapping.size() != logits.size()))
-    throw std::invalid_argument("empty logits or mismatched token mapping");
-  if (const std::string error = options.Error(std::numeric_limits<int>::max()); !error.empty())
-    throw std::invalid_argument(error);
-  const bool fast_top_k = options.temperature > 0 && options.top_k > 0 && size_t(options.top_k) < logits.size();
-  std::vector<Candidate> candidates = fast_top_k ? TopCandidates(logits, mapping, size_t(options.top_k))
-                                                 : AllCandidates(logits, mapping);
+// Builds the filtered sampling distribution from finite candidates. Precondition: caller validated
+// options.Error(...) (for example via FromLogits or MaskedKeyedDraw). When pre_sorted_top_k is true, candidates
+// must already hold the exact top-k finite entries sorted by Higher.
+inline Distribution FromCandidates(std::vector<Candidate> candidates, const Options& options,
+                                   bool pre_sorted_top_k = false) {
   if (candidates.empty()) throw std::invalid_argument("model logits have no finite value");
-  const Candidate best = fast_top_k ? candidates.front()
-                                    : *std::min_element(candidates.begin(), candidates.end(), Higher);
+  const Candidate best = pre_sorted_top_k ? candidates.front()
+                                          : *std::min_element(candidates.begin(), candidates.end(), Higher);
   if (options.temperature == 0) return Distribution::Point(best.token);
-  if (options.top_k > 0 && size_t(options.top_k) < candidates.size()) {
+  if (!pre_sorted_top_k && options.top_k > 0 && size_t(options.top_k) < candidates.size()) {
     std::nth_element(candidates.begin(), candidates.begin() + options.top_k, candidates.end(), Higher);
     candidates.resize(options.top_k);
   }
@@ -270,6 +458,63 @@ inline Distribution FromLogits(std::span<const float> logits, const Options& opt
   ids.reserve(kept.size()); weights.reserve(kept.size());
   for (const Candidate& item : kept) { ids.push_back(item.token); weights.push_back(item.value); }
   return Distribution(std::move(ids), std::move(weights));
+}
+
+// Filter order: temperature, top-k, top-p, min-p, then final normalization.
+// top-p keeps the crossing token. Ties use the lower global token ID.
+inline Distribution FromLogits(std::span<const float> logits, const Options& options,
+                               std::span<const int> mapping = {}) {
+  if (logits.empty() || (!mapping.empty() && mapping.size() != logits.size()))
+    throw std::invalid_argument("empty logits or mismatched token mapping");
+  if (const std::string error = options.Error(std::numeric_limits<int>::max()); !error.empty())
+    throw std::invalid_argument(error);
+  // Any active top-k with nucleus filtering must match the shortlist's rank-ordered sum.
+  const bool use_top_k = options.temperature > 0 && options.top_k > 0 && size_t(options.top_k) < logits.size();
+  const bool rank_order = use_top_k || (options.temperature > 0 && options.top_k > 0 && options.top_p < 1);
+  std::vector<Candidate> candidates = use_top_k ? TopCandidates(logits, mapping, size_t(options.top_k))
+                                                : AllCandidates(logits, mapping);
+  if (rank_order && !use_top_k) std::sort(candidates.begin(), candidates.end(), Higher);
+  return FromCandidates(std::move(candidates), options, rank_order);
+}
+
+// Only a finite top-k lets a strict subset reproduce the host's normalization sum.
+// A penalty can promote a token outside the unpenalized shortlist.
+inline constexpr int kShortlistMaxK = 64;
+inline bool UseShortlist(const Options& o) {
+  return o.temperature > 0 && o.top_k > 0 && o.top_k <= kShortlistMaxK && !o.Penalized();
+}
+
+// Test engines and CPU builds only provide the full logits interface.
+template <class Engine>
+CandidateRows TargetCandidates(Engine& eng, const Options& o, int rows, int first = 0) {
+  if constexpr (requires { eng.TargetShortlist(rows, first, o.top_k); }) {
+    if (UseShortlist(o)) return eng.TargetShortlist(rows, first, o.top_k);
+  }
+  return {};
+}
+
+// The device may return extra candidates (including all boundary ties) in any order.
+// Sort by global ID on ties *before* the cut and sum in the same order as TopCandidates.
+inline Distribution FromShortlist(std::vector<Candidate> candidates, const Options& options) {
+  if (const std::string error = options.Error(std::numeric_limits<int>::max()); !error.empty())
+    throw std::invalid_argument(error);
+  // Match AllCandidates before sorting: NaNs break the comparator's ordering.
+  std::erase_if(candidates, [](const Candidate& item) {
+    if (std::isnan(item.value) || item.value == std::numeric_limits<double>::infinity())
+      throw std::invalid_argument("nonfinite model logits");
+    if (!std::isfinite(item.value)) return true;
+    if (item.token < 0) throw std::invalid_argument("negative token mapping");
+    return false;
+  });
+  const bool rank_order = options.top_k > 0;
+  if (rank_order) {
+    std::sort(candidates.begin(), candidates.end(), Higher);
+    if (candidates.size() > size_t(options.top_k)) candidates.resize(options.top_k);
+  } else {
+    std::sort(candidates.begin(), candidates.end(),
+              [](const Candidate& a, const Candidate& b) { return a.token < b.token; });
+  }
+  return FromCandidates(std::move(candidates), options, rank_order);
 }
 
 inline Distribution Residual(const Distribution& p, const Distribution& q) {

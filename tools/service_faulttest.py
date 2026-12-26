@@ -222,7 +222,7 @@ def serve_script(cfg):
                  state_disk_gib=int(saved.get("state_disk_gib", 200)))
     env, argv = launch.server_command(s, cfg.python)
     argv[argv.index("--engine") + 1] = os.fspath(cfg.engine)
-    argv[3] = os.fspath(cfg.ckpt)
+    argv[argv.index("serve") + 1] = os.fspath(cfg.ckpt)
     env = {k: v for k, v in env.items() if v is not None}
     q = shlex.quote
     words = " ".join(f"{k}={q(v)}" for k, v in env.items())
@@ -1092,9 +1092,9 @@ def prepare_fake(cfg):
     data["added_tokens"] = [dict(id=i, content=c, single_word=False, lstrip=False, rstrip=False, normalized=False, special=True)
                             for c, i in special.items()]
     path.write_text(json.dumps(data))
-    template = (cfg.repo / "server/tests/fixtures/qwen_chat_template.jinja").read_text()
+    template = (cfg.repo / "tests/fixtures/qwen_chat_template.jinja").read_text()
     (cfg.ckpt / "tokenizer_config.json").write_text(json.dumps({"chat_template": template}))
-    wrapper = f'#!/bin/sh\nexec "{cfg.python}" "{cfg.repo}/server/tests/fake_batch_engine.py" "$@"\n'
+    wrapper = f'#!/bin/sh\nexec "{cfg.python}" "{cfg.repo}/tests/fake_batch_engine.py" "$@"\n'
     cfg.engine.parent.mkdir(parents=True, exist_ok=True)
     cfg.engine.write_text(wrapper)
     cfg.engine.chmod(0o755)
@@ -1169,11 +1169,13 @@ def build_config(args):
     models = args.models_dir or (Path(saved["models_dir"]) if saved.get("models_dir") else repo / "models")
     work = Path(args.work)
     ckpt = work / "fixture-ckpt" if args.fake else Path(models) / packs.PACKS[pack].folder
+    if not args.fake and not ckpt.is_dir() and args.models_dir is None and saved.get("pack") == pack and saved.get("model_path"):
+        ckpt = Path(saved["model_path"])  # setup downloads with crucible pull into the Hugging Face cache
     engine = work / "fake-engine.sh" if args.fake else repo / "build/engine/crucible"
     cfg = Config(repo=repo, python=python, ckpt=ckpt, engine=engine, state_dir=args.state_dir, work=work,
                  report=args.report or work / "report.json", port=args.port, pack=pack,
-                 models_dir=ckpt.parent if args.fake else models, streams=2 if args.fake else int(saved.get("streams", 4)),
-                 ctx=131072 if args.fake else int(saved.get("ctx", 262144)))
+                 models_dir=ckpt.parent if args.fake else models, streams=2 if args.fake else int(saved.get("streams") or 4),
+                 ctx=131072 if args.fake else int(saved.get("ctx") or 262144))
     if args.fake:
         scaled(cfg)
     if args.only:

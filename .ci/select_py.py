@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Static AST import-graph selector for pure-Python PR diffs.
 
-Reads changed files against --base (or --changed FILE...), walks Python imports across server/, tests/, tools/,
+Reads changed files against --base (or --changed FILE...), walks Python imports across tests/, tools/,
 ref/, and bench/suite/, and prints the exact pytest test files reachable from the changed Python modules.
 Fails closed by printing FULL when any changed file is outside the Python graph, has no reachable tests,
 or cannot be parsed safely.
@@ -14,8 +14,8 @@ from collections import defaultdict, deque
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SCAN_DIRS = ("server", "tests", "tools", "ref", "bench/suite")
-TEST_ROOTS = ("tests", "server/tests", "tools/tests", "tools/ngram16", "ref", "bench/suite")
+SCAN_DIRS = ("tests", "tools", "ref", "bench/suite")
+TEST_ROOTS = ("tests", "tools/tests", "tools/bf16", "tools/ngram16", "ref", "bench/suite")
 
 
 def is_test_file(rel):
@@ -112,10 +112,6 @@ def build_reverse_graph(root):
                 short = ".".join(parts[1:])
                 if parts[1] not in stdlib:
                     short_to_files[short].add(rel)
-            if len(parts) >= 3 and parts[:2] == ["server", "tests"]:
-                short = ".".join(parts[2:])
-                if parts[2] not in stdlib:
-                    short_to_files[short].add(rel)
 
     rev = defaultdict(set)
     for rel in files:
@@ -140,11 +136,47 @@ def build_reverse_graph(root):
     return set(files), rev
 
 
-def select_tests(root, changed):
-    """Return (mode, tests_list, reason). mode is 'full' or 'affected'."""
+def reachable_tests_from(seeds, rev):
+    """Walk reverse import edges from SEEDS and return all reachable test files."""
+    reached = set()
+    seen = set(seeds)
+    q = deque(seeds)
+    while q:
+        cur = q.popleft()
+        if is_test_file(cur):
+            reached.add(cur)
+        for dep in rev.get(cur, ()):
+            if dep not in seen:
+                seen.add(dep)
+                q.append(dep)
+    return reached
+
+
+def tests_referencing_tokens(root, tokens, rev, *, scan_dirs=SCAN_DIRS):
+    """Find all test files referencing any token directly or through an imported helper."""
+    seeds = set()
+    for sub in scan_dirs:
+        base = root / sub
+        if not base.is_dir():
+            continue
+        for p in sorted(base.rglob("*.py")):
+            if "__pycache__" in p.parts:
+                continue
+            rel = p.relative_to(root).as_posix()
+            text = p.read_text(encoding="utf-8", errors="replace")
+            if any(tok in text for tok in tokens):
+                seeds.add(rel)
+    return reachable_tests_from(seeds, rev)
+
+
+def select_tests_with_graph(root, changed, known, rev, *, include_token_refs=False):
+    """Return (mode, tests_list, reason) using a prebuilt (known, rev) graph.
+
+    When include_token_refs is True, also union tests referencing a changed path or its filename
+    so importlib.util.spec_from_file_location and subprocess-invoked tools reach their tests.
+    """
     if not changed:
         return "full", [], "no changed files"
-    known, rev = build_reverse_graph(root)
     for rel in changed:
         if not rel.endswith(".py") or rel not in known:
             return "full", [], f"changed file outside Python graph: {rel}"
@@ -157,21 +189,21 @@ def select_tests(root, changed):
 
     selected = set()
     for start in changed:
-        seen = {start}
-        q = deque([start])
-        reached_tests = set()
-        while q:
-            cur = q.popleft()
-            if is_test_file(cur):
-                reached_tests.add(cur)
-            for dep in rev.get(cur, ()):
-                if dep not in seen:
-                    seen.add(dep)
-                    q.append(dep)
+        reached_tests = reachable_tests_from((start,), rev)
+        if include_token_refs:
+            reached_tests.update(tests_referencing_tokens(root, (start, Path(start).name), rev))
         if not reached_tests:
             return "full", [], f"no test files import {start}"
         selected.update(reached_tests)
     return "affected", sorted(selected), ""
+
+
+def select_tests(root, changed):
+    """Return (mode, tests_list, reason). mode is 'full' or 'affected'."""
+    if not changed:
+        return "full", [], "no changed files"
+    known, rev = build_reverse_graph(root)
+    return select_tests_with_graph(root, changed, known, rev, include_token_refs=False)
 
 
 def git_changed(root, base):

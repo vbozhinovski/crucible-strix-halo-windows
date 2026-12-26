@@ -55,6 +55,7 @@ struct MockEngine {
       for (int layer = 0; layer < 48; ++layer)
         if (crucible::InterleaveAfterLayer(layer, between->every, 48)) {
           between->run(); ++between_runs; selected = prefilling;
+          if (between->abort && *between->abort) return {};
         }
     in_prefill = true;
     const auto output = Forward(ids, rows, 0, rows);
@@ -82,6 +83,36 @@ struct MockEngine {
       for (const int token : span.tokens) { histories[span.stream].push_back(token); last.push_back((token + 1) % 16); }
     return last;
   }
+  struct PrefillSpan {
+    int stream = 0;
+    const int* tokens = nullptr;
+    int rows = 0;
+    bool predict = true;
+  };
+  bool prefill_batch_enabled = true;
+  int prefill_batch_calls = 0;
+  std::vector<int> prefill_batch_widths;
+  std::vector<std::vector<bool>> prefill_batch_predicts;
+  bool CanPrefillBatch() const { return prefill_rows >= 64 && prefill_batch_enabled; }
+  std::vector<int> PrefillBatch(const std::vector<PrefillSpan>& spans) {
+    ++calls;
+    ++prefill_batch_calls;
+    last.clear();
+    int width = 0;
+    std::vector<bool> preds;
+    preds.reserve(spans.size());
+    for (const auto& span : spans) {
+      width += span.rows;
+      preds.push_back(span.predict);
+      for (int row = 0; row < span.rows; ++row) histories[span.stream].push_back(span.tokens[row]);
+      last.push_back(span.predict ? forced_greedy.value_or((span.tokens[span.rows - 1] + 1) % 16) : -1);
+    }
+    prefill_batch_widths.push_back(width);
+    prefill_batch_predicts.push_back(std::move(preds));
+    return short_output ? std::vector<int>{} : last;
+  }
+  float* PromptStacks() const { return nullptr; }
+  void CopyPrefillStacks(float*, int, int) const {}
   mutable int copied_logits = 0;  // CopyLogits calls (fix A copies the final row's logits for its End point)
   std::vector<float> CopyLogits(int, int row = 0) const {
     ++copied_logits;

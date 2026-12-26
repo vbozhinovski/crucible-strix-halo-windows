@@ -15,7 +15,7 @@
 #include <sstream>
 #include <string>
 #include <stdexcept>
-#include "../model/flashnext/geometry.h"
+#include "meminfo.h"
 
 namespace crucible {
 class AdmissionRefused : public std::runtime_error {
@@ -30,22 +30,13 @@ class AdmissionRefused : public std::runtime_error {
 // OOM kill. No CmaFree line (a kernel without CMA) counts as 0. A malformed MemAvailable or CmaFree line: no number.
 // Not counted: page cache inside CMA pages, which MemAvailable shows as reclaimable.
 inline std::optional<uint64_t> HostMemoryFromMeminfo(const std::string& text) {
-  std::optional<uint64_t> available;
-  uint64_t cma_free = 0;
-  std::istringstream file(text);
-  for (std::string line; std::getline(file, line);) {
-    const bool is_available = line.starts_with("MemAvailable:"), is_cma = line.starts_with("CmaFree:");
-    if (!is_available && !is_cma) continue;
-    std::istringstream input(line);
-    std::string key, unit, extra;
-    uint64_t kib;
-    if (!(input >> key >> kib >> unit) || unit != "kB" || input >> extra ||
-        kib > UINT64_MAX / 1024) return std::nullopt;
-    if (is_available) available = kib * 1024;
-    else cma_free = kib * 1024;
-  }
-  if (!available) return std::nullopt;
-  return *available > cma_free ? *available - cma_free : 0;
+  return MemAvailableLessCmaFromMeminfo(text);
+}
+
+// The host memory that a start fit reads: HostMemoryFromMeminfo plus the credit above, never above MemTotal, and never
+// below the base. The credit leaves the value as it is when it is 0.
+inline std::optional<uint64_t> StartHostMemoryFromMeminfo(const std::string& text) {
+  return StartHostMemoryFromMeminfoCapped(text, std::nullopt);
 }
 
 inline std::optional<uint64_t> AvailableHostMemory() {
@@ -61,6 +52,14 @@ inline std::optional<uint64_t> AvailableHostMemory() {
   text << file.rdbuf();
   return HostMemoryFromMeminfo(text.str());
 #endif
+}
+
+// The same for a start fit: with the credit of the GPU page pool, capped by DRM GTT+VRAM headroom when readable.
+inline std::optional<uint64_t> AvailableHostMemoryForStart() {
+  std::ifstream file("/proc/meminfo");
+  std::ostringstream text;
+  text << file.rdbuf();
+  return StartHostMemoryFromMeminfoCapped(text.str(), ProbeDrmRoomBytes());
 }
 
 // The reserve that start-time admission keeps free ("Memory before start"). The OS holds 8 GiB;
@@ -152,9 +151,6 @@ inline std::string MibText(uint64_t bytes) { return UnitText(bytes, 1ull << 20, 
 inline std::string BytesText(uint64_t bytes) {
   return GibText(bytes) + " (" + GroupDigits(bytes) + " bytes)";
 }
-inline uint64_t SaturatedSum(uint64_t first, uint64_t second) {
-  return first > UINT64_MAX - second ? UINT64_MAX : first + second;
-}
 
 // What one setting costs, computed by the caller with the engine's own admission code, so that a suggested setting
 // can be tried before it is printed.
@@ -244,9 +240,6 @@ inline constexpr uint64_t kFitCacheFloor = 2048ull << 20;
 // allocator rounding, a GPU page pool or another program can take some MiB there. Only a fitted layout pays it: a
 // layout that fits keeps the exact check of the requested layout.
 inline constexpr uint64_t kFitMargin = 256ull << 20;
-// The native RoPE positions. A --ctx above it is a YaRN layout (the server sets the YaRN word from --ctx), so the fit
-// keeps --ctx above it: a lower --ctx would turn YaRN off without a word.
-inline constexpr int kFitPlainContext = kNativeCtx;
 
 enum class FitStep : uint8_t { kRequested, kCache, kStreams, kContext, kRefused };
 inline const char* FitStepName(FitStep step) {
@@ -261,7 +254,7 @@ inline const char* FitStepName(FitStep step) {
 }
 struct FitLimits {
   int min_streams = 1;    // the smallest slot count that the other options allow (--short-streams plus one)
-  int floor_context = 0;  // the fit keeps --ctx above this value (kFitPlainContext for a YaRN layout)
+  int floor_context = 0;  // the fit keeps --ctx above this value (the native context for a YaRN layout)
 };
 struct FitLayout {
   FitStep step = FitStep::kRequested;

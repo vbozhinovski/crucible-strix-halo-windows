@@ -1,6 +1,6 @@
 // CPU checks of the master numerics switch: CRUCIBLE_EXACT=1
 // hides every numerics switch, and a bad value fails instead of keeping option B.
-#include "../engine/layers/numerics.h"
+#include "../engine/layers/qsa_numerics.h"
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
@@ -15,7 +15,20 @@ template<class F> void Reject(F run) {
   assert(rejected);
 }
 int main() {
+  for (const char* mode : {"0", "1", "auto"}) {
+    setenv("CRUCIBLE_HEAD_SCREEN", mode, 1);
+    unsetenv("CRUCIBLE_EXACT");
+    bool forced = false;
+    assert(HeadScreenFromEnv(&forced) == (std::strcmp(mode, "0") != 0));
+    assert(forced == (std::strcmp(mode, "1") == 0));
+    setenv("CRUCIBLE_EXACT", "1", 1);
+    assert(!HeadScreenFromEnv(&forced) && !forced);
+  }
+  setenv("CRUCIBLE_HEAD_SCREEN", "invalid", 1);
+  Reject([] { (void)HeadScreenFromEnv(); });
+  unsetenv("CRUCIBLE_HEAD_SCREEN");
   unsetenv("CRUCIBLE_EXACT");
+  assert(HeadScreenFromEnv());
   setenv("CRUCIBLE_TEST_SWITCH","1",1);
   setenv("CRUCIBLE_TEST_INT","0",1);
   setenv("CRUCIBLE_TEST_LANDED","0",1);
@@ -92,6 +105,51 @@ int main() {
   assert(NumericsDefaultInt(Fixture("CRUCIBLE_TEST_INT"),2,1,0,2)==1);
   unsetenv("CRUCIBLE_TEST_INT");
   assert(NumericsDefaultInt(Fixture("CRUCIBLE_TEST_INT"),2,1,0,2)==1);
+  unsetenv("CRUCIBLE_EXACT");
+  // Runtime CRUCIBLE_QSA_POOL_BF16: auto enables BF16 on EXL3 only, keeps FP32 on FP8, and CRUCIBLE_EXACT=1 forces FP32.
+  unsetenv("CRUCIBLE_QSA_POOL_BF16");
+  assert(QsaPoolBf16FromEnv(/*native_fp8_bf16=*/false) == true);
+  assert(QsaPoolBf16FromEnv(/*native_fp8_bf16=*/true) == false);
+  setenv("CRUCIBLE_QSA_POOL_BF16", "0", 1);
+  assert(QsaPoolBf16FromEnv(false) == false);
+  assert(QsaPoolBf16FromEnv(true) == false);
+  setenv("CRUCIBLE_QSA_POOL_BF16", "1", 1);
+  assert(QsaPoolBf16FromEnv(false) == true);
+  assert(QsaPoolBf16FromEnv(true) == true);
+  setenv("CRUCIBLE_EXACT", "1", 1);
+  assert(QsaPoolBf16FromEnv(false) == false);
+  assert(QsaPoolBf16FromEnv(true) == false);
+  unsetenv("CRUCIBLE_EXACT");
+  setenv("CRUCIBLE_QSA_POOL_BF16", "bogus", 1);
+  Reject([] { QsaPoolBf16FromEnv(false); });
+  unsetenv("CRUCIBLE_QSA_POOL_BF16");
+  // Runtime CRUCIBLE_NEMO_REUSE_REPLY: default-on (unset/""/"1") in numerics B, "0" rolls back,
+  // CRUCIBLE_EXACT=1 ignores the switch, and invalid text fails closed in both modes.
+  unsetenv("CRUCIBLE_NEMO_REUSE_REPLY");
+  unsetenv("CRUCIBLE_EXACT");
+  assert(NemoReuseReplyFromEnv() == true);
+  setenv("CRUCIBLE_NEMO_REUSE_REPLY", "", 1);
+  assert(NemoReuseReplyFromEnv() == true);
+  setenv("CRUCIBLE_NEMO_REUSE_REPLY", "1", 1);
+  assert(NemoReuseReplyFromEnv() == true);
+  setenv("CRUCIBLE_NEMO_REUSE_REPLY", "0", 1);
+  assert(NemoReuseReplyFromEnv() == false);
+  setenv("CRUCIBLE_EXACT", "1", 1);
+  unsetenv("CRUCIBLE_NEMO_REUSE_REPLY");
+  assert(NemoReuseReplyFromEnv() == false);
+  for (const char* good : {"", "0", "1"}) {
+    setenv("CRUCIBLE_NEMO_REUSE_REPLY", good, 1);
+    assert(NemoReuseReplyFromEnv() == false);
+  }
+  for (const char* exact : {"", "1"}) {
+    if (*exact) setenv("CRUCIBLE_EXACT", exact, 1); else unsetenv("CRUCIBLE_EXACT");
+    for (const char* bad : {"true", "2", " 1", "on", "yes"}) {
+      setenv("CRUCIBLE_NEMO_REUSE_REPLY", bad, 1);
+      Reject([] { ValidateNumericsSwitches(); });
+      Reject([] { (void)NemoReuseReplyFromEnv(); });
+    }
+  }
+  unsetenv("CRUCIBLE_NEMO_REUSE_REPLY");
   unsetenv("CRUCIBLE_EXACT");
   ValidateNumericsSwitches();
   return 0;

@@ -26,6 +26,9 @@ struct GdnPrefill {
   // GdnScanSgprKernel, GdnScanGateKernel), for a piece of a GdnPrepEpi part: the host offsets q and k to the piece's
   // first row and passes the part's rows. 0: chunks * 64. The other arrays keep chunks * 64 rows.
   int qk_rows = 0;
+  // When true, q and k store packed __half elements inside the existing q/k buffers
+  // (part stride kGdnPrepPartFloats halfs, row stride 128 halfs).
+  bool qk_fp16 = false;
 };
 
 // The q/k prep of GdnLanesPrepQkKernel as the epilogue of the GDN input GEMM
@@ -44,11 +47,50 @@ struct GdnPrepEpi {
   float *q, *k;
   const float* conv;
   int R;             // launch rows
+  bool qk_fp16 = false;
+  bool skip_qk_store = false;
+  int cut = 0;
+  __device__ __forceinline__ bool StreamQk(const float* dst, int c0) const {
+    return dst == qkv && c0 < 4096;
+  }
+  __device__ __forceinline__ void StoreQkNormRow(int row, int c0, int lane, const float x[4]) const {
+    const int kh = (c0 & 2047) >> 7;
+    const bool is_k = c0 >= 2048;
+    float t;
+    {
+      // No FMA here: in the prep kernel a lane exchange separates each square from its first add.
+      // (__fmul_rn and __fadd_rn do not stop the contraction in HIP.)
+#pragma clang fp contract(off)
+      // WaveSum over the 32 columns of a prep wave: column pairs, then lanes 1, 2, 4 apart.
+      float v = (x[0] * x[0] + x[1] * x[1]) + (x[2] * x[2] + x[3] * x[3]);
+#pragma unroll
+      for (int m = 1; m < 8; m <<= 1) v += __shfl_xor(v, m);
+      // BlockSum: the wave sums in order (the zeros of the other half do not change the value).
+      t = __shfl(v, 0);
+      t += __shfl(v, 8); t += __shfl(v, 16); t += __shfl(v, 24);
+    }
+    const int part = row >> 11, r = row & 2047, rows = min(2048, (R - (part << 11) + 63) & ~63);
+    const float inv = rsqrtf(t + kEps);
+    float op[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) op[i] = is_k ? x[i] * inv : x[i] * inv * kHadNorm;
+    const size_t idx = (size_t)part * kGdnPrepPartFloats + ((size_t)kh * rows + r) * 128 + lane * 4;
+    if (qk_fp16) {
+      const __half2 h01 = __floats2half2_rn(op[0], op[1]);
+      const __half2 h23 = __floats2half2_rn(op[2], op[3]);
+      uint2 u;
+      u.x = *reinterpret_cast<const uint32_t*>(&h01);
+      u.y = *reinterpret_cast<const uint32_t*>(&h23);
+      *reinterpret_cast<uint2*>(reinterpret_cast<__half*>(is_k ? k : q) + idx) = u;
+      return;
+    }
+    const float4 o = make_float4(op[0], op[1], op[2], op[3]);
+    *reinterpret_cast<float4*>((is_k ? k : q) + idx) = o;
+  }
   __device__ void Run(const float* dst, int ldd, int m0, int m1, int c0) const {
     if (dst != qkv || c0 >= 4096) return;
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, waves = blockDim.x >> 5;
-    const int c = c0 + lane * 4, kh = (c0 & 2047) >> 7;
-    const bool is_k = c0 >= 2048;
+    const int c = c0 + lane * 4;
     float cw[4][4];
 #pragma unroll
     for (int i = 0; i < 4; ++i)
@@ -67,26 +109,7 @@ struct GdnPrepEpi {
         for (int tap = 0; tap < 4; ++tap) x[i] += cw[i][tap] * reinterpret_cast<const float*>(&raw[tap])[i];
         x[i] = Silu(x[i]);
       }
-      float t;
-      {
-        // No FMA here: in the prep kernel a lane exchange separates each square from its first add.
-        // (__fmul_rn and __fadd_rn do not stop the contraction in HIP.)
-#pragma clang fp contract(off)
-        // WaveSum over the 32 columns of a prep wave: column pairs, then lanes 1, 2, 4 apart.
-        float v = (x[0] * x[0] + x[1] * x[1]) + (x[2] * x[2] + x[3] * x[3]);
-#pragma unroll
-        for (int m = 1; m < 8; m <<= 1) v += __shfl_xor(v, m);
-        // BlockSum: the wave sums in order (the zeros of the other half do not change the value).
-        t = __shfl(v, 0);
-        t += __shfl(v, 8); t += __shfl(v, 16); t += __shfl(v, 24);
-      }
-      const int part = row >> 11, r = row & 2047, rows = min(2048, (R - (part << 11) + 63) & ~63);
-      const float inv = rsqrtf(t + kEps);
-      float4 o;
-      float* op = reinterpret_cast<float*>(&o);
-#pragma unroll
-      for (int i = 0; i < 4; ++i) op[i] = is_k ? x[i] * inv : x[i] * inv * kHadNorm;
-      *reinterpret_cast<float4*>((is_k ? k : q) + part * kGdnPrepPartFloats + ((size_t)kh * rows + r) * 128 + lane * 4) = o;
+      StoreQkNormRow(row, c0, lane, x);
     }
   }
 };
@@ -115,10 +138,15 @@ void LaunchHalfGemmOutWithEpi(const ::crucible::LinJob* lin, const ::crucible::H
 #if defined(MODULAR_BUILD) && !defined(MODULAR_GDN_TU)
 void LaunchGdnMaterialize(const std::vector<float*>& states, hipStream_t stream = nullptr);
 bool GdnScanGateFits();
+bool GdnWyWmmaFits();
 void LaunchGdnPrepQkHalo(GdnPrefill a, hipStream_t stream, int halo);
 void LaunchGdnScanGate(GdnPrefill a, unsigned long long* prog, unsigned gen, hipStream_t stream = nullptr, int halo = 0);
+void LaunchGdnWyWmma(GdnPrefill a, unsigned long long* prog, unsigned gen, hipStream_t stream = nullptr, int halo = 0);
 void LaunchGdnLanes(GdnPrefill a, hipStream_t stream = nullptr, bool sgpr = true, int halo = 0);
 void LaunchGdnMicro(GdnPrefill a, float* chunk_y, bool save_raw = false, hipStream_t stream = nullptr);
+void LaunchGdnLanesGateMod(GdnPrefill a, bool silu_gate, bool head_runs, hipStream_t stream = nullptr);
+void LaunchGdnPrefillGateMod(GdnPrefill a, bool silu_gate, hipStream_t stream = nullptr);
+void LaunchGdnScanSiluGateMod(GdnPrefill a, unsigned long long* prog, unsigned gen, hipStream_t stream = nullptr);
 #else
 // The lazy scale of head h at the launch start. 0 (a zeroed state) means 1.
 __device__ __forceinline__ float GdnLoadScale(const GdnPrefill& a, int h) {
@@ -343,37 +371,55 @@ __global__ void __launch_bounds__(128) GdnPrefillStateKernel(GdnPrefill a, int c
   }
 }
 
+// Helper macro keeps the exact body inside each __global__ (no wrapper call) so GdnPrefillGateKernel
+// keeps identical ISA; EARLY_RET=false avoids divergent __syncthreads() in GdnPrefillSiluGateKernel.
+#define GDN_PREFILL_GATE_BODY(GATE_FN, EARLY_RET)                                               \
+  __shared__ float red[8], output[128];                                                         \
+  const int h = blockIdx.x, r = blockIdx.y, t = threadIdx.x, j = t & 127;                       \
+  const size_t b = GdnBase(a, h, r / 64) + r % 64;                                              \
+  const float y = a.y[b * 128 + j];                                                             \
+  const float yy = BlockSum<256>(t < 128 ? y * y : 0.f, red);                                   \
+  if (t < 128) {                                                                                \
+    const float o = y * rsqrtf(yy / 128.f + kEps) * a.input.gamma[j]                            \
+        * GATE_FN(a.input.z[(size_t)r * kGdnValueWidth + h * 128 + j]);                         \
+    if constexpr (kQwen4Target) {                                                               \
+      if (!a.input.suh_out) {                                                                   \
+        a.input.xh_out[(size_t)r * kGdnValueWidth + h * 128 + j] = __float2half(o);             \
+        if constexpr (EARLY_RET) return;                                                        \
+      }                                                                                         \
+    }                                                                                           \
+    if (EARLY_RET || !kQwen4Target || a.input.suh_out)                                          \
+      output[j] = RoundH(RoundH(o) * __half2float(a.input.suh_out[h * 128 + j]));               \
+  }                                                                                             \
+  __syncthreads();                                                                              \
+  if constexpr (kQwen4Target) {                                                                 \
+    if (!a.input.suh_out) return;                                                               \
+  }                                                                                             \
+  if (t < 32) {                                                                                 \
+    float v[4];                                                                                 \
+    _Pragma("unroll")                                                                           \
+    for (int i = 0; i < 4; ++i) v[i] = output[t * 4 + i];                                       \
+    Wht128(v);                                                                                  \
+    _Pragma("unroll")                                                                           \
+    for (int i = 0; i < 4; ++i)                                                                 \
+      a.input.xh_out[(size_t)r * kGdnValueWidth + h * 128 + t * 4 + i] = __float2half(v[i] * kHadNorm); \
+  }
+
+#ifdef QWEN4_MODEL_TARGET
+inline constexpr bool kQwen4Target = true;
+#else
+inline constexpr bool kQwen4Target = false;
+#endif
+
 __global__ void __launch_bounds__(256) GdnPrefillGateKernel(GdnPrefill a) {
-  __shared__ float red[8], output[128];
-  const int h = blockIdx.x, r = blockIdx.y, t = threadIdx.x, j = t & 127;
-  const size_t b = GdnBase(a, h, r / 64) + r % 64;
-  const float y = a.y[b * 128 + j];
-  const float yy = BlockSum<256>(t < 128 ? y * y : 0.f, red);
-  if (t < 128) {
-    const float o = y * rsqrtf(yy / 128.f + kEps) * a.input.gamma[j]
-        * Sigmoid(a.input.z[(size_t)r * kGdnValueWidth + h * 128 + j]);
-#ifdef QWEN4_MODEL_TARGET
-    if (!a.input.suh_out) {
-      a.input.xh_out[(size_t)r * kGdnValueWidth + h * 128 + j] = __float2half(o);
-      return;
-    }
-#endif
-    output[j] = RoundH(RoundH(o) * __half2float(a.input.suh_out[h * 128 + j]));
-  }
-  __syncthreads();
-#ifdef QWEN4_MODEL_TARGET
-  if (!a.input.suh_out) return;
-#endif
-  if (t < 32) {
-    float v[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) v[i] = output[t * 4 + i];
-    Wht128(v);
-#pragma unroll
-    for (int i = 0; i < 4; ++i)
-      a.input.xh_out[(size_t)r * kGdnValueWidth + h * 128 + t * 4 + i] = __float2half(v[i] * kHadNorm);
-  }
+  GDN_PREFILL_GATE_BODY(Sigmoid, true)
 }
+
+template <int = 0>
+__global__ void __launch_bounds__(256) GdnPrefillSiluGateKernel(GdnPrefill a) {
+  GDN_PREFILL_GATE_BODY(Silu, false)
+}
+#undef GDN_PREFILL_GATE_BODY
 
 __global__ void GdnPrefillHistoryKernel(GdnPrefill a) {
   // the scan's end scale goes to the state after every scan block has read the old one.
@@ -399,9 +445,12 @@ __global__ void __launch_bounds__(128) GdnPersistentColumnKernel(GdnPrefill a) {
     keys[slot][j]=a.k[b*128+j];queries[slot][j]=a.q[b*128+j];
     __syncthreads();
     const float decay=expf(a.g[b]);
+    // The 128 state values stay live for the whole scan. Bound the number of outstanding
+    // LDS reads and reload keys for the update instead of retaining another 128 values.
     float m0=0,m1=0;
 #pragma unroll
     for (int i=0;i<64;++i) {
+      if (i % 8 == 0) asm volatile("" ::: "memory");
       lo[i]*=decay;hi[i]*=decay;
       m0+=lo[i]*keys[slot][i];m1+=hi[i]*keys[slot][64+i];
     }
@@ -409,6 +458,7 @@ __global__ void __launch_bounds__(128) GdnPersistentColumnKernel(GdnPrefill a) {
     float y0=0,y1=0;
 #pragma unroll
     for (int i=0;i<64;++i) {
+      if (i % 8 == 0) asm volatile("" ::: "memory");
       lo[i]+=keys[slot][i]*delta;hi[i]+=keys[slot][64+i]*delta;
       y0+=lo[i]*queries[slot][i];y1+=hi[i]*queries[slot][64+i];
     }
@@ -490,6 +540,7 @@ constexpr int kGdnPrepRows = 4;
 // step and xoff: block (x, y) takes rows step*y .. step*y+3 as block kind x+xoff. The halo
 // launch (step = the input GEMM's row tile, xoff 0) fills the q/k rows that GdnPrepEpi leaves
 // out; the g/beta launch has xoff 16.
+template <bool QkFp16 = false>
 __global__ void __launch_bounds__(256) GdnLanesPrepQkKernel(GdnPrefill a, int step = kGdnPrepRows, int xoff = 0) {
   __shared__ float red[8];
   const int r0 = blockIdx.y * step, t = threadIdx.x, bx = blockIdx.x + xoff;
@@ -520,15 +571,20 @@ __global__ void __launch_bounds__(256) GdnLanesPrepQkKernel(GdnPrefill a, int st
   for (int u = 0; u < kGdnPrepRows; ++u) {
     const int r = r0 + u;
     const size_t at = ((size_t)kh * rows + r) * 128 + j;
-    if (r >= a.input.R) { (half ? a.k : a.q)[at] = 0.f; continue; }  // uniform in the block
+    if (r >= a.input.R) {
+      if constexpr (QkFp16) reinterpret_cast<__half*>(half ? a.k : a.q)[at] = __float2half_rn(0.f);
+      else (half ? a.k : a.q)[at] = 0.f;
+      continue;  // uniform in the block
+    }
     float x = 0.f;
 #pragma unroll
     for (int tap = 0; tap < 4; ++tap) x += cw[tap] * raw[u + tap];
     x = Silu(x);
     const float sq = BlockSum<256>(half ? 0.f : x * x, red);
     const float sk = BlockSum<256>(half ? x * x : 0.f, red);
-    if (half) a.k[at] = x * rsqrtf(sk + kEps);
-    else a.q[at] = x * rsqrtf(sq + kEps) * kHadNorm;
+    const float val = half ? x * rsqrtf(sk + kEps) : x * rsqrtf(sq + kEps) * kHadNorm;
+    if constexpr (QkFp16) reinterpret_cast<__half*>(half ? a.k : a.q)[at] = __float2half_rn(val);
+    else (half ? a.k : a.q)[at] = val;
   }
 }
 
@@ -872,70 +928,77 @@ __global__ void __launch_bounds__(128) GdnScanSgprKernel(GdnPrefill a, const flo
 // HEAD_RUNS (the vscan path): a block takes 8 consecutive rows of one
 // head instead of 8 heads of one row, so its y reads are one 4 KB run and its
 // packed xh writes are 256-byte runs. Same arithmetic per element.
+#define GDN_LANES_GATE_BODY(GATE_FN)                                                                  \
+  const int w = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;                         \
+  int r, h;                                                                                           \
+  if constexpr (HEAD_RUNS) {                                                                          \
+    h = blockIdx.x % kGdnHeads; r = blockIdx.x / kGdnHeads * 8 + (threadIdx.x >> 5);                  \
+    if (r >= a.input.R) return;                                                                       \
+  } else {                                                                                            \
+    if (w >= a.input.R * kGdnHeads) return;                                                           \
+    r = w / kGdnHeads; h = w % kGdnHeads;                                                             \
+  }                                                                                                   \
+  const int j = lane * 4;                                                                             \
+  const size_t b = (size_t)h * a.chunks * 64 + r;                                                     \
+  const float4 yv = *reinterpret_cast<const float4*>(a.y + b * 128 + j);                              \
+  const float y[4] = {yv.x, yv.y, yv.z, yv.w};                                                        \
+  const float inv = rsqrtf(WaveSum(y[0]*y[0] + y[1]*y[1] + y[2]*y[2] + y[3]*y[3]) / 128.f + kEps);    \
+  float v[4];                                                                                         \
+  if constexpr (HEAD_RUNS) {                                                                          \
+    const float4 zv = *reinterpret_cast<const float4*>(a.input.z + (size_t)r * kGdnValueWidth + h * 128 + j); \
+    const float z[4] = {zv.x, zv.y, zv.z, zv.w};                                                      \
+    if constexpr (kQwen4Target) {                                                                     \
+      if (!a.input.suh_out) {                                                                         \
+        union { __half h[4]; uint2 u; } out;                                                          \
+        _Pragma("unroll")                                                                             \
+        for (int i = 0; i < 4; ++i) out.h[i] = __float2half(y[i] * inv * a.input.gamma[j + i] * GATE_FN(z[i])); \
+        *reinterpret_cast<uint2*>(a.input.xh_out + OutProjIndex(r, h * 128 + j, a.input.pack_rows, a.input.pack_off)) = out.u; \
+        return;                                                                                       \
+      }                                                                                               \
+    }                                                                                                 \
+    _Pragma("unroll")                                                                                 \
+    for (int i = 0; i < 4; ++i) {                                                                     \
+      const float o = y[i] * inv * a.input.gamma[j + i] * GATE_FN(z[i]);                              \
+      v[i] = RoundH(RoundH(o) * __half2float(a.input.suh_out[h * 128 + j + i]));                      \
+    }                                                                                                 \
+    Wht128(v);                                                                                        \
+    union { __half h[4]; uint2 u; } out;                                                              \
+    _Pragma("unroll")                                                                                 \
+    for (int i = 0; i < 4; ++i) out.h[i] = __float2half(v[i] * kHadNorm);                             \
+    *reinterpret_cast<uint2*>(a.input.xh_out + OutProjIndex(r, h * 128 + j, a.input.pack_rows, a.input.pack_off)) = out.u; \
+    return;                                                                                           \
+  }                                                                                                   \
+  if constexpr (kQwen4Target) {                                                                       \
+    if (!a.input.suh_out) {                                                                           \
+      _Pragma("unroll")                                                                               \
+      for (int i = 0; i < 4; ++i) {                                                                   \
+        const float o = y[i] * inv * a.input.gamma[j + i] * GATE_FN(a.input.z[(size_t)r * kGdnValueWidth + h * 128 + j + i]); \
+        a.input.xh_out[OutProjIndex(r, h * 128 + j + i, a.input.pack_rows, a.input.pack_off)] = __float2half(o); \
+      }                                                                                               \
+      return;                                                                                         \
+    }                                                                                                 \
+  }                                                                                                   \
+  _Pragma("unroll")                                                                                   \
+  for (int i = 0; i < 4; ++i) {                                                                       \
+    const float o = y[i] * inv * a.input.gamma[j + i] * GATE_FN(a.input.z[(size_t)r * kGdnValueWidth + h * 128 + j + i]); \
+    v[i] = RoundH(RoundH(o) * __half2float(a.input.suh_out[h * 128 + j + i]));                        \
+  }                                                                                                   \
+  Wht128(v);                                                                                          \
+  _Pragma("unroll")                                                                                   \
+  for (int i = 0; i < 4; ++i)                                                                         \
+    a.input.xh_out[OutProjIndex(r, h * 128 + j + i, a.input.pack_rows, a.input.pack_off)] =           \
+        __float2half(v[i] * kHadNorm);
+
 template <bool HEAD_RUNS = false>
 __global__ void __launch_bounds__(256) GdnLanesGateKernel(GdnPrefill a) {
-  const int w = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-  int r, h;
-  if constexpr (HEAD_RUNS) {
-    h = blockIdx.x % kGdnHeads; r = blockIdx.x / kGdnHeads * 8 + (threadIdx.x >> 5);
-    if (r >= a.input.R) return;
-  } else {
-    if (w >= a.input.R * kGdnHeads) return;
-    r = w / kGdnHeads; h = w % kGdnHeads;
-  }
-  const int j = lane * 4;
-  const size_t b = (size_t)h * a.chunks * 64 + r;
-  const float4 yv = *reinterpret_cast<const float4*>(a.y + b * 128 + j);
-  const float y[4] = {yv.x, yv.y, yv.z, yv.w};
-  const float inv = rsqrtf(WaveSum(y[0]*y[0] + y[1]*y[1] + y[2]*y[2] + y[3]*y[3]) / 128.f + kEps);
-  float v[4];
-  if constexpr (HEAD_RUNS) {
-    // One 16-byte z load and one 8-byte xh store per lane: the 4 columns of a
-    // lane are adjacent in both xh layouts (j % 4 == 0). Same values.
-    const float4 zv = *reinterpret_cast<const float4*>(a.input.z + (size_t)r * kGdnValueWidth + h * 128 + j);
-    const float z[4] = {zv.x, zv.y, zv.z, zv.w};
-#ifdef QWEN4_MODEL_TARGET
-    if (!a.input.suh_out) {
-      union { __half h[4]; uint2 u; } out;
-#pragma unroll
-      for (int i = 0; i < 4; ++i) out.h[i] = __float2half(y[i] * inv * a.input.gamma[j + i] * Sigmoid(z[i]));
-      *reinterpret_cast<uint2*>(a.input.xh_out + OutProjIndex(r, h * 128 + j, a.input.pack_rows, a.input.pack_off)) = out.u;
-      return;
-    }
-#endif
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const float o = y[i] * inv * a.input.gamma[j + i] * Sigmoid(z[i]);
-      v[i] = RoundH(RoundH(o) * __half2float(a.input.suh_out[h * 128 + j + i]));
-    }
-    Wht128(v);
-    union { __half h[4]; uint2 u; } out;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) out.h[i] = __float2half(v[i] * kHadNorm);
-    *reinterpret_cast<uint2*>(a.input.xh_out + OutProjIndex(r, h * 128 + j, a.input.pack_rows, a.input.pack_off)) = out.u;
-    return;
-  }
-#ifdef QWEN4_MODEL_TARGET
-  if (!a.input.suh_out) {
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const float o = y[i] * inv * a.input.gamma[j + i] * Sigmoid(a.input.z[(size_t)r * kGdnValueWidth + h * 128 + j + i]);
-      a.input.xh_out[OutProjIndex(r, h * 128 + j + i, a.input.pack_rows, a.input.pack_off)] = __float2half(o);
-    }
-    return;
-  }
-#endif
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const float o = y[i] * inv * a.input.gamma[j + i] * Sigmoid(a.input.z[(size_t)r * kGdnValueWidth + h * 128 + j + i]);
-    v[i] = RoundH(RoundH(o) * __half2float(a.input.suh_out[h * 128 + j + i]));
-  }
-  Wht128(v);
-#pragma unroll
-  for (int i = 0; i < 4; ++i)
-    a.input.xh_out[OutProjIndex(r, h * 128 + j + i, a.input.pack_rows, a.input.pack_off)] =
-        __float2half(v[i] * kHadNorm);
+  GDN_LANES_GATE_BODY(Sigmoid)
 }
+
+template <bool HEAD_RUNS = false>
+__global__ void __launch_bounds__(256) GdnLanesSiluGateKernel(GdnPrefill a) {
+  GDN_LANES_GATE_BODY(Silu)
+}
+#undef GDN_LANES_GATE_BODY
 
 // The gate of one (row r, head h) by one full wave, as in GdnLanesGateKernel<true>: lane t keeps
 // y[4t..4t+3], the same expression per element, the same WaveSum and Wht128.
@@ -952,14 +1015,26 @@ constexpr bool kGdnLaneOpaque = true;
 #else
 constexpr bool kGdnLaneOpaque = false;
 #endif
+// ROCm 10.2 (clang 24) drops s_load_b512 for kv and serializes the y0/y1 FMA chains in
+// GdnScanGateKernel; restoring both via address_space(4) and VOPD pairing cuts R=2048
+// fused_kernel time by 12.4% to 16.1% on 10.2. Guard both to clang >= 24 so clang 22
+// keeps the exact pre-retune ISA.
+#if defined(__clang_major__) && __clang_major__ >= 24
+#define GDN_SCAN_GATE_CLANG24_RETUNE 1
+#else
+#define GDN_SCAN_GATE_CLANG24_RETUNE 0
+#endif
 __device__ __forceinline__ int GdnLaneZero() {
   if constexpr (!kGdnLaneOpaque) return 0;
   int z;
   asm volatile("s_mov_b32 %0, 0" : "=s"(z));
   return z;
 }
+__device__ __forceinline__ float GdnScaleAt(const float* hs, int idx) { return hs[idx]; }
+__device__ __forceinline__ float GdnScaleAt(const __half* hs, int idx) { return __half2float(hs[idx]); }
+template <bool SiluGate = false, class HsT = float>
 __device__ __forceinline__ void GdnGateRow(const GdnPrefill& a, int r, int h, float4 yv, float4 zv,
-                                           const float* gam, const float* hs) {
+                                           const float* gam, const HsT* hs) {
   const int lane = (threadIdx.x & 31) + GdnLaneZero(), j = lane * 4;
   const float y[4] = {yv.x, yv.y, yv.z, yv.w};
   // WaveSum and Wht128 with DPP moves: the same sums in the same order (bitwise equal values).
@@ -967,22 +1042,25 @@ __device__ __forceinline__ void GdnGateRow(const GdnPrefill& a, int r, int h, fl
   ss += XorLane<1>(ss); ss += XorLane<2>(ss); ss += XorLane<4>(ss); ss += XorLane<8>(ss); ss += XorLane<16>(ss);
   const float inv = rsqrtf(ss / 128.f + kEps);
   const float z[4] = {zv.x, zv.y, zv.z, zv.w};
-#ifdef QWEN4_MODEL_TARGET
   if (!a.input.suh_out) {
     union { __half h[4]; uint2 u; } out;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) out.h[i] = __float2half(y[i] * inv * gam[j + i] * Sigmoid(z[i]));
+    for (int i = 0; i < 4; ++i) {
+      if constexpr (SiluGate) out.h[i] = __float2half(y[i] * inv * gam[j + i] * Silu(z[i]));
+      else out.h[i] = __float2half(y[i] * inv * gam[j + i] * Sigmoid(z[i]));
+    }
     *reinterpret_cast<uint2*>(a.input.xh_out + OutProjIndex(r, h * 128 + j, a.input.pack_rows, a.input.pack_off)) = out.u;
     return;
   }
-#endif
   // LinInLane<false, true>'s arithmetic, written per element: through LinInLane the fused kernel is
   // 85 us per 2,048-row part slower (bench/gdn_pipe run11; the same values).
   float v[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    const float o = y[i] * inv * gam[j + i] * Sigmoid(z[i]);
-    v[i] = RoundH(RoundH(o) * hs[j + i]);
+    float o;
+    if constexpr (SiluGate) o = y[i] * inv * gam[j + i] * Silu(z[i]);
+    else o = y[i] * inv * gam[j + i] * Sigmoid(z[i]);
+    v[i] = RoundH(RoundH(o) * GdnScaleAt(hs, j + i));
   }
   if constexpr (kGdnLaneOpaque) Wht128DppLane(v, lane);
   else Wht128Dpp(v);  // the 7.2.4 instructions of before (Wht128DppLane gives 7.2.4 other VGPRs)
@@ -1008,9 +1086,12 @@ constexpr int kGdnGateGroup = 16, kGdnGateLag = 3;
 // GRID4: every anchor row of the launch is a multiple of 4 (GdnFirstAnchor and the anchor; a cold prefill), so the
 // lazy-scale reset runs once at the top of a 4-row block instead of a check in every step (the per-step reset code
 // costs about 5% of the kernel). The reset is at the same point of the row's arithmetic either way.
+// PROBE bit 8 selects SiLU output gate (Qwen4-27B dense); default PROBE=0 keeps identical Sigmoid ISA.
+constexpr int kGdnScanProbeSilu = 8;
 template <int PROBE = 0, bool QDB = false, bool GRID4 = true>
 __global__ void __launch_bounds__(128, 10) GdnScanGateKernel(GdnPrefill a, const float* __restrict__ kv,
                                                           unsigned long long* prog, unsigned gen) {
+  constexpr bool kSiluGate = (PROBE & kGdnScanProbeSilu) != 0;
   __shared__ float4 memx[2][32], yx[2][32];
   __shared__ float vx[2][4][32], gam[128], hs[128];
   const int h=blockIdx.x>>2, hb=blockIdx.x&3, lane=threadIdx.x&31, sub=__builtin_amdgcn_readfirstlane(threadIdx.x>>5);
@@ -1082,8 +1163,23 @@ __global__ void __launch_bounds__(128, 10) GdnScanGateKernel(GdnPrefill a, const
   };
   auto kl=[&](float (&kd)[32],int r) {
     const float* kp=kv+(kbase+r)*128+sub*32;
+#if GDN_SCAN_GATE_CLANG24_RETUNE
+    // A full scalar key spills gate addresses. Keep one 64-byte scalar load and use four
+    // vector loads for the other half. The 144 VGPR ceiling keeps all 192 scan blocks resident.
+    using Cf = const __attribute__((address_space(4))) float;
+    const Cf* ks=reinterpret_cast<const Cf*>(reinterpret_cast<uintptr_t>(kp));
+#pragma unroll
+    for (int i=0;i<16;++i) kd[i]=ks[i];
+    const float4* vec=reinterpret_cast<const float4*>(kp);
+#pragma unroll
+    for (int i=4;i<8;++i) {
+      const float4 v=vec[i];
+      kd[4*i]=v.x; kd[4*i+1]=v.y; kd[4*i+2]=v.z; kd[4*i+3]=v.w;
+    }
+#else
 #pragma unroll
     for (int i=0;i<32;++i) kd[i]=kp[i];
+#endif
   };
   auto ql=[&](float (&qd)[32],int r) {
     const float4* qp=reinterpret_cast<const float4*>(a.q+(kbase+r)*128+sub*32);
@@ -1130,15 +1226,30 @@ __global__ void __launch_bounds__(128, 10) GdnScanGateKernel(GdnPrefill a, const
     const float4 m4=memx[r&1][lane];
     const float mem=(m4.x+m4.y)+(m4.z+m4.w), v=vx[slot][u][lane];
     const float delta=beta*(v-mem*scale), d=delta/scale;
+#if GDN_SCAN_GATE_CLANG24_RETUNE
+    if constexpr (u<3 && QDB) ql(qb[P^1],min(r+1,R-1)+oz());
+#else
     int z;
     asm volatile("s_mov_b32 %0, 0" : "=s"(z) : "v"(d));
     kl(kb[P^1],min(r+1,R-1)+z);
     if constexpr (u<3 && QDB) ql(qb[P^1],min(r+1,R-1)+z);
+#endif
     float y0=0,y1=0;
 #pragma unroll
     for (int i=0;i<32;i+=2) {
       S[i]+=k[i]*d;S[i+1]+=k[i+1]*d;
       y0+=S[i]*q[i];y1+=S[i+1]*q[i+1];
+#if GDN_SCAN_GATE_CLANG24_RETUNE
+      // Keep y0 and y1 interleaved so clang 24 pairs them into v_dual_fmac_f32 instead of serializing each chain.
+      asm volatile("" : "+v"(y0), "+v"(y1));
+      // After eight pairs the scalar half of k is dead. Fetch the next key now so its
+      // latency overlaps the remaining updates without two live scalar halves.
+      if (i+2==16) {
+        int z;
+        asm volatile("s_mov_b32 %0, 0" : "=s"(z) : "v"(y0), "v"(y1));
+        kl(kb[P^1],min(r+1,R-1)+z);
+      }
+#endif
     }
     reinterpret_cast<float*>(&yx[r&1][lane])[sub]=y0+y1;
     pscale=scale;
@@ -1161,7 +1272,7 @@ __global__ void __launch_bounds__(128, 10) GdnScanGateKernel(GdnPrefill a, const
         if constexpr (!(PROBE&1)) wait(rr-hb*4-sub+kGdnGateGroup);
         yn=PROBE&2 ? zn : yrow(rr+oz());
       }
-      if ((rs&(kGdnGateGroup-1))==4 && !(PROBE&4)) GdnGateRow(a,rr,h,yn,zn,gam+oz(),hs+oz());
+      if ((rs&(kGdnGateGroup-1))==4 && !(PROBE&4)) GdnGateRow<kSiluGate>(a,rr,h,yn,zn,gam+oz(),hs+oz());
     }
     if constexpr (QDB) ql(qb[0],r0);
     step(std::integral_constant<int,0>{},r0,slot,dq,bq);
@@ -1188,7 +1299,7 @@ __global__ void __launch_bounds__(128, 10) GdnScanGateKernel(GdnPrefill a, const
   // The groups the loop did not gate: it gated groups 0 .. (R-1-stagger)/16-3.
   const int done=max(0,(R-1-stagger)/kGdnGateGroup-(kGdnGateLag-1));
   wait(R);
-  for (int rr=done*kGdnGateGroup+hb*4+sub;rr<R;rr+=kGdnGateGroup) GdnGateRow(a,rr,h,yrow(rr),zrow(rr),gam,hs);
+  for (int rr=done*kGdnGateGroup+hb*4+sub;rr<R;rr+=kGdnGateGroup) GdnGateRow<kSiluGate>(a,rr,h,yrow(rr),zrow(rr),gam,hs);
 }
 
 // vscan: the v conv in the scan, the only lazy path since train 20. Same values bit for bit as
@@ -1208,12 +1319,16 @@ inline void LaunchGdnPrepQk(GdnPrefill a,hipStream_t stream,int halo) {
   if (halo>0) {
 #ifndef GDN_PREP_EPI_BENCH_MUTANT
     // qk_rows: a piece of a part, whose halo rows the host prepped for the whole part (LaunchGdnPrepQkHalo).
-    if (!a.qk_rows) GdnLanesPrepQkKernel<<<dim3(16,(a.input.R+halo-1)/halo),256,0,stream>>>(a,halo,0);
+    if (!a.qk_rows) {
+      if (a.qk_fp16) GdnLanesPrepQkKernel<true><<<dim3(16,(a.input.R+halo-1)/halo),256,0,stream>>>(a,halo,0);
+      else GdnLanesPrepQkKernel<false><<<dim3(16,(a.input.R+halo-1)/halo),256,0,stream>>>(a,halo,0);
+    }
 #endif  // the bench mutant drops the halo rows: the check must fail
-    GdnLanesPrepQkKernel<<<dim3(1,a.chunks*64/kGdnPrepRows),256,0,stream>>>(a,kGdnPrepRows,16);
+    GdnLanesPrepQkKernel<false><<<dim3(1,a.chunks*64/kGdnPrepRows),256,0,stream>>>(a,kGdnPrepRows,16);
   } else {
     RequireGdnDenseQk(a);
-    GdnLanesPrepQkKernel<<<dim3(16+1,a.chunks*64/kGdnPrepRows),256,0,stream>>>(a);
+    if (a.qk_fp16) GdnLanesPrepQkKernel<true><<<dim3(16+1,a.chunks*64/kGdnPrepRows),256,0,stream>>>(a);
+    else GdnLanesPrepQkKernel<false><<<dim3(16+1,a.chunks*64/kGdnPrepRows),256,0,stream>>>(a);
   }
 }
 
@@ -1228,7 +1343,11 @@ void LaunchGdnPrepQkHalo(GdnPrefill a,hipStream_t stream,int halo) {
     std::fprintf(stderr,"GDN prep epilogue: the halo of a part needs a row tile that divides 2,048\n");
     std::abort();
   }
-  GdnLanesPrepQkKernel<<<dim3(16,(a.input.R+halo-1)/halo),256,0,stream>>>(a,halo,0);
+  if (a.qk_fp16) {
+    GdnLanesPrepQkKernel<true><<<dim3(16,(a.input.R+halo-1)/halo),256,0,stream>>>(a,halo,0);
+    return;
+  }
+  GdnLanesPrepQkKernel<false><<<dim3(16,(a.input.R+halo-1)/halo),256,0,stream>>>(a,halo,0);
 }
 
 #ifndef MODULAR_BUILD
@@ -1297,6 +1416,573 @@ void LaunchGdnScanGate(GdnPrefill a,unsigned long long* prog,unsigned gen,hipStr
   GdnPrefillHistoryKernel<<<kGdnQkvWidth/256,256,0,stream>>>(a);
 }
 
+// Fused Chunk-32 Wave32 FP16 WMMA WY/UT GDN prefill kernel (D=128, 2 blocks/head x 128 threads, 28,160 B LDS, SCRATCH=0).
+// Keeps packed FP16 recurrent state S[128][64] resident in registers across the entire R-row part, runs K@S, K@K^T, Q@K^T,
+// L10@U0, Q@S, A@U, and K_end^T@U on native gfx1151 16x16x16 WMMA tensor cores, uses a 1 MiB L2-resident 4-slot FP16 ring
+// inside a.y for zero-DRAM-roundtrip lagged RMSNorm+gate+WHT128 directly into packed xh_out, and overlaps Q@K^T with FwdSub.
+namespace detail_wy {
+using H16 = _Float16 __attribute__((ext_vector_type(16)));
+using F8  = float __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ int Swiz128(int row, int col) { return col ^ ((row & 7) << 3); }
+
+__device__ __forceinline__ H16 SH2ToWmmaB(const uint32_t s[4], int half_w) {
+  H16 b;
+  uint32_t* bu = reinterpret_cast<uint32_t*>(&b);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t my = s[i];
+    const uint32_t pt = __shfl_xor(my, 16);
+    const uint32_t ev = half_w ? pt : my;
+    const uint32_t od = half_w ? my : pt;
+    bu[2 * i]     = __builtin_amdgcn_perm(od, ev, 0x05040100u);
+    bu[2 * i + 1] = __builtin_amdgcn_perm(od, ev, 0x07060302u);
+  }
+  return b;
+}
+
+__device__ __forceinline__ F8 SH2ToF8(const uint32_t s[4], float scale) {
+  F8 f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const __half2 h2 = *reinterpret_cast<const __half2*>(&s[i]);
+    const float2 v = __half22float2(h2);
+    f[2 * i]     = v.x * scale;
+    f[2 * i + 1] = v.y * scale;
+  }
+  return f;
+}
+
+__device__ __forceinline__ void F8ToSH2(const F8& f, uint32_t s[4]) {
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const __half2 h2 = __floats2half2_rn(f[2 * i], f[2 * i + 1]);
+    s[i] = *reinterpret_cast<const uint32_t*>(&h2);
+  }
+}
+
+__device__ __forceinline__ H16 LdKSwiz128(const __half* s_mat, int row, int k0) {
+  H16 v;
+  uint4* dst = reinterpret_cast<uint4*>(&v);
+  dst[0] = *reinterpret_cast<const uint4*>(s_mat + row * 128 + Swiz128(row, k0));
+  dst[1] = *reinterpret_cast<const uint4*>(s_mat + row * 128 + Swiz128(row, k0 + 8));
+  return v;
+}
+
+__device__ __forceinline__ H16 LdStrided16(const __half* base, int row, int stride, int col0) {
+  H16 v;
+  uint4* dst = reinterpret_cast<uint4*>(&v);
+  dst[0] = *reinterpret_cast<const uint4*>(base + row * stride + col0);
+  dst[1] = *reinterpret_cast<const uint4*>(base + row * stride + col0 + 8);
+  return v;
+}
+}  // namespace detail_wy
+
+template <bool SiluGate = false, bool QkFp16 = false>
+__global__ void __launch_bounds__(128, 4) GdnPrefillWyWmmaKernel(
+    GdnPrefill a, unsigned long long* prog, unsigned gen) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  using detail_wy::F8;
+  using detail_wy::H16;
+  using detail_wy::LdKSwiz128;
+  using detail_wy::LdStrided16;
+  using detail_wy::SH2ToF8;
+  using detail_wy::SH2ToWmmaB;
+  using detail_wy::F8ToSH2;
+  using detail_wy::Swiz128;
+
+  constexpr int BT = 32;
+  constexpr int U_STR = 40;
+  constexpr int LA_STR = 40;
+
+#ifdef QWEN4_MODEL_TARGET
+  // Qwen4 (32 heads, 64 blocks) achieves full 4 blk/WGP = 80 >= 64 occupancy with s_gam/s_hs/s_A in LDS
+  // (28,160 B LDS, 0 SGPR spills on ROCm 10.2).
+  __shared__ alignas(16) __half s_K[BT * 128];
+  __shared__ alignas(16) __half s_Q[BT * 128];
+  __shared__ alignas(16) __half s_UT[64 * U_STR];
+  __shared__ alignas(16) __half s_L[BT * LA_STR];
+  __shared__ alignas(16) __half s_A[BT * LA_STR];
+  __shared__ float s_g[BT], s_eg[BT], s_beta[BT], s_end_sc[BT];
+  __shared__ float s_gam[128], s_hs[128];
+#else
+  // Compact LDS (25,856 B <= 26,214 B) fits 5 resident blocks/WGP = 100 >= 96 blocks on Flash-Next (48 heads):
+  // A(0,0) occupies s_L's unused upper-right quadrant (rows 0..15, cols 16..31), A(1,0..1) live in 16-row s_A1,
+  // and gamma / suh_out read directly from L0/L1 constant cache inside gate_chunk.
+  __shared__ alignas(16) __half s_K[BT * 128];
+  __shared__ alignas(16) __half s_Q[BT * 128];
+  __shared__ alignas(16) __half s_UT[64 * U_STR];
+  __shared__ alignas(16) __half s_L[BT * LA_STR];
+  __shared__ alignas(16) __half s_A1[16 * LA_STR];
+  __shared__ float s_g[BT], s_eg[BT], s_beta[BT], s_end_sc[BT];
+#endif
+
+  const int R = a.input.R;
+  if (R <= 0) return;
+
+  const int h = blockIdx.x >> 1;
+  const int vh = blockIdx.x & 1;
+  const int v_blk = vh * 64;
+  const int tid = threadIdx.x;
+  const int w = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int lane = tid & 31;
+  const int col = lane & 15;
+  const int half_w = lane >> 4;
+
+  const size_t rows = (size_t)a.chunks * 64;
+  const size_t base = (size_t)h * rows;
+  const size_t kbase = (size_t)(h / kGdnVPerK) * (a.qk_rows ? a.qk_rows : rows);
+  const float* q_head = a.q + kbase * 128;
+  const float* k_head = a.k + kbase * 128;
+  const __half* q_head_h = reinterpret_cast<const __half*>(a.q) + kbase * 128;
+  const __half* k_head_h = reinterpret_cast<const __half*>(a.k) + kbase * 128;
+  const float* g_head = a.g + base;
+  const float* b_head = a.beta + base;
+  const int v_ch_base = 2 * kGdnKeyHeads * 128 + h * 128 + v_blk;
+
+  // 4-slot ring buffer inside a.y for head h (rows >= 64 -> >= 32 KiB per head == 4 * 32 * 128 halfs).
+  __half* y_ring = reinterpret_cast<__half*>(a.y + base * 128);
+#ifdef QWEN4_MODEL_TARGET
+  s_gam[tid] = a.input.gamma[tid];
+  if (a.input.suh_out) {
+    __half t[4];
+    LinScaleLane(a.input.suh_out + h * 128, lane * 4, t);
+    if (w == 0) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) s_hs[lane * 4 + i] = __half2float(t[i]);
+    }
+  }
+#else
+  const __half* hs_head = a.input.suh_out ? (a.input.suh_out + h * 128) : nullptr;
+#endif
+
+  float* state_h = a.input.state + (size_t)h * 128 * 128;
+  const float init_scale = GdnLoadScale(a, h);
+  // WY stores materialized state. Only the subsequent history kernel reads carry, so finish
+  // its constant store here instead of keeping a 64-bit pointer live across every chunk.
+  if (a.anchor && vh == 0 && tid == 0) a.carry[h] = 1.f;
+  uint32_t S_h2[8][4];
+  const int v_col = v_blk + w * 16 + col;
+#pragma unroll 1
+  for (int kt = 0; kt < 8; ++kt) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float f0 = state_h[(kt * 16 + half_w + 4 * i) * 128 + v_col] * init_scale;
+      const float f1 = state_h[(kt * 16 + half_w + 4 * i + 2) * 128 + v_col] * init_scale;
+      const __half2 h2 = __floats2half2_rn(f0, f1);
+      S_h2[kt][i] = *reinterpret_cast<const uint32_t*>(&h2);
+    }
+  }
+
+  const unsigned long long tag = (unsigned long long)gen << 32;
+  auto publish = [&](int done_chunks) {
+    // Drain every wave's global_store_b16 to y_ring before tid == 0 publishes prog.
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    if (tid == 0) {
+      __hip_atomic_store(prog + h * 2 + vh, tag | (unsigned)done_chunks, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+  };
+  auto wait_partner = [&](int need_chunks) {
+    if (tid == 0) {
+      const int partner = h * 2 + (vh ^ 1);
+      for (;;) {
+        const unsigned long long v = __hip_atomic_load(prog + partner, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        if ((v >> 32) == gen && (unsigned)v >= (unsigned)need_chunks) break;
+        __builtin_amdgcn_s_sleep(1);
+      }
+      __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    }
+    __syncthreads();
+    // Invalidate GL0/GL1 on all waves before reading the partner's reused 4-slot y_ring lines.
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+  };
+
+  auto gate_chunk = [&](int gc) {
+    const int gr0 = gc * BT;
+    const __half* y_slot = y_ring + (size_t)(gc & 3) * (BT * 128);
+    const int r_start = vh * (BT / 2) + w * 4;
+#pragma unroll 1
+    for (int i = 0; i < 4; ++i) {
+      const int rr = gr0 + r_start + i;
+      if (rr < R) {
+        const uint2 yu = *reinterpret_cast<const uint2*>(y_slot + (size_t)(r_start + i) * 128 + lane * 4);
+        const __half* yh = reinterpret_cast<const __half*>(&yu);
+        const float4 yv = make_float4(__half2float(yh[0]), __half2float(yh[1]), __half2float(yh[2]), __half2float(yh[3]));
+        const float4 zv = *reinterpret_cast<const float4*>(a.input.z + (size_t)rr * kGdnValueWidth + h * 128 + lane * 4);
+#ifdef QWEN4_MODEL_TARGET
+        GdnGateRow<SiluGate>(a, rr, h, yv, zv, s_gam, s_hs);
+#else
+        GdnGateRow<SiluGate>(a, rr, h, yv, zv, a.input.gamma, hs_head);
+#endif
+      }
+    }
+  };
+
+  __syncthreads();
+  const int nchunks = (R + BT - 1) / BT;
+
+  for (int c = 0; c < nchunks; ++c) {
+    const int r0 = c * BT;
+    const int clen = min(BT, R - r0);
+
+    if (tid < BT) {
+      const float gv = (tid < clen) ? g_head[r0 + tid] : 0.f;
+      const float bv = (tid < clen) ? b_head[r0 + tid] : 0.f;
+      float gsum = gv;
+      for (int off = 1; off < 32; off <<= 1) {
+        const float up = __shfl_up(gsum, off);
+        if (lane >= off) gsum += up;
+      }
+      s_g[tid] = gsum;
+      s_eg[tid] = expf(gsum);
+      s_beta[tid] = bv;
+    }
+
+    // Coalesced float4 depthwise conv1d + SiLU on v into s_UT[v][t]
+    {
+      const int rg = tid >> 4;
+      const int c4 = (tid & 15) * 4;
+      const int ch0 = v_ch_base + c4;
+      const int r_base = rg * 4;
+      auto ld_qkv4 = [&](int rr) -> float4 {
+        if (rr >= 0) return (rr < R) ? *reinterpret_cast<const float4*>(a.input.qkv + (size_t)rr * kGdnQkvWidth + ch0) : make_float4(0, 0, 0, 0);
+        const int p = a.input.pos0 + rr;
+        return (p >= 0) ? *reinterpret_cast<const float4*>(a.input.hist + (size_t)(p & 15) * kGdnQkvWidth + ch0) : make_float4(0, 0, 0, 0);
+      };
+      const float4 x0 = ld_qkv4(r0 + r_base - 3);
+      const float4 x1 = ld_qkv4(r0 + r_base - 2);
+      const float4 x2 = ld_qkv4(r0 + r_base - 1);
+      const float4 x3 = ld_qkv4(r0 + r_base + 0);
+      const float4 x4 = ld_qkv4(r0 + r_base + 1);
+      const float4 x5 = ld_qkv4(r0 + r_base + 2);
+      const float4 x6 = ld_qkv4(r0 + r_base + 3);
+      const float4 cw0 = *reinterpret_cast<const float4*>(a.input.conv + (ch0 + 0) * 4);
+      const float4 cw1 = *reinterpret_cast<const float4*>(a.input.conv + (ch0 + 1) * 4);
+      const float4 cw2 = *reinterpret_cast<const float4*>(a.input.conv + (ch0 + 2) * 4);
+      const float4 cw3 = *reinterpret_cast<const float4*>(a.input.conv + (ch0 + 3) * 4);
+      auto store_col = [&](int m, float4 cw, float a0, float a1, float a2, float a3, float a4, float a5, float a6) {
+        const float v0 = (r_base + 0 < clen) ? Silu(cw.x * a0 + cw.y * a1 + cw.z * a2 + cw.w * a3) : 0.f;
+        const float v1 = (r_base + 1 < clen) ? Silu(cw.x * a1 + cw.y * a2 + cw.z * a3 + cw.w * a4) : 0.f;
+        const float v2 = (r_base + 2 < clen) ? Silu(cw.x * a2 + cw.y * a3 + cw.z * a4 + cw.w * a5) : 0.f;
+        const float v3 = (r_base + 3 < clen) ? Silu(cw.x * a3 + cw.y * a4 + cw.z * a5 + cw.w * a6) : 0.f;
+        const __half2 h01 = __floats2half2_rn(v0, v1), h23 = __floats2half2_rn(v2, v3);
+        uint2 u2;
+        u2.x = *reinterpret_cast<const uint32_t*>(&h01);
+        u2.y = *reinterpret_cast<const uint32_t*>(&h23);
+        *reinterpret_cast<uint2*>(s_UT + (c4 + m) * U_STR + r_base) = u2;
+      };
+      store_col(0, cw0, x0.x, x1.x, x2.x, x3.x, x4.x, x5.x, x6.x);
+      store_col(1, cw1, x0.y, x1.y, x2.y, x3.y, x4.y, x5.y, x6.y);
+      store_col(2, cw2, x0.z, x1.z, x2.z, x3.z, x4.z, x5.z, x6.z);
+      store_col(3, cw3, x0.w, x1.w, x2.w, x3.w, x4.w, x5.w, x6.w);
+    }
+
+    const int l_row0 = tid >> 4;
+    const int l_k0 = (tid & 15) * 8;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const int r = l_row0 + p * 8;
+      const bool valid = r < clen;
+      if constexpr (QkFp16) {
+        const uint4 kv = valid ? *reinterpret_cast<const uint4*>(k_head_h + (size_t)(r0 + r) * 128 + l_k0)
+                               : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(s_K + r * 128 + Swiz128(r, l_k0)) = kv;
+      } else {
+        const float4 k0 = valid ? *reinterpret_cast<const float4*>(k_head + (size_t)(r0 + r) * 128 + l_k0) : make_float4(0, 0, 0, 0);
+        const float4 k1 = valid ? *reinterpret_cast<const float4*>(k_head + (size_t)(r0 + r) * 128 + l_k0 + 4) : make_float4(0, 0, 0, 0);
+        const __half2 kh[4] = {__floats2half2_rn(k0.x, k0.y), __floats2half2_rn(k0.z, k0.w),
+                               __floats2half2_rn(k1.x, k1.y), __floats2half2_rn(k1.z, k1.w)};
+        *reinterpret_cast<uint4*>(s_K + r * 128 + Swiz128(r, l_k0)) = *reinterpret_cast<const uint4*>(kh);
+      }
+    }
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const int r = l_row0 + p * 8;
+      const bool valid = r < clen;
+      if constexpr (QkFp16) {
+        const uint4 qv = valid ? *reinterpret_cast<const uint4*>(q_head_h + (size_t)(r0 + r) * 128 + l_k0)
+                               : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(s_Q + r * 128 + Swiz128(r, l_k0)) = qv;
+      } else {
+        const float4 q0 = valid ? *reinterpret_cast<const float4*>(q_head + (size_t)(r0 + r) * 128 + l_k0) : make_float4(0, 0, 0, 0);
+        const float4 q1 = valid ? *reinterpret_cast<const float4*>(q_head + (size_t)(r0 + r) * 128 + l_k0 + 4) : make_float4(0, 0, 0, 0);
+        const __half2 qh[4] = {__floats2half2_rn(q0.x, q0.y), __floats2half2_rn(q0.z, q0.w),
+                               __floats2half2_rn(q1.x, q1.y), __floats2half2_rn(q1.z, q1.w)};
+        *reinterpret_cast<uint4*>(s_Q + r * 128 + Swiz128(r, l_k0)) = *reinterpret_cast<const uint4*>(qh);
+      }
+    }
+    __syncthreads();
+    if (tid < BT) {
+      const float g_end = s_g[clen - 1];
+      s_end_sc[tid] = (tid < clen) ? expf(g_end - s_g[tid]) : 0.f;
+    }
+
+    // U0 = beta * (v - exp(g) * (K @ S)) in-place in s_UT
+    {
+      F8 acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
+      F8 acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 2
+      for (int kt = 0; kt < 8; ++kt) {
+        const H16 sb = SH2ToWmmaB(S_h2[kt], half_w);
+        const H16 ka0 = LdKSwiz128(s_K, col, kt * 16);
+        const H16 ka1 = LdKSwiz128(s_K, 16 + col, kt * 16);
+        acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ka0, sb, acc0);
+        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ka1, sb, acc1);
+      }
+      const int v_loc = w * 16 + col;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int r0i = half_w + 2 * i;
+        const float v0 = __half2float(s_UT[v_loc * U_STR + r0i]);
+        s_UT[v_loc * U_STR + r0i] = __float2half(s_beta[r0i] * (v0 - s_eg[r0i] * acc0[i]));
+
+        const int r1i = 16 + r0i;
+        const float v1 = __half2float(s_UT[v_loc * U_STR + r1i]);
+        s_UT[v_loc * U_STR + r1i] = __float2half(s_beta[r1i] * (v1 - s_eg[r1i] * acc1[i]));
+      }
+    }
+
+    // K@K^T (waves 0..2) + A(0,0) (wave 3)
+    auto run_tile = [&](bool is_A, int tr, int tc) {
+      F8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
+      const __half* matA = is_A ? s_Q : s_K;
+#pragma unroll 1
+      for (int kt = 0; kt < 8; ++kt) {
+        const H16 a_op = LdKSwiz128(matA, tr * 16 + col, kt * 16);
+        const H16 b_op = LdKSwiz128(s_K, tc * 16 + col, kt * 16);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_op, b_op, acc);
+      }
+#ifdef QWEN4_MODEL_TARGET
+      __half* dst = is_A ? s_A : s_L;
+      const int c_abs = tc * 16 + col;
+      const float gc = s_g[c_abs];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int r_abs = tr * 16 + half_w + 2 * i;
+        float val = 0.f;
+        if (is_A) {
+          if (r_abs >= c_abs && r_abs < clen) val = acc[i] * expf(s_g[r_abs] - gc);
+        } else {
+          if (r_abs > c_abs && r_abs < clen) val = acc[i] * expf(s_g[r_abs] - gc) * s_beta[r_abs];
+        }
+        dst[r_abs * LA_STR + c_abs] = __float2half(val);
+      }
+#else
+      __half* dst = (is_A && tr == 1) ? s_A1 : s_L;
+      const int dst_r0 = (is_A && tr == 1) ? 0 : (tr * 16);
+      const int dst_c0 = (is_A && tr == 0) ? 16 : (tc * 16);
+      const int c_abs = tc * 16 + col;
+      const float gc = s_g[c_abs];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int r_loc = half_w + 2 * i;
+        const int r_abs = tr * 16 + r_loc;
+        float val = 0.f;
+        if (is_A) {
+          if (r_abs >= c_abs && r_abs < clen) val = acc[i] * expf(s_g[r_abs] - gc);
+        } else {
+          if (r_abs > c_abs && r_abs < clen) val = acc[i] * expf(s_g[r_abs] - gc) * s_beta[r_abs];
+        }
+        dst[(dst_r0 + r_loc) * LA_STR + dst_c0 + col] = __float2half(val);
+      }
+#endif
+    };
+    if (w == 0) run_tile(false, 0, 0);
+    else if (w == 1) run_tile(false, 1, 0);
+    else if (w == 2) run_tile(false, 1, 1);
+    else run_tile(true, 0, 0);
+    __syncthreads();
+
+    // Blocked 16x16 forward-substitution overlapped with A(1,0) and A(1,1)
+    {
+      auto fwd16_w01 = [&](int t_off) {
+        const int v_loc = w * 32 + lane;
+        __half* u_row = s_UT + v_loc * U_STR + t_off;
+        float u[16];
+#pragma unroll
+        for (int t = 0; t < 16; ++t) u[t] = __half2float(u_row[t]);
+#pragma unroll
+        for (int t = 1; t < 16; ++t) {
+          float sum = u[t];
+          const __half* lt = s_L + (t_off + t) * LA_STR + t_off;
+#pragma unroll
+          for (int k = 0; k < t; ++k) sum -= __half2float(lt[k]) * u[k];
+          u[t] = sum;
+        }
+#pragma unroll
+        for (int t = 0; t < 16; ++t) u_row[t] = __float2half(u[t]);
+      };
+      if (w < 2) fwd16_w01(0);
+      else if (w == 2) run_tile(true, 1, 0);
+      else run_tile(true, 1, 1);
+      __syncthreads();
+
+      {
+        const H16 la = LdStrided16(s_L, 16 + col, LA_STR, 0);
+        const H16 ub = LdStrided16(s_UT, w * 16 + col, U_STR, 0);
+        F8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(la, ub, acc);
+        const int v_loc = w * 16 + col;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const int r1 = 16 + half_w + 2 * i;
+          s_UT[v_loc * U_STR + r1] = __float2half(__half2float(s_UT[v_loc * U_STR + r1]) - acc[i]);
+        }
+      }
+      __syncthreads();
+
+      if (w < 2) fwd16_w01(16);
+    }
+    __syncthreads();
+
+    // Y = exp(g) * (Q @ S) + A @ U -> 4-slot L2-resident y_ring
+    {
+      F8 y0 = {0, 0, 0, 0, 0, 0, 0, 0};
+      F8 y1 = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 2
+      for (int kt = 0; kt < 8; ++kt) {
+        const H16 sb = SH2ToWmmaB(S_h2[kt], half_w);
+        const H16 qa0 = LdKSwiz128(s_Q, col, kt * 16);
+        const H16 qa1 = LdKSwiz128(s_Q, 16 + col, kt * 16);
+        y0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa0, sb, y0);
+        y1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa1, sb, y1);
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        y0[i] *= s_eg[half_w + 2 * i];
+        y1[i] *= s_eg[16 + half_w + 2 * i];
+      }
+      const H16 u0b = LdStrided16(s_UT, w * 16 + col, U_STR, 0);
+      const H16 u1b = LdStrided16(s_UT, w * 16 + col, U_STR, 16);
+#ifdef QWEN4_MODEL_TARGET
+      const H16 a00 = LdStrided16(s_A, col, LA_STR, 0);
+      const H16 a10 = LdStrided16(s_A, 16 + col, LA_STR, 0);
+      const H16 a11 = LdStrided16(s_A, 16 + col, LA_STR, 16);
+#else
+      const H16 a00 = LdStrided16(s_L, col, LA_STR, 16);
+      const H16 a10 = LdStrided16(s_A1, col, LA_STR, 0);
+      const H16 a11 = LdStrided16(s_A1, col, LA_STR, 16);
+#endif
+      y0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a00, u0b, y0);
+      y1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a10, u0b, y1);
+      y1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a11, u1b, y1);
+
+      __half* y_dst = y_ring + (size_t)(c & 3) * (BT * 128) + v_blk + w * 16 + col;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int r0i = half_w + 2 * i;
+        if (r0i < clen) y_dst[r0i * 128] = __float2half(y0[i]);
+        const int r1i = 16 + r0i;
+        if (r1i < clen) y_dst[r1i * 128] = __float2half(y1[i]);
+      }
+    }
+    publish(c + 1);
+
+    // Transpose scaled K_end into s_Q and update register-resident S_h2 in-place
+    {
+      const int k_idx = tid;
+      const int sw = (k_idx & 3) << 3;
+#pragma unroll 1
+      for (int blk = 0; blk < 32; blk += 8) {
+        __half2 h2[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const int t0i = blk + 2 * j, t1i = t0i + 1;
+          const float f0 = __half2float(s_K[t0i * 128 + Swiz128(t0i, k_idx)]) * s_end_sc[t0i];
+          const float f1 = __half2float(s_K[t1i * 128 + Swiz128(t1i, k_idx)]) * s_end_sc[t1i];
+          h2[j] = __floats2half2_rn(f0, f1);
+        }
+        *reinterpret_cast<uint4*>(s_Q + k_idx * 32 + (blk ^ sw)) = *reinterpret_cast<const uint4*>(h2);
+      }
+    }
+    __syncthreads();
+    {
+      const float end_decay = s_eg[clen - 1];
+      const H16 u0b = LdStrided16(s_UT, w * 16 + col, U_STR, 0);
+      const H16 u1b = LdStrided16(s_UT, w * 16 + col, U_STR, 16);
+#pragma unroll 1
+      for (int kt = 0; kt < 8; ++kt) {
+        F8 acc = SH2ToF8(S_h2[kt], end_decay);
+        const int k_row = kt * 16 + col;
+        const int sw = (k_row & 3) << 3;
+        H16 ka0, ka1;
+        uint4* d0 = reinterpret_cast<uint4*>(&ka0);
+        uint4* d1 = reinterpret_cast<uint4*>(&ka1);
+        d0[0] = *reinterpret_cast<const uint4*>(s_Q + k_row * 32 + (0 ^ sw));
+        d0[1] = *reinterpret_cast<const uint4*>(s_Q + k_row * 32 + (8 ^ sw));
+        d1[0] = *reinterpret_cast<const uint4*>(s_Q + k_row * 32 + (16 ^ sw));
+        d1[1] = *reinterpret_cast<const uint4*>(s_Q + k_row * 32 + (24 ^ sw));
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ka0, u0b, acc);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ka1, u1b, acc);
+        F8ToSH2(acc, S_h2[kt]);
+      }
+    }
+
+    // Lagged gate of chunk c-1 from L2-resident y_ring
+    if (c > 0) {
+      wait_partner(c);
+      gate_chunk(c - 1);
+    }
+    __syncthreads();
+  }
+
+  if (nchunks > 0) {
+    wait_partner(nchunks);
+    gate_chunk(nchunks - 1);
+  }
+
+#pragma unroll 1
+  for (int kt = 0; kt < 8; ++kt) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const __half2 h2 = *reinterpret_cast<const __half2*>(&S_h2[kt][i]);
+      const float2 v = __half22float2(h2);
+      state_h[(kt * 16 + half_w + 4 * i) * 128 + v_col] = v.x;
+      state_h[(kt * 16 + half_w + 4 * i + 2) * 128 + v_col] = v.y;
+    }
+  }
+#endif
+}
+
+#ifndef MODULAR_BUILD
+inline
+#endif
+bool GdnWyWmmaFits() {
+  static const bool fits = [] {
+    hipFuncAttributes f{};
+    int device = 0, wgps = 0;
+    if (hipFuncGetAttributes(&f, reinterpret_cast<const void*>(GdnPrefillWyWmmaKernel<false, false>)) != hipSuccess) return false;
+    hipFuncAttributes fh{};
+    if (hipFuncGetAttributes(&fh, reinterpret_cast<const void*>(GdnPrefillWyWmmaKernel<false, true>)) != hipSuccess) return false;
+    f.numRegs = std::max(f.numRegs, fh.numRegs);
+    f.sharedSizeBytes = std::max(f.sharedSizeBytes, fh.sharedSizeBytes);
+    if (hipGetDevice(&device) != hipSuccess) return false;
+    if (hipDeviceGetAttribute(&wgps, hipDeviceAttributeMultiprocessorCount, device) != hipSuccess) return false;
+    const int vgpr = (f.numRegs + 15) / 16 * 16;
+    const int waves = std::min(16, 1536 / std::max(16, vgpr));
+    const int blocks = std::min(4 * waves / 4, (int)((128 << 10) / std::max<size_t>(1, f.sharedSizeBytes)));
+    return blocks * wgps >= kGdnHeads * 2;
+  }();
+  return fits;
+}
+
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchGdnWyWmma(GdnPrefill a, unsigned long long* prog, unsigned gen, hipStream_t stream = nullptr, int halo = 0) {
+  ValidateGdnPrefill(a);
+  if (GdnEager() || !GdnWyWmmaFits()) {
+    std::fprintf(stderr, "GDN WY WMMA needs the vscan path and resident blocks\n");
+    std::abort();
+  }
+  if (a.input.R <= 0) return;
+  LaunchGdnPrepQk(a, stream, halo);
+  if (a.qk_fp16) GdnPrefillWyWmmaKernel<false, true><<<kGdnHeads * 2, 128, 0, stream>>>(a, prog, gen);
+  else GdnPrefillWyWmmaKernel<false, false><<<kGdnHeads * 2, 128, 0, stream>>>(a, prog, gen);
+  GdnPrefillHistoryKernel<<<kGdnQkvWidth / 256, 256, 0, stream>>>(a);
+}
+
 // q/k/v/y/ut require kGdnHeads*ceil(R/64)*64*128 floats each, not one chunk.
 inline void LaunchGdnPersistent(GdnPrefill a,hipStream_t stream=nullptr) {
   ValidateGdnPrefill(a);
@@ -1361,6 +2047,42 @@ void LaunchGdnMicro(GdnPrefill a, float* chunk_y, bool save_raw = false,
     LaunchGdnPrefill(small, stream);
     if (save_raw) GdnCopyRawKernel<<<dim3((rows * 128 + 255) / 256, kGdnHeads), 256, 0, stream>>>(a, chunk_y, start, rows);
   }
+}
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchGdnLanesGateMod(GdnPrefill a, bool silu_gate, bool head_runs, hipStream_t stream = nullptr) {
+  if (a.input.R <= 0) return;
+  if (head_runs) {
+    const int blocks = (int)(((int64_t)a.input.R + 7) / 8 * kGdnHeads);
+    if (silu_gate) GdnLanesSiluGateKernel<true><<<blocks, 256, 0, stream>>>(a);
+    else GdnLanesGateKernel<true><<<blocks, 256, 0, stream>>>(a);
+  } else {
+    const int blocks = (int)(((int64_t)a.input.R * kGdnHeads + 7) / 8);
+    if (silu_gate) GdnLanesSiluGateKernel<false><<<blocks, 256, 0, stream>>>(a);
+    else GdnLanesGateKernel<false><<<blocks, 256, 0, stream>>>(a);
+  }
+}
+
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchGdnPrefillGateMod(GdnPrefill a, bool silu_gate, hipStream_t stream = nullptr) {
+  if (a.input.R <= 0) return;
+  if (silu_gate) GdnPrefillSiluGateKernel<><<<dim3(kGdnHeads, a.input.R), 256, 0, stream>>>(a);
+  else GdnPrefillGateKernel<<<dim3(kGdnHeads, a.input.R), 256, 0, stream>>>(a);
+}
+
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchGdnScanSiluGateMod(GdnPrefill a, unsigned long long* prog, unsigned gen, hipStream_t stream = nullptr) {
+  if (a.input.R <= 0) return;
+  const int first = a.anchor ? (a.anchor - a.input.pos0 % a.anchor) % a.anchor : 0;
+  if (a.anchor % 4 == 0 && first % 4 == 0)
+    GdnScanGateKernel<kGdnScanProbeSilu, false, true><<<kGdnHeads * 4, 128, 0, stream>>>(a, a.k, prog, gen);
+  else
+    GdnScanGateKernel<kGdnScanProbeSilu, false, false><<<kGdnHeads * 4, 128, 0, stream>>>(a, a.k, prog, gen);
 }
 #endif  // MODULAR_BUILD && !MODULAR_GDN_TU
 }  // namespace crucible::prefill

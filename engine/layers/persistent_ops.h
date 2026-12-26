@@ -151,16 +151,14 @@ __device__ __forceinline__ void PersistentHcMix(ComputeContext& ct, int task, co
 }
 
 __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnArgs a) {
-#if CRUCIBLE_PERSISTENT_GDN_SERIAL
   a.R = 1; a.replay = 0; a.commit = 1;
-#endif
 
   constexpr int CACHE = 0;
   constexpr bool STREAM_STORE = false;
+  using Args = GdnArgs;
   using StateT = float;
   static_assert(sizeof(StateT) == sizeof(float) || sizeof(StateT) == sizeof(uint16_t));
   constexpr bool kBf16State = sizeof(StateT) == sizeof(uint16_t);
-  constexpr int PEND = kMaxRows;  // pending rows per head in a.pend
   __shared__ float qs[128], ks[128], red[8], ob[128], part[2][128];
   const int h = task, t = ct.t, j = t & 127, hf = t >> 7, kh = h / kGdnVPerK;
   const int chq = kh * kGdnDim + j, chk = kGdnKeyWidth + kh * kGdnDim + j, chv = 2 * kGdnKeyWidth + h * kGdnDim + j;
@@ -202,7 +200,7 @@ __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnA
   // update they computed there, so rollback costs no state traffic and the
   // committed state is bitwise what serial decoding would hold.
   for (int i = 0; i < a.replay; ++i) {
-    const float* pe = a.pend + ((size_t)h * PEND + i) * kPend;
+    const float* pe = a.pend + ((size_t)h * kMaxRows + i) * kPend;
     if (t < 128) ks[t] = pe[t];
     ComputeBarrier(ct);
     const float decay = pe[256], beta = pe[257], cv = pe[128 + j];
@@ -226,6 +224,11 @@ __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnA
       for (int ii = 0; ii < 64; ii += 4) {
 #pragma unroll
         for (int e = 0; e < 4; ++e) S[ii + e] = RoundBf16Rne(S[ii + e]);
+#if defined(__clang_major__) && __clang_major__ >= 24
+        // Keep RoundBf16Rne live ranges inside each 4-element group so clang 24 does not
+        // interleave them with kq[64] across the replay loop edge (198 -> <=168 VGPRs, 7 -> 9 waves).
+        asm volatile("" : "+v"(S[ii]), "+v"(S[ii + 1]), "+v"(S[ii + 2]), "+v"(S[ii + 3]));
+#endif
         __builtin_amdgcn_sched_barrier(0);
       }
     }
@@ -272,7 +275,7 @@ __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnA
     const float decay = expf(A * softplus);
     const float beta = Sigmoid(pb);
     if (r >= a.commit) {
-      float* pe = a.pend + ((size_t)h * PEND + (r - a.commit)) * kPend;
+      float* pe = a.pend + ((size_t)h * kMaxRows + (r - a.commit)) * kPend;
       if (t < 128) {
         pe[t] = ks[t];
         pe[128 + t] = cv;
@@ -333,7 +336,12 @@ __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnA
     const float yy = PersistentBlockSum(hf ? 0.f : y * y, red, ct);
     if (hf == 0) {
       const float yn = y * rsqrtf(yy / 128.f + kEps) * g;
-      const float o = yn * Sigmoid(a.z[(size_t)r * kGdnValueWidth + h * 128 + j]);
+      float o;
+      if constexpr (kGdnSiluGate<Args>) {
+        o = yn * Silu(a.z[(size_t)r * kGdnValueWidth + h * 128 + j]);
+      } else {
+        o = yn * Sigmoid(a.z[(size_t)r * kGdnValueWidth + h * 128 + j]);
+      }
 #ifdef QWEN4_MODEL_TARGET
       if (!a.suh_out) {
         a.xh_out[(size_t)r * kGdnValueWidth + h * 128 + j] = __float2half(o);
@@ -365,15 +373,20 @@ __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnA
         for (int i = 0; i < 64; i += 4) {
 #pragma unroll
           for (int e = 0; e < 4; ++e) S[i + e] = RoundBf16Rne(S[i + e]);
+#if defined(__clang_major__) && __clang_major__ >= 24
+          asm volatile("" : "+v"(S[i]), "+v"(S[i + 1]), "+v"(S[i + 2]), "+v"(S[i + 3]));
+#endif
           __builtin_amdgcn_sched_barrier(0);
         }
       }
     }
   }
-  // Ring slots of this forward never alias the three slots any block reads.
+  // Ring slots of this forward never alias the three slots any block reads; rows >= 13 write to hist_side when set.
   if (hf == 0) {
     for (int r = 0; r < a.R; ++r) {
-      float* hs = a.hist + (size_t)((a.pos0 + r) & 15) * kGdnQkvWidth;
+      float* hs = (a.hist_side && r >= 13)
+                      ? (a.hist_side + (size_t)(r - 13) * kGdnQkvWidth)
+                      : (a.hist + (size_t)((a.pos0 + r) & 15) * kGdnQkvWidth);
       const float* q = a.qkv + (size_t)r * kGdnQkvWidth;
       hs[chv] = q[chv];
       if (h % kGdnVPerK == 0) {
@@ -406,6 +419,20 @@ __device__ __forceinline__ void PersistentLinOut(ComputeContext& ct, int task, c
   const int w = task * 8 + (ct.t >> 5);
   if (w >= n) return;
   const XfItem it = items[w];
-  LinWriteBlock(jobs[it.job], it.r, it.blk);
+  const LinJob& j = jobs[it.job];
+  if (j.epi == kEpiResidualFp16) {
+    const int lane = ct.t & 31;
+    float v[4];
+    LinOutBlock(j, it.r, it.blk, v);
+    const int c0 = it.blk * 128 + lane * 4;
+    uint16_t* base = reinterpret_cast<uint16_t*>(j.dst) + (size_t)it.r * (j.ldd ? j.ldd : kWide) + c0;
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+      const float g = j.aux[it.r * kStreams + s];
+      Fp16ResidualAdd4(base + s * kHidden, v, g);
+    }
+    return;
+  }
+  LinWriteBlock(j, it.r, it.blk);
 }
 }  // namespace crucible

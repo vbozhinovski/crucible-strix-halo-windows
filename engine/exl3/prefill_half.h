@@ -48,7 +48,7 @@ __global__ void __launch_bounds__(256) GemmDecodeCopyKernel(const uint32_t* __re
 #if defined(MODULAR_BUILD) && !defined(MODULAR_PREFILL_LINEAR_TU)
 void LaunchHalfCopy(int K, int S, const uint32_t* tiles, __half* copy, int I, int O);
 #elif !defined(MODULAR_SKIP_SHARED_GLOBALS) || defined(MODULAR_PREFILL_LINEAR_TU)
-// One matrix of a group: K3..6, front split S (0: engine order).
+// One matrix of a group: K3..6 (K3..8 on Qwen4), front split S (0: engine order).
 #ifndef MODULAR_BUILD
 inline
 #endif
@@ -64,6 +64,10 @@ void LaunchHalfCopy(int K, int S, const uint32_t* tiles, __half* copy, int I, in
   else if (K == 4) go(std::integral_constant<int, 4>{});
   else if (K == 5) go(std::integral_constant<int, 5>{});
   else if (K == 6) go(std::integral_constant<int, 6>{});
+#ifdef QWEN4_MODEL_TARGET
+  else if (K == 7) go(std::integral_constant<int, 7>{});
+  else if (K == 8) go(std::integral_constant<int, 8>{});
+#endif
   else { std::fprintf(stderr, "internal error: half prefill GEMM copy with K%d\n", K); std::abort(); }
 }
 #endif  // MODULAR_BUILD / MODULAR_SKIP_SHARED_GLOBALS
@@ -86,7 +90,7 @@ constexpr int kHalfKC = 1;
 // output projections (bench: out 7.5 ms with 8, 8.2 ms with 16).
 inline int HalfGroupFor(int columns) { return columns > 4096 ? 16 : 8; }
 // Smaller launches keep the EXL3 kernels: the copy costs a fixed decode pass per launch.
-constexpr int kHalfMinRows = 2048;
+constexpr int kHalfMinRows = kPrefillHalfMinRows;
 
 // Main loop and epilogue options (prefill-dense; bench
 // bench/prefill_dense_gemm.hip, 8,192 rows at the 100 W limit, against the trunk kernel: GDN input
@@ -99,17 +103,24 @@ constexpr int kHalfMinRows = 2048;
 // 1% faster than 0).
 // Slower, not kept: a third LDS stage (15 to 20%: fewer blocks fit on a WGP) and 256-row blocks of 8
 // waves (2 to 4%).
-constexpr int kHalfDepth = 2, kHalfEpi = 1, kHalfPut = 1;
+// Clang 24 drains both global prefetch sets at the loop edge. One set and a split B
+// fetch leave room for another wave without changing the order of any WMMA chain.
+#if defined(__clang_major__) && __clang_major__ >= 24
+constexpr int kHalfDepth = 1;
+#else
+constexpr int kHalfDepth = 2;
+#endif
+constexpr int kHalfEpi = 1, kHalfPut = 1;
 
 // 128 rows x 128 columns per block, 4 waves in a 2 x 2 grid; wave (wr, wc) owns rows m0 + 64 wr
 // (4 row tiles) and columns b0 * 16 + 64 wc (4 column tiles). One k block (16 k values) per LDS
 // stage, two stages, one barrier per stage. Every output keeps its WMMA chain: k blocks in
 // ascending order, one WMMA per 16 k values, an fp32 accumulator from +0; DG and EP change only
 // when the loads run and how the lanes move data. EPI (at most one): as PrefillGemmOutKernel's.
-template <int DG, int EP, int PP, class... EPI>
+template <int DG, int EP, int PP, bool F16_OUT = false, class... EPI>
 __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
     const HalfGemmJob* __restrict__ jobs, const Exl3GemmItem* __restrict__ items, int n, EPI... epi) {
-  static_assert(sizeof...(EPI) <= 1);
+  static_assert(sizeof...(EPI) <= 1 && (!F16_OUT || sizeof...(EPI) == 0));
   static_assert((DG == 1 || DG == 2) && (EP == 0 || EP == 1) && (PP == 0 || PP == 1));
   using U4 = uint32_t __attribute__((ext_vector_type(4)));
   constexpr int kStage = kHalfKBlock;
@@ -118,7 +129,6 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
   if ((int)blockIdx.x >= n) return;
   const Exl3GemmItem it = items[blockIdx.x];
   const HalfGemmJob j = jobs[it.job];
-  const LinJob& L = lin[it.job];
   const int tid = threadIdx.x, lane = tid & 31;
   const int wave = __builtin_amdgcn_readfirstlane(tid >> 5), wr = wave >> 1, wc = wave & 1;
   const int A = j.I / 16, c0 = it.b0 * 16;
@@ -164,7 +174,9 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
     for (int r = 0; r < 4; ++r) acc[n4][r] = GemmF8{};
   const int ar = wr * 64 + (lane & 15), bc = wc * 64 + (lane & 15);
   // Prologue: stage 0 in LDS, stage 1 in flight with DG 2.
+  constexpr bool split_b = DG == 1 && kHalfDepth == 1;
   fetch(0, S0{});
+  if constexpr (split_b) __builtin_amdgcn_sched_barrier(0);
   put(0, S0{});
   if constexpr (DG == 2) fetch(1, S1{});
   GemmGroupSync();
@@ -172,6 +184,7 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
   auto step = [&](int c, auto S) {
     constexpr int o = DG == 2 ? 1 - decltype(S)::value : 0;
     fetch(c + DG, S);  // set (c + DG) % DG = S
+    if constexpr (split_b) __builtin_amdgcn_sched_barrier(0);
     const char* base = lds + (c & 1) * kStage;
     GemmH16 af[4], bf[4];
 #pragma unroll
@@ -180,17 +193,24 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
       p[0] = *reinterpret_cast<const U4*>(base + (ar + r * 16) * 16);
       p[1] = *reinterpret_cast<const U4*>(base + kHalfPlane + (ar + r * 16) * 16);
     }
-#pragma unroll
-    for (int n4 = 0; n4 < 4; ++n4) {
+    auto load_b = [&](int n4) {
       auto* p = reinterpret_cast<U4*>(&bf[n4]);
       p[0] = *reinterpret_cast<const U4*>(base + 2 * kHalfPlane + (bc + n4 * 16) * 16);
       p[1] = *reinterpret_cast<const U4*>(base + 3 * kHalfPlane + (bc + n4 * 16) * 16);
-    }
+    };
+#pragma unroll
+    for (int n4 = 0; n4 < (split_b ? 2 : 4); ++n4) load_b(n4);
     // PP 0: the stores of stage c + 1 go after every WMMA of stage c (they wait for the prefetch,
     // vmcnt). PP 1: they go after the first 8 WMMAs, so they finish before the barrier. Stage c + 1's
     // LDS stage is the stage of c - 1, which every wave left before the last barrier.
 #pragma unroll
     for (int n4 = 0; n4 < 4; ++n4) {
+      if (split_b && n4 == 1) {
+        // Reuse the first fragment's registers while the second fragment feeds the next four WMMAs.
+        __builtin_amdgcn_sched_barrier(0);
+        load_b(2);
+        load_b(3);
+      }
       if (PP == 1 && n4 == 2) {
         __builtin_amdgcn_sched_barrier(0);
         put(c + 1, std::integral_constant<int, o>{});  // set (c + 1) % DG
@@ -214,6 +234,8 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
     if constexpr (DG == 2) if (c + 1 < A) step(c + 1, S1{});
   }
   __syncthreads();
+  // Load by value after the GEMM loop so clang 24 keeps L out of the loop's SGPR live range and does not reload L across L.dst stores.
+  const LinJob L = lin[it.job];
   // Epilogue of PrefillGemmOutKernel on whole 128-column rows: row tile rt of both row halves goes
   // to two 16-row stages, then each wave transforms 8 of the 32 staged rows.
   float* stage = reinterpret_cast<float*>(lds);
@@ -221,6 +243,96 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
   float svh[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) svh[i] = __half2float(L.svh[c + i]);
+  if constexpr (sizeof...(EPI) == 1) {
+    if ((epi.StreamQk(L.dst, c0) && ...)) {
+      // Streaming GDN q/k epilogue: transform 16 rows at a time in-place inside stage[0..15],
+      // keep a double-buffered 3-row carry and conv weights in LDS (preserving 240 VGPRs / 6 waves per SIMD),
+      // compute conv1d+SiLU+L2-norm directly from LDS into pf_gdn_.q/k, and store only halo/history boundary rows.
+      static_assert(2 * kStage >= (16 * kHalfStagePad + 2 * 3 * 128 + 4 * 128) * 4,
+                    "streaming GDN q/k epilogue must fit inside existing GEMM LDS");
+      float* const carry = stage + 16 * kHalfStagePad;
+      float* const cw_lds = carry + 2 * 3 * 128;
+      const float4 cwt = *reinterpret_cast<const float4*>((epi.conv, ...) + (c0 + tid) * 4);
+      cw_lds[0 * 128 + tid] = cwt.x;
+      cw_lds[1 * 128 + tid] = cwt.y;
+      cw_lds[2 * 128 + tid] = cwt.z;
+      cw_lds[3 * 128 + tid] = cwt.w;
+      const bool skip_raw = (epi.skip_qk_store && ...);
+      const int epi_R = (epi.R, ...);
+      const int epi_cut = (epi.cut, ...);
+      auto run_half = [&](auto wh_c) {
+        constexpr int wh = decltype(wh_c)::value;
+#pragma unroll
+        for (int rt = 0; rt < 4; ++rt) {
+          const int t = wh * 4 + rt;
+          const int r_base = it.m0 + t * 16;
+          if (r_base >= j.M) break;
+          if (t > 0) __syncthreads();
+          if (wr == wh) {
+#pragma unroll
+            for (int n4 = 0; n4 < 4; ++n4)
+#pragma unroll
+              for (int z = 0; z < 8; ++z)
+                stage[(2 * z + (lane >> 4)) * kHalfStagePad + wc * 64 + n4 * 16 + (lane & 15)] = acc[n4][rt][z];
+          }
+          __syncthreads();
+          float* const carry_next = carry + ((t + 1) & 1) * 3 * 128;
+#pragma unroll 1
+          for (int h = 0; h < 4; ++h) {
+            const int lr = wave * 4 + h;
+            const int row = r_base + lr;
+            if (row >= j.M) continue;  // wave-uniform: Wht128Dpp needs full waves
+            float v[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] = 0.f + stage[lr * kHalfStagePad + lane * 4 + i];
+            if constexpr (EP == 1) Wht128Dpp(v);
+            else Wht128(v);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] *= kHadNorm * svh[i];
+            const float4 v4 = make_float4(v[0], v[1], v[2], v[3]);
+            *reinterpret_cast<float4*>(stage + lr * kHalfStagePad + lane * 4) = v4;
+            if (lr >= 13) *reinterpret_cast<float4*>(carry_next + (lr - 13) * 128 + lane * 4) = v4;
+            if (!skip_raw || GdnNeedRawQkStore(it.m0, row, epi_R, epi_cut)) {
+              float* d = L.dst + (size_t)row * L.ldd + c;
+#pragma unroll
+              for (int i = 0; i < 4; ++i) d[i] = v[i];
+            }
+          }
+          __syncthreads();
+          const float* const carry_cur = carry + (t & 1) * 3 * 128;
+          const float4 cw0 = *reinterpret_cast<const float4*>(cw_lds + 0 * 128 + lane * 4);
+          const float4 cw1 = *reinterpret_cast<const float4*>(cw_lds + 1 * 128 + lane * 4);
+          const float4 cw2 = *reinterpret_cast<const float4*>(cw_lds + 2 * 128 + lane * 4);
+          const float4 cw3 = *reinterpret_cast<const float4*>(cw_lds + 3 * 128 + lane * 4);
+#pragma unroll 1
+          for (int h = 0; h < 4; ++h) {
+            const int lr = wave * 4 + h;
+            const int row = r_base + lr;
+            if (row >= j.M || (t == 0 && lr < 3)) continue;  // wave-uniform
+            float4 raw[4];
+#pragma unroll
+            for (int tap = 0; tap < 4; ++tap) {
+              const int src_lr = lr - 3 + tap;
+              const float* src_ptr = src_lr < 0 ? (carry_cur + (src_lr + 3) * 128 + lane * 4)
+                                                : (stage + src_lr * kHalfStagePad + lane * 4);
+              raw[tap] = *reinterpret_cast<const float4*>(src_ptr);
+            }
+            float x[4] = {0.f, 0.f, 0.f, 0.f};
+            x[0] += cw0.x * raw[0].x; x[1] += cw0.y * raw[0].y; x[2] += cw0.z * raw[0].z; x[3] += cw0.w * raw[0].w;
+            x[0] += cw1.x * raw[1].x; x[1] += cw1.y * raw[1].y; x[2] += cw1.z * raw[1].z; x[3] += cw1.w * raw[1].w;
+            x[0] += cw2.x * raw[2].x; x[1] += cw2.y * raw[2].y; x[2] += cw2.z * raw[2].z; x[3] += cw2.w * raw[2].w;
+            x[0] += cw3.x * raw[3].x; x[1] += cw3.y * raw[3].y; x[2] += cw3.z * raw[3].z; x[3] += cw3.w * raw[3].w;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) x[i] = Silu(x[i]);
+            (epi.StoreQkNormRow(row, c0, lane, x), ...);
+          }
+        }
+      };
+      run_half(std::integral_constant<int, 0>{});
+      run_half(std::integral_constant<int, 1>{});
+      return;
+    }
+  }
 #pragma unroll
   for (int rt = 0; rt < 4; ++rt) {
     if (rt > 0) __syncthreads();  // the readers of the last stage are done
@@ -230,7 +342,12 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
       for (int z = 0; z < 8; ++z)
         stage[(wr * 16 + 2 * z + (lane >> 4)) * kHalfStagePad + wc * 64 + n4 * 16 + (lane & 15)] = acc[n4][rt][z];
     __syncthreads();
+#if defined(__clang_major__) && __clang_major__ >= 24
+    // Keep one copy of the output transform per row tile instead of eight.
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
     for (int h = 0; h < 8; ++h) {
       const int lr = wave * 8 + h, row = it.m0 + (lr >> 4) * 64 + rt * 16 + (lr & 15);
       if (row >= j.M) continue;  // wave-uniform: Wht128Dpp needs full waves
@@ -241,11 +358,23 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
       else Wht128(v);
 #pragma unroll
       for (int i = 0; i < 4; ++i) v[i] *= kHadNorm * svh[i];
-      if (L.epi == kEpiStore) {
+      if constexpr (F16_OUT) {
+        auto* d = reinterpret_cast<uint16_t*>(L.dst) + (size_t)row * L.ldd + c;
+        *reinterpret_cast<uint2*>(d) = make_uint2(Fp16Pack2(v[0], v[1]), Fp16Pack2(v[2], v[3]));
+      } else if (L.epi == kEpiStore) {
         float* d = L.dst + (size_t)row * L.ldd + c;
 #pragma unroll
         for (int i = 0; i < 4; ++i) d[i] = v[i];
-      } else {
+      }
+      else if (L.epi == kEpiResidualFp16) {
+        uint16_t* base = reinterpret_cast<uint16_t*>(L.dst) + (size_t)row * (L.ldd ? L.ldd : kWide) + c;
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+          const float gs = L.aux[row * kStreams + s];
+          Fp16ResidualAdd4(base + s * kHidden, v, gs);
+        }
+      }
+      else {
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
           const float gs = L.aux[row * kStreams + s];
@@ -257,8 +386,7 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
     }
   }
   if constexpr (sizeof...(EPI) == 1) {
-    __syncthreads();  // the block's stores are visible to the whole block
-    (epi.Run(L.dst, L.ldd, it.m0, min(it.m0 + 128, j.M), c0), ...);
+    // StreamQk handled all q/k blocks above; non-q/k jobs return immediately in epi.Run.
   }
 }
 
@@ -269,6 +397,15 @@ __global__ void __launch_bounds__(128) HalfGemmOutKernel(const LinJob* __restric
     const HalfGemmJob* __restrict__ jobs, const Exl3GemmItem* __restrict__ items, int n, EPI... epi) {
   static_assert(KC == 1);
   HalfGemmOutBody<kHalfDepth, kHalfEpi, kHalfPut>(lin, jobs, items, n, epi...);
+}
+
+// A separate entry point keeps the existing FP32 and streaming kernel signatures unchanged.
+// The uint2 stores require an 8-byte aligned dst and an ldd divisible by four FP16 elements.
+template <int KC>
+__global__ void __launch_bounds__(128) HalfGemmOutF16Kernel(const LinJob* __restrict__ lin,
+    const HalfGemmJob* __restrict__ jobs, const Exl3GemmItem* __restrict__ items, int n) {
+  static_assert(KC == 1);
+  HalfGemmOutBody<kHalfDepth, kHalfEpi, kHalfPut, true>(lin, jobs, items, n);
 }
 
 #ifdef MODULAR_BUILD

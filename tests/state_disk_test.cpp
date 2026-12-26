@@ -35,6 +35,7 @@ constexpr int hipMemcpyDeviceToHost = 0, hipMemcpyHostToDevice = 1;
 int hipMemcpy(void* out, const void* in, size_t n, int) { std::memcpy(out, in, n); return 0; }
 int hipStreamSynchronize(int) { return 0; }
 #define HIP_OK(expr) assert((expr) == 0)
+#define HIP_OK_CLEANUP(x) HIP_OK(x)  // the destructor form (engine/gfx1151/common.h)
 #include <atomic>
 #include <string_view>
 #include <dirent.h>
@@ -74,14 +75,18 @@ extern "C" int closedir(DIR* dir) {
   }
   return real(dir);
 }
+#include "../engine/gfx1151/limits.h"
 #include "../engine/runtime/state_disk.h"
 #include "support/disk_test_dir.h"
 #include <chrono>
+#include <climits>
+#include <csignal>
 #include <fstream>
 #include <future>
 #include <thread>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
 
@@ -142,6 +147,7 @@ StateDiskOptions Options(const std::string& identity, Logs& logs, const std::str
   // The tier logic is under test, not the host disk: a fixed 1 TiB of free space, whatever the real filesystem holds.
   // A test of the reserve or the full path sets its own free_space after this.
   options.free_space = [] { return uint64_t(1) << 40; };
+  options.nvme_temp_celsius = [] { return std::optional<int>{40}; };
   return options;
 }
 
@@ -212,6 +218,122 @@ mode_t Mode(const fs::path& path) {
   assert(::stat(path.c_str(), &info) == 0);
   return info.st_mode & 0777;
 }
+
+namespace {
+#ifdef PATH_MAX
+constexpr size_t kChmodPathMax = PATH_MAX;
+#else
+constexpr size_t kChmodPathMax = 4096;
+#endif
+constexpr size_t kMaxChmodGuards = 16;
+
+struct ChmodGuardSlot {
+  // 0 = free, 1 = writing, 2 = active, 3 = claimed by signal handler
+  std::atomic<int> state{0};
+  mode_t restore_mode = 0700;
+  char path[kChmodPathMax]{};
+};
+static_assert(std::atomic<int>::is_always_lock_free);
+
+ChmodGuardSlot g_chmod_slots[kMaxChmodGuards];
+
+void RestoreActiveChmodsAsyncSafe() noexcept {
+  int claimed[kMaxChmodGuards];
+  size_t count = 0;
+  for (size_t i = 0; i < kMaxChmodGuards; ++i) {
+    int expected = 2;
+    if (g_chmod_slots[i].state.compare_exchange_strong(expected, 3, std::memory_order_acq_rel)) {
+      claimed[count++] = static_cast<int>(i);
+    }
+  }
+  // Repeat up to `count` passes so nested guards recover even when an unsearchable parent sits in a later slot.
+  for (size_t pass = 0; pass < count; ++pass) {
+    bool any_failed = false;
+    for (size_t k = 0; k < count; ++k) {
+      const int idx = claimed[k];
+      if (idx < 0) continue;
+      if (::chmod(g_chmod_slots[idx].path, g_chmod_slots[idx].restore_mode) == 0) {
+        claimed[k] = -1;
+      } else {
+        any_failed = true;
+      }
+    }
+    if (!any_failed) break;
+  }
+}
+
+void ChmodCleanupSignalHandler(int sig) noexcept {
+  RestoreActiveChmodsAsyncSafe();
+  struct sigaction dfl{};
+  dfl.sa_handler = SIG_DFL;
+  ::sigemptyset(&dfl.sa_mask);
+  ::sigaction(sig, &dfl, nullptr);
+  sigset_t unblock;
+  ::sigemptyset(&unblock);
+  ::sigaddset(&unblock, sig);
+  ::sigprocmask(SIG_UNBLOCK, &unblock, nullptr);
+  ::raise(sig);
+  ::_exit(128 + sig);
+}
+
+void InstallChmodSignalHandlers() {
+  static std::once_flag installed;
+  std::call_once(installed, [] {
+    struct sigaction sa{};
+    sa.sa_handler = ChmodCleanupSignalHandler;
+    ::sigemptyset(&sa.sa_mask);
+    for (int s : {SIGABRT, SIGTERM, SIGINT}) ::sigaddset(&sa.sa_mask, s);
+    sa.sa_flags = SA_RESETHAND;
+    for (int sig : {SIGABRT, SIGTERM, SIGINT}) {
+      assert(::sigaction(sig, &sa, nullptr) == 0);
+    }
+  });
+}
+}  // namespace
+
+// Restores a temporarily restricted mode on normal exit, exception unwind, assertion abort (SIGABRT),
+// or termination signal (SIGTERM, SIGINT), so failed runs never leave mode-0500/0311 directories behind.
+class ScopedChmod {
+ public:
+  ScopedChmod(const fs::path& path, mode_t restricted_mode, mode_t restore_mode = 0700) {
+    InstallChmodSignalHandlers();
+    const std::string s = path.string();
+    assert(!s.empty() && s.size() < kChmodPathMax);
+    for (size_t i = 0; i < kMaxChmodGuards; ++i) {
+      int expected = 0;
+      if (g_chmod_slots[i].state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+        slot_ = static_cast<int>(i);
+        break;
+      }
+    }
+    assert(slot_ >= 0);
+    std::memcpy(g_chmod_slots[slot_].path, s.c_str(), s.size() + 1);
+    g_chmod_slots[slot_].restore_mode = restore_mode;
+    // Publish before restricting permissions so a signal right after chmod still restores this slot.
+    g_chmod_slots[slot_].state.store(2, std::memory_order_release);
+    if (::chmod(g_chmod_slots[slot_].path, restricted_mode) != 0) {
+      int expected = 2;
+      g_chmod_slots[slot_].state.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
+      slot_ = -1;
+      assert(false);
+    }
+  }
+
+  ScopedChmod(const ScopedChmod&) = delete;
+  ScopedChmod& operator=(const ScopedChmod&) = delete;
+
+  ~ScopedChmod() {
+    if (slot_ < 0) return;
+    // Restore while the slot is still active (state == 2) so path/restore_mode remain immutable if a signal races.
+    ::chmod(g_chmod_slots[slot_].path, g_chmod_slots[slot_].restore_mode);
+    int expected = 2;
+    g_chmod_slots[slot_].state.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
+    slot_ = -1;
+  }
+
+ private:
+  int slot_ = -1;
+};
 
 void RoundTripAndRebuild() {
   Logs logs;
@@ -570,6 +692,7 @@ void QueueLimitAndMemory() {
   Spill(disk, second);
   second.reset();
   assert(disk.QueueFull(6000) && !disk.QueueFull(4000));
+  assert(disk.QueueFull(UINT64_MAX));
   Spill(disk, Make(Tokens(12, 2), 6000, 3), Policy(), false, "busy");
   // Fix 3: a newer state of the waiting state's own branch takes its place. The
   // waiting state leaves the queue and host memory; the state in the writer stays.
@@ -685,6 +808,25 @@ void IdentityText() {
            settings_with.end());
     fs::remove(file);
   }
+  // M2: CRUCIBLE_ROUTER_BIAS enters the identity by file content, so an in-place sidecar replacement misses.
+  {
+    const fs::path file = Root() / "router_bias.safetensors";
+    const std::string path_entry = "CRUCIBLE_ROUTER_BIAS=" + file.string();
+    const char* bias_env[] = {path_entry.c_str(), nullptr};
+    const auto identity = [&](const std::string& content) {
+      { std::ofstream(file, std::ios::binary | std::ios::trunc) << content; }
+      return StateDiskIdentityFor(b1, c1, StateDiskSettings(const_cast<char**>(bias_env), 4096, false));
+    };
+    const auto one = identity("router bias one");
+    const auto again = identity("router bias one");
+    const auto other = identity("router bias two");
+    assert(one.sha == again.sha && one.sha != other.sha && one.directory != other.directory);
+    const auto settings_with = StateDiskSettings(const_cast<char**>(bias_env), 4096, false);
+    assert(std::find_if(settings_with.begin(), settings_with.end(),
+                        [](const std::string& item) { return item.rfind("router_bias_sha256=", 0) == 0; }) !=
+           settings_with.end());
+    fs::remove(file);
+  }
   // The BF16 n-gram table enters by size, modification time, inode and ctime: a replaced file at the same path must
   // miss.
   {
@@ -741,6 +883,21 @@ void IdentityText() {
 
 // SSD wear guards (design decision, Oct 8): byte counters, a daily write budget that survives a restart and also stops a stop
 // flush, and no second write of a state whose file is on disk.
+void FullWriteLedger() {
+  Logs logs;
+  auto options = Options("b", logs, "full-ledger");
+  options.today = [] { return "2026-10-08"; };
+  {
+    Disk initial(options);
+    assert(initial.Enabled());
+  }
+  std::ofstream(options.root / "write-ledger") << options.today() << " " << UINT64_MAX << "\n";
+  Disk disk(options);
+  assert(disk.DayWritten() == UINT64_MAX);
+  Spill(disk, Make(Tokens(10), 4096, 2), Policy(), false, "daily");
+  assert(disk.OverDailyBudget(4096));
+}
+
 void WearGuards() {
   Logs logs;
   std::string today = "2026-10-08";
@@ -751,6 +908,10 @@ void WearGuards() {
   options.write_per_day = 2 * file + 100;  // two files a day
   {
     Disk disk(options);
+    assert(!disk.OverDailyBudget(2 * file - kStateAlign));
+    assert(disk.OverDailyBudget(2 * file - kStateAlign + 1));
+    assert(disk.OverDailyBudget(SIZE_MAX));
+    assert(disk.OverDailyBudget(SIZE_MAX - kStateAlign + 1));
     Spill(disk, one);
     assert(disk.Drain(kDrainS));
     Spill(disk, one, Policy(), false, "present");  // the same full key: no second write
@@ -881,12 +1042,11 @@ void DirectoryModes() {
   // 0711) does not stop the start. Trunk needed only the search bit of a parent.
   auto xonly = Options("o", logs, "xonly/states");
   fs::create_directories(xonly.root.parent_path());
-  ::chmod(xonly.root.parent_path().c_str(), 0311);
   {
+    ScopedChmod guard(xonly.root.parent_path(), 0311);
     Disk searched(xonly);
     assert(searched.Enabled() && Mode(xonly.root) == 0700 && Mode(searched.Directory()) == 0700);
   }
-  ::chmod(xonly.root.parent_path().c_str(), 0700);
   // A root that holds other files (for example --state-dir ~/.cache) is not the tier's own folder: refused, and its
   // mode stays.
   auto shared = Options("o", logs, "shared");
@@ -1001,6 +1161,36 @@ void Flip(const fs::path& path, uint64_t offset) {
   file.seekp(std::streamoff(offset));
   file.put(char(c ^ 0x10));
 }
+void OversizedRest() {
+  auto snapshot = Make(Tokens(5), 4096, 9);
+  StateMeta meta;
+  meta.key = snapshot->hist;
+  // Rebuild reads only the index. A payload this large cannot fit its
+  // chunk sums in the resume section, even if its ranges cover every byte.
+  const std::vector<StreamRange> rest{{0, UINT64_MAX}};
+  auto bytes = BuildStateHeader("test", meta, *snapshot, 0, {}, rest, {});
+  const auto part = ParseStateFixed(bytes.data(), bytes.size(), kStateMagic, kStateVersion);
+  const uint64_t payload = UINT64_MAX;
+  std::memcpy(bytes.data() + 32, &payload, 8);
+  const auto checksum = StateChecksum(bytes.data(), part.index_used - 8);
+  std::memcpy(bytes.data() + part.index_used - 8, &checksum, 8);
+  try {
+    ParseStateHeader(bytes.data(), part.index_used, false);
+    assert(false);
+  } catch (const std::runtime_error&) {}
+}
+
+void OversizedBlock() {
+  BlockHeader block;
+  block.payload = UINT64_MAX;
+  const auto bytes = BuildBlockHeader(block);
+  try {
+    ParseBlockHeader(bytes.data(), bytes.size());
+    assert(false);
+  } catch (const std::runtime_error&) {}
+  assert(StateChunks(UINT64_MAX) == UINT64_MAX / SnapshotChunkPool::kChunkBytes + 1);
+}
+
 void SizeAndHeaderChecks() {
   Logs logs;
   fs::path path;
@@ -1008,13 +1198,15 @@ void SizeAndHeaderChecks() {
     Disk disk(Options("q", logs));
     Spill(disk, Make(Tokens(10), 3 * 4096, 1));
     assert(disk.Drain(kDrainS));
-    const auto meta = disk.Best(Tokens(10), Policy(), false, Any);
+    auto meta = disk.Best(Tokens(10), Policy(), false, Any);
     path = disk.Directory() / meta->name;
     // A file that grew after the index read its header fails the read.
     { std::ofstream(path, std::ios::app | std::ios::binary) << std::string(4096, 'x'); }
     assert(StageWait(disk, *meta).state == StageState::Failed);
     Spill(disk, Make(Tokens(10), 3 * 4096, 1));
     assert(disk.Drain(kDrainS));
+    meta = disk.Best(Tokens(10), Policy(), false, Any);
+    assert(meta);
     // Version 2: a changed checksum of the last payload chunk is in the resume section, which only a read
     // checks. The read fails and the state leaves.
     Flip(path, Field(path, 24) - 9);
@@ -1031,6 +1223,33 @@ void SizeAndHeaderChecks() {
 // the mutants that survived. N4: the writer reads the shared ledger before a write, so
 // another engine's writes count. N6 and N7: the superseded marks at insert and at removal. N10: the space that
 // eviction frees counts toward the free space. N11: a stop ends a write in progress at its next chunk.
+void ConcurrentLedger() {
+  Logs logs;
+  auto first = Options("s", logs, "ledger-concurrent");
+  first.write_per_day = 2 * kStateAlign;
+  first.today = [] { return "2026-10-10"; };
+  auto second = first;
+  second.directory = DirName('t');
+  second.identity = std::string(64, 't');
+  Disk b(second);
+  // Pause the first writer after admission but before it charges the file.
+  // If the root is unguarded, force the other write to finish in that gap.
+  first.before_chunk = [&] {
+    const StateFd probe(::open(first.root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    assert(probe.Valid());
+    const bool free = ::flock(probe.Get(), LOCK_EX | LOCK_NB) == 0;
+    if (free) assert(::flock(probe.Get(), LOCK_UN) == 0);
+    else assert(errno == EWOULDBLOCK);
+    Spill(b, Make(Tokens(10, 1), kStateAlign, 2));
+    if (free) assert(b.Drain(kDrainS));
+  };
+  Disk a(first);
+  Spill(a, Make(Tokens(10), kStateAlign, 1));
+  assert(a.Drain(kDrainS) && b.Drain(kDrainS));
+  assert(a.Stats().written == 1 && b.Stats().refused_daily == 1);
+  assert(a.DayWritten() == first.write_per_day && b.DayWritten() == first.write_per_day);
+}
+
 void SharedLedger() {
   Logs logs;
   const std::string today = "2026-10-10";
@@ -1167,12 +1386,13 @@ void IoErrorsNameErrno() {
   // an I/O error: the state stays. (As root the open does not fail.)
   fault = 0;
   const fs::path path = disk.Directory() / meta->name;
-  fs::permissions(path, fs::perms::none);
-  if (geteuid() != 0) {
-    assert(StageWait(disk, *meta).state == StageState::Failed);
-    assert(logs.Has("result=failed reason=io errno=13") && disk.Entries() == 1 && fs::exists(path));
+  {
+    ScopedChmod guard(path, 0000, 0600);
+    if (geteuid() != 0) {
+      assert(StageWait(disk, *meta).state == StageState::Failed);
+      assert(logs.Has("result=failed reason=io errno=13") && disk.Entries() == 1 && fs::exists(path));
+    }
   }
-  fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write);
   assert(StageWait(disk, *meta).state == StageState::Ready);
 }
 
@@ -1455,7 +1675,8 @@ void UnremovableFoldersLogOnce() {
   { std::ofstream(noted / "notes.txt") << "keep"; }
   Age(noted, 3 * kDay);
   const bool modes = ::geteuid() != 0;  // root can unlink in a folder of mode 0500
-  if (modes) assert(::chmod(stuck.c_str(), 0500) == 0);
+  std::optional<ScopedChmod> stuck_guard;
+  if (modes) stuck_guard.emplace(stuck, 0500);
   const auto lines_of = [&](char id) {
     std::lock_guard lock(logs.mutex);
     std::vector<std::string> found;
@@ -1483,8 +1704,155 @@ void UnremovableFoldersLogOnce() {
       assert(disk.Bytes() + file <= options.budget);  // the stuck bytes still count
     }
   }
-  ::chmod(stuck.c_str(), 0700);
+  stuck_guard.reset();
   fs::remove_all(root);
+}
+
+// Regression: failing assertions (SIGABRT) and termination signals (SIGTERM) skip C++ destructors.
+// ScopedChmod must still restore restricted directories (0500 / 0311) to 0700 so later cleanup succeeds.
+void ScopedChmodRestoresOnAbort() {
+  const fs::path base = Root() / ".cache" / "chmod-guard-regression";
+  fs::remove_all(base);
+  fs::create_directories(base);
+
+  // Normal RAII exit and exception unwind.
+  {
+    const fs::path normal_dir = base / "normal";
+    fs::create_directories(normal_dir);
+    {
+      ScopedChmod guard(normal_dir, 0500);
+      assert(Mode(normal_dir) == 0500);
+    }
+    assert(Mode(normal_dir) == 0700);
+
+    const fs::path unwind_dir = base / "unwind";
+    fs::create_directories(unwind_dir);
+    bool caught = false;
+    try {
+      ScopedChmod guard(unwind_dir, 0311);
+      assert(Mode(unwind_dir) == 0311);
+      throw std::runtime_error("forced unwind");
+    } catch (const std::runtime_error&) {
+      caught = true;
+    }
+    assert(caught && Mode(unwind_dir) == 0700);
+    fs::remove_all(normal_dir);
+    fs::remove_all(unwind_dir);
+  }
+
+  auto wait_child = [](pid_t pid) {
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0) assert(errno == EINTR);
+    return status;
+  };
+  auto disable_core_and_stderr = [] {
+    const struct rlimit zero{0, 0};
+    ::setrlimit(RLIMIT_CORE, &zero);
+    const int devnull = ::open("/dev/null", O_WRONLY);
+    if (devnull >= 0) {
+      ::dup2(devnull, STDERR_FILENO);
+      ::close(devnull);
+    }
+  };
+
+  // Case 1: mode 0500 directory with a child file (UnremovableFoldersLogOnce shape) aborted via assert(false).
+  {
+    const fs::path case_root = base / "abort-0500";
+    const fs::path stuck = case_root / "stuck";
+    fs::create_directories(stuck);
+    { std::ofstream(stuck / "entry.state") << "payload"; }
+    std::fflush(nullptr);
+    const pid_t pid = ::fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      ScopedChmod guard(stuck, 0500);
+      assert(Mode(stuck) == 0500);
+      disable_core_and_stderr();
+      volatile bool fail = false;
+      assert(fail);
+      ::_exit(99);
+    }
+    const int status = wait_child(pid);
+    const mode_t after = Mode(stuck);
+    std::error_code rm_err;
+    fs::remove_all(case_root, rm_err);
+    if (rm_err) {
+      ::chmod(stuck.c_str(), 0700);
+      fs::remove_all(case_root);
+    }
+    assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    assert(after == 0700);
+    assert(!rm_err);
+  }
+
+  // Case 2: mode 0311 parent directory (DirectoryModes shape) aborted via assert(false).
+  {
+    const fs::path case_root = base / "abort-0311";
+    const fs::path xonly = case_root / "xonly";
+    fs::create_directories(xonly / "states");
+    std::fflush(nullptr);
+    const pid_t pid = ::fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      ScopedChmod guard(xonly, 0311);
+      assert(Mode(xonly) == 0311);
+      disable_core_and_stderr();
+      volatile bool fail = false;
+      assert(fail);
+      ::_exit(99);
+    }
+    const int status = wait_child(pid);
+    const mode_t after = Mode(xonly);
+    std::error_code rm_err;
+    fs::remove_all(case_root, rm_err);
+    if (rm_err) {
+      ::chmod(xonly.c_str(), 0700);
+      fs::remove_all(case_root);
+    }
+    assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    assert(after == 0700);
+    assert(!rm_err);
+  }
+
+  // Case 3: SIGTERM and SIGINT while holding nested guards (inner registered before an unsearchable 0000 parent, plus 0600 file).
+  for (int sig : {SIGTERM, SIGINT}) {
+    const fs::path case_root = base / ("sig-" + std::to_string(sig) + "-nested");
+    const fs::path outer = case_root / "outer";
+    const fs::path inner = outer / "inner";
+    const fs::path leaf = inner / "state.bin";
+    fs::create_directories(inner);
+    { std::ofstream(leaf) << "data"; }
+    std::fflush(nullptr);
+    const pid_t pid = ::fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      ScopedChmod leaf_guard(leaf, 0000, 0600);
+      ScopedChmod inner_guard(inner, 0500, 0700);
+      ScopedChmod outer_guard(outer, 0000, 0700);
+      assert(Mode(outer) == 0000);
+      ::raise(sig);
+      ::_exit(99);
+    }
+    const int status = wait_child(pid);
+    const mode_t outer_after = Mode(outer);
+    const bool outer_restored = (outer_after == 0700);
+    if (!outer_restored) ::chmod(outer.c_str(), 0700);
+    const mode_t inner_after = Mode(inner);
+    const mode_t leaf_after = Mode(leaf);
+    std::error_code rm_err;
+    fs::remove_all(case_root, rm_err);
+    if (rm_err) {
+      ::chmod(outer.c_str(), 0700);
+      ::chmod(inner.c_str(), 0700);
+      ::chmod(leaf.c_str(), 0600);
+      fs::remove_all(case_root);
+    }
+    assert(WIFSIGNALED(status) && WTERMSIG(status) == sig);
+    assert(outer_restored && inner_after == 0700 && leaf_after == 0600);
+    assert(!rm_err);
+  }
+
+  fs::remove_all(base);
 }
 
 // tools/state_digest.py reads the real files of this writer: two identities that spill the same state give equal digests,
@@ -1517,17 +1885,477 @@ void DigestIgnoresIdentity() {
   assert(run(a, Root() / "nothing") == 2);
 }
 
+// Regression C2/M3: StateDisk compiles with the exact 6-field ConversationSnapshot shape (including qsa_pool_bf16),
+// persists and restores qsa_pool_bf16 through BuildStateHeader/ParseStateHeader/Read, and rejects precision mismatch.
+struct PoolBf16Snapshot {
+  std::vector<int> hist;
+  RetainedPrefix retained;
+  ConversationResume resume;
+  SnapshotBytes bytes;
+  std::vector<std::pair<int, int>> qsa_layout;
+  bool qsa_pool_bf16 = false;
+};
+void PoolBf16StateDiskRoundTrip() {
+  Logs logs;
+  const auto key = Tokens(40, 17);
+  const auto prompt = Tokens(50, 17);
+  const auto policy = Policy();
+  auto snap = std::make_shared<PoolBf16Snapshot>();
+  snap->hist = key;
+  RetainedPrefix::FromFields({key.size(), key.size() - 1, key.size() - 2, 1}, snap->retained);
+  snap->resume.length = key.size();
+  snap->resume.prompt_only = true;
+  snap->resume.next_id = -1;
+  snap->resume.prompt_boundary = 3;
+  snap->qsa_layout = {{3, 16}};
+  snap->qsa_pool_bf16 = true;
+  snap->bytes = SnapshotBytes(4096);
+  snap->bytes.ForEachPiece(0, 4096, [](const SnapshotChunk& chunk, size_t inside, size_t count, size_t at) {
+    for (size_t i = 0; i < count; ++i) chunk.host[inside + i] = uint8_t((at + i) * 37 + 5);
+  });
+  auto stage_wait = [](StateDisk<PoolBf16Snapshot>& d, const StateMeta& meta) {
+    for (int i = 0; i < 2000; ++i) {
+      const auto st = d.Stage(meta, UINT64_MAX);
+      if (st.state != StageState::Reading) return st;
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    assert(false);
+    return StageStatus{};
+  };
+  {
+    auto opts = Options("p", logs, "pool-bf16-rt");
+    opts.qsa_pool_bf16 = true;
+    StateDisk<PoolBf16Snapshot> disk(opts);
+    assert(disk.Enabled());
+    assert(disk.Spill(key, policy, false, false, false, snap, *snap).empty());
+    assert(disk.Drain(kDrainS));
+    const auto meta = disk.Best(prompt, policy, false, Any);
+    assert(meta.has_value());
+    assert(stage_wait(disk, *meta).state == StageState::Ready);
+    const auto ready = disk.Ready(prompt, policy, false, Any);
+    assert(ready.snapshot && ready.snapshot->qsa_pool_bf16 == true);
+    assert(ready.snapshot->bytes == snap->bytes);
+  }
+  // Reopening with qsa_pool_bf16 = false must refuse to restore a qsa_pool_bf16 = true state.
+  {
+    auto opts = Options("p", logs, "pool-bf16-rt");
+    opts.qsa_pool_bf16 = false;
+    StateDisk<PoolBf16Snapshot> wrong_disk(opts);
+    assert(wrong_disk.Enabled());
+    const auto meta = wrong_disk.Best(prompt, policy, false, Any);
+    assert(meta.has_value());
+    const auto st = stage_wait(wrong_disk, *meta);
+    assert(st.state != StageState::Ready);
+    assert(!wrong_disk.Ready(prompt, policy, false, Any).snapshot);
+  }
+}
+
+// One file name can denote several different inodes over the lifetime of a reader.
+void StageAcrossReplacement() {
+  Logs logs;
+  auto opts = Options("d", logs, "reader-replacement");
+  opts.max_states = 1;
+  std::promise<void> opened, resume;
+  auto proceed = resume.get_future();
+  std::atomic<bool> pause = true;
+  opts.before_read = [&] {
+    if (!pause.exchange(false)) return;
+    opened.set_value();
+    proceed.wait();
+  };
+  Disk disk(opts);
+  const auto key = Tokens(12);
+  const auto write = [&](const auto& snapshot) {
+    Spill(disk, snapshot);
+    assert(disk.Drain(kDrainS));
+  };
+  write(Make(key, 4096, 1));
+  const auto old = disk.Best(key, Policy(), false, Any).value();
+  assert(disk.Stage(old, old.payload).state == StageState::Reading);
+  opened.get_future().wait();
+  // The reader holds the old file open. Fail its read after the writer reuses the name.
+  fs::resize_file(disk.Directory() / old.name, kStateAlign - 1);
+  write(Make(Tokens(12, 1), 4096, 2));
+  const auto replacement = Make(key, 8192, 3);
+  write(replacement);
+  const auto current = disk.Best(key, Policy(), false, Any).value();
+  resume.set_value();
+  assert(StageWait(disk, old).state == StageState::Failed);
+  assert(disk.Best(key, Policy(), false, Any));
+  assert(disk.StagedBytes() == 0);
+  assert(disk.Stage(old, old.payload).state != StageState::Reading);
+  assert(disk.StagedBytes() == 0);
+  assert(StageWait(disk, current).state == StageState::Ready);
+  auto first = disk.Ready(key, Policy(), false, Any);
+  assert(first.snapshot);
+  Equal(*first.snapshot, *replacement);
+  disk.Consume(first);
+  assert(StageWait(disk, current).state == StageState::Ready);
+  auto second = disk.Ready(key, Policy(), false, Any);
+  assert(second.snapshot && second.snapshot != first.snapshot);
+  disk.Consume(first);
+  assert(disk.StagedBytes() == current.payload);
+  disk.Consume(second);
+  assert(disk.StagedBytes() == 0);
+}
+
+void InterruptedStateFiles() {
+  Logs logs;
+  auto opts = Options("d", logs, "interrupt");
+  opts.io_threads = 1;
+  std::atomic<int> chunks = 0;
+  opts.io_fault = [&](const void*) { return ++chunks == 2 ? ENOSPC : 0; };
+  const auto key = Tokens(16);
+  {
+    Disk disk(opts);
+    Spill(disk, Make(key, kChunk + 16, 1));
+    assert(disk.Drain(kDrainS) && chunks == 2 && disk.Entries() == 0);
+  }
+  opts.io_fault = {};
+  for (int cut : {0, 1, 8, 16, 48, 4095, 4096, 4097, 8191, -1, -2}) {
+    Disk disk(opts);
+    assert(disk.Entries() == 0);
+    Spill(disk, Make(key, 4096, 1));
+    assert(disk.Drain(kDrainS));
+    const auto meta = disk.Best(key, Policy(), false, Any).value();
+    const auto path = disk.Directory() / meta.name;
+    if (cut == -2) opts.identity[32] = 'a';  // Same directory, different full epoch identity.
+    else if (cut == -1) Flip(path, 8);        // State format version.
+    else fs::resize_file(path, cut);
+  }
+  Disk rebuilt(opts);
+  assert(rebuilt.Entries() == 0);
+}
+
+struct KvLayoutSnapshot {
+  std::vector<int> hist;
+  RetainedPrefix retained;
+  ConversationResume resume;
+  SnapshotBytes bytes;
+  std::vector<std::pair<int, int>> qsa_layout;
+  bool qsa_pool_bf16 = false;
+  int kv_layout = 0;
+};
+void QsaKvLayoutStateDiskRoundTrip() {
+  assert(StateKvCode(kQsaKvLayoutFp16) == "0.0");
+  assert(StateKvCode(kQsaKvLayoutQ8) == "1.1");
+  assert(StateKvCode(kQsaKvLayoutQ8Q4_1) == "1.5");
+  // Reject uint64_t -> int truncation on kv_layout (e.g. 1ULL << 32 would otherwise narrow to 0 == FP16).
+  {
+    KvLayoutSnapshot dst{};
+    assert(!SetSnapshotKvFields({uint64_t(1) << 32, 0u}, dst));
+    assert(!SetSnapshotKvFields({uint64_t(std::numeric_limits<int>::max()) + 1u, 1u}, dst));
+    assert(SetSnapshotKvFields({uint64_t(kQsaKvLayoutQ8Q4_1), 1u}, dst) && dst.kv_layout == kQsaKvLayoutQ8Q4_1);
+    StateBytesOut out;
+    out.U64(uint64_t(1) << 32);
+    out.U64(0u);
+    const auto& bytes = out.Bytes();
+    StateBytesIn in{bytes.data(), bytes.size()};
+    bool threw = false;
+    try { ReadKvFields(in, dst); } catch (const std::runtime_error&) { threw = true; }
+    assert(threw);
+  }
+  Logs logs;
+  const auto key = Tokens(40, 29);
+  const auto prompt = Tokens(50, 29);
+  const auto policy = Policy();
+  auto make_snap = [&](int kvl, uint8_t salt) {
+    auto snap = std::make_shared<KvLayoutSnapshot>();
+    snap->hist = key;
+    RetainedPrefix::FromFields({key.size(), key.size() - 1, key.size() - 2, 1}, snap->retained);
+    snap->resume.length = key.size();
+    snap->resume.prompt_only = true;
+    snap->resume.next_id = -1;
+    snap->resume.prompt_boundary = 3;
+    snap->qsa_layout = {{3, 16}};
+    snap->qsa_pool_bf16 = true;
+    snap->kv_layout = kvl;
+    snap->bytes = SnapshotBytes(4096);
+    snap->bytes.ForEachPiece(0, 4096, [salt](const SnapshotChunk& chunk, size_t inside, size_t count, size_t at) {
+      for (size_t i = 0; i < count; ++i) chunk.host[inside + i] = uint8_t((at + i) * 41 + salt);
+    });
+    return snap;
+  };
+  auto stage_wait = [](StateDisk<KvLayoutSnapshot>& d, const StateMeta& meta) {
+    for (int i = 0; i < 2000; ++i) {
+      const auto st = d.Stage(meta, UINT64_MAX);
+      if (st.state != StageState::Reading) return st;
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    assert(false);
+    return StageStatus{};
+  };
+  // Round-trip kvl = 1 (Q8_0-g32), then reject reopening with kvl = 0 (FP16).
+  const auto q8_snap = make_snap(kQsaKvLayoutQ8, 7);
+  {
+    auto opts = Options("q", logs, "kv-q8-rt");
+    opts.qsa_pool_bf16 = true;
+    opts.kv_layout = kQsaKvLayoutQ8;
+    StateDisk<KvLayoutSnapshot> disk(opts);
+    assert(disk.Enabled());
+    assert(disk.Spill(key, policy, false, false, false, q8_snap, *q8_snap).empty());
+    assert(disk.Drain(kDrainS));
+    const auto meta = disk.Best(prompt, policy, false, Any);
+    assert(meta.has_value());
+    assert(stage_wait(disk, *meta).state == StageState::Ready);
+    const auto ready = disk.Ready(prompt, policy, false, Any);
+    assert(ready.snapshot && ready.snapshot->kv_layout == kQsaKvLayoutQ8);
+    assert(ready.snapshot->bytes == q8_snap->bytes);
+  }
+  {
+    auto opts = Options("q", logs, "kv-q8-rt");
+    opts.qsa_pool_bf16 = true;
+    opts.kv_layout = kQsaKvLayoutFp16;
+    StateDisk<KvLayoutSnapshot> wrong_disk(opts);
+    assert(wrong_disk.Enabled());
+    const auto meta = wrong_disk.Best(prompt, policy, false, Any);
+    assert(meta.has_value());
+    const auto st = stage_wait(wrong_disk, *meta);
+    assert(st.state != StageState::Ready);
+    assert(!wrong_disk.Ready(prompt, policy, false, Any).snapshot);
+  }
+  // Reverse direction: spill kvl = 0 (FP16), reject reopening with kvl = 1 (Q8_0-g32).
+  const auto fp16_snap = make_snap(kQsaKvLayoutFp16, 13);
+  {
+    auto opts = Options("r", logs, "kv-fp16-rt");
+    opts.qsa_pool_bf16 = true;
+    opts.kv_layout = kQsaKvLayoutFp16;
+    StateDisk<KvLayoutSnapshot> disk(opts);
+    assert(disk.Enabled());
+    assert(disk.Spill(key, policy, false, false, false, fp16_snap, *fp16_snap).empty());
+    assert(disk.Drain(kDrainS));
+  }
+  {
+    auto opts = Options("r", logs, "kv-fp16-rt");
+    opts.qsa_pool_bf16 = true;
+    opts.kv_layout = kQsaKvLayoutQ8;
+    StateDisk<KvLayoutSnapshot> wrong_disk(opts);
+    assert(wrong_disk.Enabled());
+    const auto meta = wrong_disk.Best(prompt, policy, false, Any);
+    assert(meta.has_value());
+    const auto st = stage_wait(wrong_disk, *meta);
+    assert(st.state != StageState::Ready);
+    assert(!wrong_disk.Ready(prompt, policy, false, Any).snapshot);
+  }
+  // Round-trip kvl = 5 (hybrid Q8 K / Q4_1 V), then reject reopening with FP16 (0) or Q8 (1).
+  const auto q84_snap = make_snap(kQsaKvLayoutQ8Q4_1, 19);
+  {
+    auto opts = Options("s", logs, "kv-q84-rt");
+    opts.qsa_pool_bf16 = true;
+    opts.kv_layout = kQsaKvLayoutQ8Q4_1;
+    StateDisk<KvLayoutSnapshot> disk(opts);
+    assert(disk.Enabled());
+    assert(disk.Spill(key, policy, false, false, false, q84_snap, *q84_snap).empty());
+    assert(disk.Drain(kDrainS));
+    const auto meta = disk.Best(prompt, policy, false, Any);
+    assert(meta.has_value());
+    assert(stage_wait(disk, *meta).state == StageState::Ready);
+    const auto ready = disk.Ready(prompt, policy, false, Any);
+    assert(ready.snapshot && ready.snapshot->kv_layout == kQsaKvLayoutQ8Q4_1);
+    assert(ready.snapshot->bytes == q84_snap->bytes);
+  }
+  // Reject reopening kvl = 5 with FP16 (0) or Q8 (1) on separate dirs (a mismatch evicts the stale entry).
+  for (int idx = 0; idx < 2; ++idx) {
+    const char* tag = idx == 0 ? "kv-q84-vs-fp16" : "kv-q84-vs-q8";
+    const int wrong_kvl = idx == 0 ? kQsaKvLayoutFp16 : kQsaKvLayoutQ8;
+    {
+      auto opts = Options(idx == 0 ? "t" : "u", logs, tag);
+      opts.qsa_pool_bf16 = true;
+      opts.kv_layout = kQsaKvLayoutQ8Q4_1;
+      StateDisk<KvLayoutSnapshot> disk(opts);
+      assert(disk.Spill(key, policy, false, false, false, q84_snap, *q84_snap).empty());
+      assert(disk.Drain(kDrainS));
+    }
+    auto opts = Options(idx == 0 ? "t" : "u", logs, tag);
+    opts.qsa_pool_bf16 = true;
+    opts.kv_layout = wrong_kvl;
+    StateDisk<KvLayoutSnapshot> wrong_disk(opts);
+    assert(wrong_disk.Enabled());
+    const auto meta = wrong_disk.Best(prompt, policy, false, Any);
+    assert(meta.has_value());
+    const auto st = stage_wait(wrong_disk, *meta);
+    assert(st.state != StageState::Ready);
+    assert(!wrong_disk.Ready(prompt, policy, false, Any).snapshot);
+  }
+}
+
+void ThermalGuard() {
+  // Sysfs parsing: takes max valid millidegree sensor, ignores zero/malformed, handles missing sysfs.
+  const fs::path fake_sysfs = Root() / "fake-sysfs-thermal";
+  fs::remove_all(fake_sysfs);
+  assert(!ReadNvmeTempFromSysfs(fake_sysfs).has_value());
+  const fs::path hdir = fake_sysfs / "class/nvme/nvme0/hwmon/hwmon2";
+  fs::create_directories(hdir);
+  {
+    std::ofstream(hdir / "temp1_input") << "68000\n";
+    std::ofstream(hdir / "temp2_input") << "74500\n";
+    std::ofstream(hdir / "temp3_input") << "0\n";
+    std::ofstream(hdir / "temp4_input") << "notanumber\n";
+  }
+  assert(ReadNvmeTempFromSysfs(fake_sysfs) == std::optional<int>{74});
+  assert(ReadNvmeTempFromSysfs(fake_sysfs, {"nvme0"}) == std::optional<int>{74});
+  assert(!ReadNvmeTempFromSysfs(fake_sysfs, {"nvme9"}).has_value());
+  assert(NvmeControllerName("nvme0n1p2") == "nvme0");
+  assert(NvmeControllerName("nvme0c0n1") == "nvme0");
+  assert(NvmeControllerName("nvme12n1") == "nvme12");
+  assert(NvmeControllerName("sda1").empty());
+  // Non-NVMe backing block device must not false-positive on an unrelated hot NVMe controller (M9 regression).
+  {
+    struct stat st{};
+    if (::stat(fake_sysfs.c_str(), &st) == 0 && major(st.st_dev) != 0) {
+      const std::string dev_key = std::to_string(major(st.st_dev)) + ":" + std::to_string(minor(st.st_dev));
+      const fs::path sata_node = fake_sysfs / "devices/pci0/ata1/block/sda/sda1";
+      fs::create_directories(sata_node);
+      fs::create_directories(fake_sysfs / "dev/block");
+      fs::create_symlink(sata_node, fake_sysfs / "dev/block" / dev_key);
+      // nvme0 is 74 C above, but fake_sysfs resolves to SATA sda1 -> must return nullopt (and gate returns 0 C).
+      assert(!ReadNvmeTempCelsius(fake_sysfs, fake_sysfs).has_value());
+      assert(ReadNvmeTempCelsiusForGate(fake_sysfs, fake_sysfs) == std::optional<int>{0});
+    }
+  }
+  // NVMe backing device with missing hwmon fails closed (returns nullopt from gate).
+  {
+    const fs::path nvme_sysfs = Root() / "fake-sysfs-nvme-missing";
+    fs::remove_all(nvme_sysfs);
+    struct stat st{};
+    if (::stat(fake_sysfs.c_str(), &st) == 0 && major(st.st_dev) != 0) {
+      const std::string dev_key = std::to_string(major(st.st_dev)) + ":" + std::to_string(minor(st.st_dev));
+      const fs::path nvme_node = nvme_sysfs / "devices/pci0/nvme/nvme0/nvme0n1/nvme0n1p1";
+      fs::create_directories(nvme_node);
+      fs::create_directories(nvme_sysfs / "dev/block");
+      fs::create_symlink(nvme_node, nvme_sysfs / "dev/block" / dev_key);
+      assert(!ReadNvmeTempCelsiusForGate(fake_sysfs, nvme_sysfs).has_value());
+    }
+    fs::remove_all(nvme_sysfs);
+  }
+  fs::remove_all(fake_sysfs);
+
+  // Runtime guard: >= 73 C skips background spills, unreadable sensor fails closed, reads stay unaffected, resumes < 73 C.
+  Logs logs;
+  std::atomic<int> temp_c = 45;
+  std::atomic<bool> sensor_present = true;
+  std::atomic<int> polls = 0;
+  auto opts = Options("z", logs, "thermal-guard");
+  assert(opts.thermal_pause_celsius == 0);
+  opts.thermal_pause_celsius = 73;
+  opts.thermal_poll_seconds = 0.05;
+  opts.thermal_log_seconds = 60.0;
+  opts.nvme_temp_celsius = [&] {
+    ++polls;
+    if (!sensor_present.load()) return std::optional<int>{};
+    return std::optional<int>{temp_c.load()};
+  };
+  Disk disk(opts);
+  assert(disk.Enabled());
+  const auto policy = Policy();
+  const auto Any = [](const StateMeta&) { return true; };
+
+  // Cool (45 C): first state writes cleanly.
+  const std::vector<int> k1 = {10, 20, 30, 40, 50};
+  const auto s1 = Make(k1, 16384, 1);
+  assert(disk.Spill(k1, policy, false, false, false, s1, *s1).empty());
+  assert(disk.Drain(10.0));
+  assert(disk.Entries() == 1);
+  assert(disk.Stats().written == 1 && disk.Stats().refused_thermal == 0);
+
+  // Wait past cache TTL, then heat to 73 C: spills are skipped, rate-limited notice logged once, reads still work.
+  std::this_thread::sleep_for(std::chrono::milliseconds(70));
+  temp_c = 73;
+  const int polls_before_hot = polls.load();
+  const std::vector<int> k2 = {10, 20, 30, 40, 50, 60};
+  const auto s2 = Make(k2, 16384, 2);
+  assert(disk.Spill(k2, policy, false, false, false, s2, *s2).empty());
+  assert(disk.Drain(10.0));
+  const std::vector<int> k3 = {10, 20, 30, 40, 50, 60, 70};
+  const auto s3 = Make(k3, 16384, 3);
+  assert(disk.Spill(k3, policy, false, false, false, s3, *s3).empty());
+  assert(disk.Drain(10.0));
+  assert(disk.Entries() == 1);
+  assert(disk.Stats().refused_thermal == 2);
+  // Second spill occurred inside the 50 ms cache window so only 1 poll ran.
+  assert(polls.load() == polls_before_hot + 1);
+  {
+    std::lock_guard lock(logs.mutex);
+    int pause_notices = 0;
+    for (const auto& line : logs.lines)
+      if (line.find("state_disk thermal_pause") != std::string::npos) ++pause_notices;
+    assert(pause_notices == 1);
+  }
+  // Reads of already-spilled states stay unaffected while NVMe is hot.
+  const auto meta1 = disk.Best(k1, policy, false, Any);
+  assert(meta1.has_value());
+  for (int i = 0; i < 200; ++i) {
+    const auto st = disk.Stage(*meta1, uint64_t(64) << 20);
+    if (st.state == StageState::Ready) break;
+    assert(st.state == StageState::Reading);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  const auto ready1 = disk.Ready(k1, policy, false, Any);
+  assert(ready1.snapshot && ready1.snapshot->bytes == s1->bytes);
+  disk.Consume(ready1);
+
+  // Cool back down below 73 C: spills resume cleanly.
+  std::this_thread::sleep_for(std::chrono::milliseconds(70));
+  temp_c = 72;
+  assert(disk.Spill(k2, policy, false, false, false, s2, *s2).empty());
+  assert(disk.Drain(10.0));
+  assert(disk.Entries() == 2);
+  assert(disk.Stats().written == 2 && disk.Stats().refused_thermal == 2);
+
+  // Unreadable/missing sensor fails closed when thermal guard is enabled, then resumes when sensor returns.
+  std::this_thread::sleep_for(std::chrono::milliseconds(70));
+  sensor_present = false;
+  const std::vector<int> k4 = {10, 20, 30, 40, 50, 60, 70, 80};
+  const auto s4 = Make(k4, 16384, 4);
+  assert(disk.Spill(k4, policy, false, false, false, s4, *s4).empty());
+  assert(disk.Drain(10.0));
+  assert(disk.Entries() == 2);
+  assert(disk.Stats().written == 2 && disk.Stats().refused_thermal == 3);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(70));
+  sensor_present = true;
+  temp_c = 50;
+  assert(disk.Spill(k4, policy, false, false, false, s4, *s4).empty());
+  assert(disk.Drain(10.0));
+  assert(disk.Entries() == 3);
+  assert(disk.Stats().written == 3 && disk.Stats().refused_thermal == 3);
+
+  // Reject negative zero in C++ disk limit parsers (L1 parity).
+  for (const char* bad : {"-0", "-1", "+1", "", "unlimited!"}) {
+    bool threw = false;
+    try { (void)ParseDailyWriteGiB(bad); } catch (const std::invalid_argument&) { threw = true; }
+    assert(threw);
+  }
+  for (const char* bad : {"-0", "-1", "+1", ""}) {
+    bool threw = false;
+    try { (void)ParseDiskMaxTemp(bad); } catch (const std::invalid_argument&) { threw = true; }
+    assert(threw);
+  }
+}
+
 int main(int argc, char** argv) {
   // `state_disk_test NAME`: one of the review tests alone (a RED run of a test that stops the process).
   if (argc > 1) {
     const std::string name = argv[1];
-    if (name == "WalkErrorKeepsServing") WalkErrorKeepsServing();
+    if (name == "ConcurrentLedger") ConcurrentLedger();
+    else if (name == "OversizedRest") OversizedRest();
+    else if (name == "OversizedBlock") OversizedBlock();
+    else if (name == "FullWriteLedger") FullWriteLedger();
+    else if (name == "WearGuards") WearGuards();
+    else if (name == "QueueLimitAndMemory") QueueLimitAndMemory();
+    else if (name == "StageAcrossReplacement") StageAcrossReplacement();
+    else if (name == "InterruptedStateFiles") InterruptedStateFiles();
+    else if (name == "WalkErrorKeepsServing") WalkErrorKeepsServing();
     else if (name == "UnremovableFoldersLogOnce") UnremovableFoldersLogOnce();
+    else if (name == "ScopedChmodRestoresOnAbort") ScopedChmodRestoresOnAbort();
     else return 2;
     fs::remove_all(Root().parent_path());
     std::printf("%s passed\n", name.c_str());
     return 0;
   }
+  StageAcrossReplacement();
+  InterruptedStateFiles();
+  ScopedChmodRestoresOnAbort();
   DigestIgnoresIdentity();
   OtherIdentitiesStay();
   OtherIdentitiesCountAgainstCap();
@@ -1550,17 +2378,24 @@ int main(int argc, char** argv) {
   HostRoom();
   LogsHoldNoTokens();
   IdentityText();
+  FullWriteLedger();
   WearGuards();
   ReadStaysWhilePolled();
   EvictionScales();
   DirectoryModes();
   RootOutsideHome();
   FlushIgnoresQueueLimit();
+  OversizedBlock();
+  OversizedRest();
   SizeAndHeaderChecks();
   SharedLedger();
+  ConcurrentLedger();
   SupersededMarks();
   EvictionFreesSpace();
   StopEndsAWrite();
+  PoolBf16StateDiskRoundTrip();
+  QsaKvLayoutStateDiskRoundTrip();
+  ThermalGuard();
   fs::remove_all(Root().parent_path());
   std::puts("state_disk_test passed");
 }

@@ -11,10 +11,17 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include "../exl3/lookahead.h"
 #include "../gfx1151/common.h"
+#if !defined(MODULAR_SKIP_SHARED_GLOBALS)
+#include "../gfx1151/huffman_bf16_gemv.cuh"
+#endif
 #include "../gfx1151/prefill_wmma.h"
+#include "../gfx1151/stride_pad.h"
 #include "../model/flashnext/geometry.h"
+#include "bf16_dispatch.h"
 #include "kernels/prefill_moe.h"
+#include "persistent_decode.h"
 #include "qwen4_math.h"
 
 namespace crucible::qwen4 {
@@ -1258,9 +1265,16 @@ __global__ void __launch_bounds__(256) Bf16PrefillGemm128Kernel(const uint16_t* 
   const int lane = t & 31;
   const int wm = wave >> 2;  // 0..1 (32 rows = 2 M-tiles)
   const int wn = wave & 3;   // 0..3 (32 cols = 2 N-tiles)
-  // M-major block order: consecutive blocks share the exact same 128-col W strip in L2 cache.
-  const int m0 = blockIdx.x * BM;
-  const int n0 = blockIdx.y * BN;
+  // Supertile along M (groups of 8 M-blocks = 512 rows, <= 4 MB A) so consecutive blocks share each
+  // 128-col W strip in L2 while keeping A resident in the 32 MB MALL across all N-blocks.
+  constexpr int kMGroup = 8;
+  const int mb = gridDim.x, nb = gridDim.y;
+  const int linear = blockIdx.y * mb + blockIdx.x;
+  const int g = linear / (kMGroup * nb);
+  const int g_mb = min(kMGroup, mb - g * kMGroup);
+  const int rem = linear - g * kMGroup * nb;
+  const int m0 = (g * kMGroup + (rem % g_mb)) * BM;
+  const int n0 = (rem / g_mb) * BN;
 
   const int lr0 = t >> 2;       // 0..63
   const int lr1 = lr0 + 64;     // 64..127
@@ -1370,16 +1384,18 @@ inline constexpr bool Bf16SquareShouldUseFp16R8(int O, int I, int R, bool half_x
 
 inline void LaunchBf16Linear(const uint16_t* W, int O, int I, const void* x_ptr, int ldx,
                              float* y, int ldy, const float* post, int R, bool half_x, bool residual,
-                             hipStream_t stream = nullptr, bool allow_square_fp16_r8 = false) {
+                             hipStream_t stream = nullptr, bool allow_square_fp16_r8 = false,
+                             bool exact_decode = false, bool bulk_prefill = false) {
   if (R <= 0) return;
-  if (!residual && R >= 64 && I > 0 && (I % 32) == 0) {
+  const ::crucible::Bf16LinearPath path = ::crucible::SelectBf16LinearPath(R, I, residual, exact_decode, bulk_prefill);
+  if (path == ::crucible::Bf16LinearPath::kWmma128) {
     // M-major grid: blockIdx.x = M-tile, blockIdx.y = N-tile (keeps 128-col W strip hot in L2).
     const dim3 grid((R + 63) / 64, (O + 127) / 128);
     if (half_x) Bf16PrefillGemm128Kernel<true, false><<<grid, 256, 0, stream>>>(W, O, I, x_ptr, ldx, y, ldy, nullptr, R);
     else Bf16PrefillGemm128Kernel<false, false><<<grid, 256, 0, stream>>>(W, O, I, x_ptr, ldx, y, ldy, nullptr, R);
     return;
   }
-  if (R > 16) {
+  if (path == ::crucible::Bf16LinearPath::kWmma64) {
     const dim3 grid((O + 63) / 64, (R + 63) / 64);
     if (half_x) {
       if (residual) Bf16PrefillGemmKernel<true, true><<<grid, 256, 0, stream>>>(W, O, I, x_ptr, ldx, y, ldy, post, R);
@@ -1387,6 +1403,18 @@ inline void LaunchBf16Linear(const uint16_t* W, int O, int I, const void* x_ptr,
     } else {
       if (residual) Bf16PrefillGemmKernel<false, true><<<grid, 256, 0, stream>>>(W, O, I, x_ptr, ldx, y, ldy, post, R);
       else Bf16PrefillGemmKernel<false, false><<<grid, 256, 0, stream>>>(W, O, I, x_ptr, ldx, y, ldy, nullptr, R);
+    }
+    return;
+  }
+  if (path == ::crucible::Bf16LinearPath::kGemvChunked16) {
+    // Keep decode/verify R = 17..kPackedRows (and exact_decode callers) on bit-exact <=16-row GEMV passes.
+    const size_t x_elem = half_x ? sizeof(__half) : sizeof(float);
+    for (int r0 = 0; r0 < R; r0 += 16) {
+      const int n = (R - r0 < 16) ? (R - r0) : 16;
+      const void* xr = static_cast<const uint8_t*>(x_ptr) + (size_t)r0 * ldx * x_elem;
+      float* yr = y + (size_t)r0 * ldy;
+      const float* pr = post ? post + (size_t)r0 * kStreams : nullptr;
+      LaunchBf16Linear(W, O, I, xr, ldx, yr, ldy, pr, n, half_x, residual, stream, allow_square_fp16_r8, true);
     }
     return;
   }
@@ -1504,14 +1532,23 @@ inline void LaunchBf16Linear(const uint16_t* W, int O, int I, const void* x_ptr,
   }
 }
 
-// Host launcher for 2-output fused BF16 decode projection (GDN qkv + z, or shared sg + su). 1x DRAM pass for R=1..16.
+// Host launcher for 2-output fused BF16 decode projection (GDN qkv + z, or shared sg + su).
+// Chunks R > 16 into <=16-row GEMV passes so packed verify R = 17..32 stays bit-exact.
 inline void LaunchBf16FusedProj2(const uint16_t* W0, int O0, float* y0,
                                  const uint16_t* W1, int O1, float* y1,
                                  const float* x, int ldx, int R, hipStream_t stream = nullptr) {
   if (R <= 0) return;
-  if (R > 16) {
+  if (R > ::crucible::kPackedRows) {
     LaunchBf16Linear(W0, O0, kHidden, x, ldx, y0, O0, nullptr, R, false, false, stream);
     LaunchBf16Linear(W1, O1, kHidden, x, ldx, y1, O1, nullptr, R, false, false, stream);
+    return;
+  }
+  if (R > 16) {
+    for (int r0 = 0; r0 < R; r0 += 16) {
+      const int n = (R - r0 < 16) ? (R - r0) : 16;
+      LaunchBf16FusedProj2(W0, O0, y0 + (size_t)r0 * O0, W1, O1, y1 + (size_t)r0 * O1,
+                           x + (size_t)r0 * ldx, ldx, n, stream);
+    }
     return;
   }
   const int total_o = O0 + O1;
@@ -1528,30 +1565,43 @@ inline void LaunchBf16FusedProj2(const uint16_t* W0, int O0, float* y0,
   else Bf16FusedProjKernel<4, 2><<<blocks, 256, 0, stream>>>(spec, x, ldx, R);
 }
 
-// Host launcher for 2-output fused BF16 decode projection with exact 4-quarter sum order (shared sg + su, R=9..16).
+// Host launcher for 2-output fused BF16 decode projection with exact 4-quarter sum order (shared sg + su, R > 8).
+// Chunks R > 16 into <=16-row passes so packed verify R = 17..32 stays bit-exact without aborting.
 inline void LaunchBf16FusedProj2Split4(const uint16_t* W0, int O0, float* y0,
                                        const uint16_t* W1, int O1, float* y1,
                                        const float* x, int ldx, int R, hipStream_t stream = nullptr) {
   if (R <= 0) return;
-  if (R > 16) std::abort();
   const int total_o = O0 + O1;
   const int blocks = (total_o + 7) / 8;
-  Bf16ProjSpec<2> spec{{W0, W1}, {y0, y1}, {O0, O1}, {O0, total_o}};
-  Bf16FusedProj2Split4Chunked16Kernel<<<blocks, 256, 0, stream>>>(spec, x, ldx, R);
+  for (int r0 = 0; r0 < R; r0 += 16) {
+    const int n = (R - r0 < 16) ? (R - r0) : 16;
+    Bf16ProjSpec<2> spec{{W0, W1}, {y0 + (size_t)r0 * O0, y1 + (size_t)r0 * O1}, {O0, O1}, {O0, total_o}};
+    Bf16FusedProj2Split4Chunked16Kernel<<<blocks, 256, 0, stream>>>(spec, x + (size_t)r0 * ldx, ldx, n);
+  }
 }
 
-// Host launcher for 4-output fused BF16 decode projection (QSA q + k + v + idx). 1x DRAM pass for R=1..16.
+// Host launcher for 4-output fused BF16 decode projection (QSA q + k + v + idx).
+// Chunks R > 16 into <=16-row GEMV passes so packed verify R = 17..32 stays bit-exact.
 inline void LaunchBf16FusedProj4(const uint16_t* W0, int O0, float* y0,
                                  const uint16_t* W1, int O1, float* y1,
                                  const uint16_t* W2, int O2, float* y2,
                                  const uint16_t* W3, int O3, float* y3,
                                  const float* x, int ldx, int R, hipStream_t stream = nullptr) {
   if (R <= 0) return;
-  if (R > 16) {
+  if (R > ::crucible::kPackedRows) {
     LaunchBf16Linear(W0, O0, kHidden, x, ldx, y0, O0, nullptr, R, false, false, stream);
     LaunchBf16Linear(W1, O1, kHidden, x, ldx, y1, O1, nullptr, R, false, false, stream);
     LaunchBf16Linear(W2, O2, kHidden, x, ldx, y2, O2, nullptr, R, false, false, stream);
     LaunchBf16Linear(W3, O3, kHidden, x, ldx, y3, O3, nullptr, R, false, false, stream);
+    return;
+  }
+  if (R > 16) {
+    for (int r0 = 0; r0 < R; r0 += 16) {
+      const int n = (R - r0 < 16) ? (R - r0) : 16;
+      LaunchBf16FusedProj4(W0, O0, y0 + (size_t)r0 * O0, W1, O1, y1 + (size_t)r0 * O1,
+                           W2, O2, y2 + (size_t)r0 * O2, W3, O3, y3 + (size_t)r0 * O3,
+                           x + (size_t)r0 * ldx, ldx, n, stream);
+    }
     return;
   }
   const int c0 = O0, c1 = c0 + O1, c2 = c1 + O2, total_o = c2 + O3;
@@ -1675,6 +1725,77 @@ inline void LaunchBf16DraftLinear(const uint16_t* W, const int* sel, int V, cons
 }
 
 // ---- FP8 E4M3FN 128x128 block-scaled MoE decode (unique-expert grouped) ------------------------
+
+// Groups sel[R * top_k] by unique expert on 1 block of kExperts=256 threads via warp-parallel scan.
+__global__ void __launch_bounds__(kExperts) Fp8MoeUniqueDynKernel(const int* __restrict__ sel, int R, int top_k,
+                                                                  int* __restrict__ u_exp,
+                                                                  int* __restrict__ u_off,
+                                                                  int* __restrict__ u_rows,
+                                                                  int* __restrict__ slot_map,
+                                                                  int* __restrict__ num_unique) {
+  static_assert(kExperts == 256);
+  __shared__ int s_sel[kPackedRows * kMaxRuntimeMoeTopK];
+  __shared__ int w_cnt[8];
+  __shared__ int w_uni[8];
+  const int e = threadIdx.x;
+  const int total = R * top_k;
+  if (R < 1 || R > kPackedRows || top_k < 1 || top_k > kMaxRuntimeMoeTopK) __builtin_trap();
+  for (int i = e; i < total; i += kExperts) s_sel[i] = sel[i];
+  __syncthreads();
+  int my_cnt = 0;
+  for (int i = 0; i < total; ++i) my_cnt += (s_sel[i] == e);
+  const int my_uni = (my_cnt > 0) ? 1 : 0;
+  const int wave = e >> 5;
+  const int lane = e & 31;
+  int c_inc = my_cnt;
+  int u_inc = my_uni;
+#pragma unroll
+  for (int d = 1; d < 32; d <<= 1) {
+    const int nc = __shfl_up(c_inc, d, 32);
+    const int nu = __shfl_up(u_inc, d, 32);
+    if (lane >= d) {
+      c_inc += nc;
+      u_inc += nu;
+    }
+  }
+  if (lane == 31) {
+    w_cnt[wave] = c_inc;
+    w_uni[wave] = u_inc;
+  }
+  __syncthreads();
+  if (e == 0) {
+    int cs = 0, us = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      const int tc = w_cnt[w], tu = w_uni[w];
+      w_cnt[w] = cs;
+      w_uni[w] = us;
+      cs += tc;
+      us += tu;
+    }
+  }
+  __syncthreads();
+  const int off = w_cnt[wave] + (c_inc - my_cnt);
+  const int uid = w_uni[wave] + (u_inc - my_uni);
+  if (my_cnt > 0) {
+    u_exp[uid] = e;
+    u_off[uid] = off;
+  }
+  if (e == kExperts - 1) {
+    u_off[uid + my_uni] = off + my_cnt;
+    num_unique[0] = uid + my_uni;
+  }
+  if (my_cnt > 0) {
+    int pos = off;
+    for (int i = 0; i < total; ++i) {
+      if (s_sel[i] == e) {
+        u_rows[pos] = i / top_k;
+        slot_map[i] = pos;
+        ++pos;
+      }
+    }
+  }
+}
 
 // Groups sel[R * kTopK] by unique expert on 1 block of kExperts=256 threads via warp-parallel scan.
 __global__ void __launch_bounds__(kExperts) Fp8MoeUniqueKernel(const int* __restrict__ sel, int R,
@@ -2200,6 +2321,32 @@ __global__ void __launch_bounds__(256) SwigluKernel(const float* g, const float*
   if (i < n) mid[i] = Silu(g[i]) * u[i];
 }
 
+// Combine routed experts + shared expert into H (or abl_y when ABLATE=true) for runtime top_k.
+template <bool ABLATE>
+__global__ void __launch_bounds__(256) Fp8MoeCombineDynKernel(const float* __restrict__ dn,
+                                                              const float* __restrict__ shared_dn,
+                                                              const int* __restrict__ slot_map,
+                                                              const float* __restrict__ wts,
+                                                              const float* __restrict__ post,
+                                                              float* __restrict__ out, int ldo, int R, int top_k) {
+  const int d = blockIdx.x * 256 + threadIdx.x;
+  const int r = blockIdx.y;
+  if (d >= kHidden || r >= R) return;
+  const float* wr = wts + (size_t)r * (top_k + 1);
+  float sum = wr[top_k] * shared_dn[(size_t)r * kHidden + d];
+  for (int k = 0; k < top_k; ++k) {
+    const int idx = slot_map[(size_t)r * top_k + k];
+    sum = fmaf(wr[k], dn[(size_t)idx * kHidden + d], sum);
+  }
+  if constexpr (ABLATE) {
+    out[(size_t)r * ldo + d] = sum;
+  } else {
+    const float* pr = post + (size_t)r * kStreams;
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) out[(size_t)r * ldo + s * kHidden + d] += pr[s] * sum;
+  }
+}
+
 // Combine routed experts + shared expert into H (or abl_y when ABLATE=true).
 template <bool ABLATE>
 __global__ void __launch_bounds__(256) Fp8MoeCombineKernel(const float* __restrict__ dn,
@@ -2236,34 +2383,41 @@ struct Fp8PrefillTile {
   int n0;     // output column block start (multiple of 64)
 };
 
-// Plans 64-row x 64-col tiles for both GateUp (N=kMoeInter) and Down (N=kHidden) -> 4x FP8 weight reuse vs 16-row.
-// Emits tiles with N-block outer, M-chunk inner so adjacent workgroups reuse the same expert weights in L2 cache.
-__global__ void __launch_bounds__(256) Fp8MoePrefillPlanKernel(const int* __restrict__ offsets,
-                                                               Fp8PrefillTile* __restrict__ gu_tiles,
-                                                               Fp8PrefillTile* __restrict__ dn_tiles,
-                                                               int* __restrict__ counts) {
+// Plans 64-row x 64-col tiles partitioned into `num_bands` contiguous expert bands so each band's
+// routed_mid stays <= ~8 MiB inside the 32 MiB MALL (0-ULP identical to single-band execution).
+__global__ void __launch_bounds__(256) Fp8MoePrefillPlanBandsKernel(const int* __restrict__ offsets, int num_bands,
+                                                                    Fp8PrefillTile* __restrict__ gu_tiles,
+                                                                    Fp8PrefillTile* __restrict__ dn_tiles,
+                                                                    int* __restrict__ gu_band_off,
+                                                                    int* __restrict__ dn_band_off) {
   if (threadIdx.x != 0) return;
   int ng = 0, nd = 0;
   constexpr int kGuCols = (kMoeInter + 63) / 64;
   constexpr int kDnCols = (kHidden + 63) / 64;
-  for (int e = 0; e < kExperts; ++e) {
-    const int s0 = offsets[e], s1 = offsets[e + 1];
-    if (s0 >= s1) continue;
-    for (int nb = 0; nb < kGuCols; ++nb) {
-      for (int s = s0; s < s1; s += 64) {
-        const int c = (s1 - s < 64) ? (s1 - s) : 64;
-        gu_tiles[ng++] = {e, s, c, nb * 64};
+  for (int b = 0; b < num_bands; ++b) {
+    gu_band_off[b] = ng;
+    dn_band_off[b] = nd;
+    int e0 = 0, e1 = 0;
+    ::crucible::Fp8MoeMallBandRange(b, num_bands, kExperts, e0, e1);
+    for (int e = e0; e < e1; ++e) {
+      const int s0 = offsets[e], s1 = offsets[e + 1];
+      if (s0 >= s1) continue;
+      for (int nb = 0; nb < kGuCols; ++nb) {
+        for (int s = s0; s < s1; s += 64) {
+          const int c = (s1 - s < 64) ? (s1 - s) : 64;
+          gu_tiles[ng++] = {e, s, c, nb * 64};
+        }
       }
-    }
-    for (int nb = 0; nb < kDnCols; ++nb) {
-      for (int s = s0; s < s1; s += 64) {
-        const int c = (s1 - s < 64) ? (s1 - s) : 64;
-        dn_tiles[nd++] = {e, s, c, nb * 64};
+      for (int nb = 0; nb < kDnCols; ++nb) {
+        for (int s = s0; s < s1; s += 64) {
+          const int c = (s1 - s < 64) ? (s1 - s) : 64;
+          dn_tiles[nd++] = {e, s, c, nb * 64};
+        }
       }
     }
   }
-  counts[0] = ng;
-  counts[1] = nd;
+  gu_band_off[num_bands] = ng;
+  dn_band_off[num_bands] = nd;
 }
 
 // Branchless bit-exact E4M3FN byte -> BF16 (matches F32ToBits(E4m3FnFiniteToF32(c)) >> 16 for all 256 codes).
@@ -2301,7 +2455,8 @@ __global__ void __launch_bounds__(256) Fp8MoePrefillGateUpKernel(const Fp8Expert
                                                                  const int* __restrict__ tile_count,
                                                                  const int* __restrict__ row_ids,
                                                                  const float* __restrict__ x,
-                                                                 float* __restrict__ mid) {
+                                                                 float* __restrict__ mid,
+                                                                 const int* __restrict__ tile_begin = nullptr) {
   constexpr int BM = 64, BN = 64, BK = 32, PAD = 8;
   static_assert(kHidden % 128 == 0 && kMoeInter % 128 == 0);
   __shared__ uint16_t As[BM][BK + PAD];
@@ -2316,9 +2471,10 @@ __global__ void __launch_bounds__(256) Fp8MoePrefillGateUpKernel(const Fp8Expert
   const int row_l = lane & 15;
   const int lr = t >> 2;          // 0..63
   const int lc = (t & 3) * 8;     // 0, 8, 16, 24
+  const int t_start = tile_begin ? tile_begin[0] : 0;
   const int total = tile_count[0];
 
-  for (int tid = blockIdx.x; tid < total; tid += gridDim.x) {
+  for (int tid = t_start + blockIdx.x; tid < total; tid += gridDim.x) {
     const Fp8PrefillTile tile = tiles[tid];
     const Fp8ExpertPtrs ep = experts[tile.expert];
     const int sb = tile.n0 / kFp8Block;
@@ -2409,7 +2565,8 @@ __global__ void __launch_bounds__(256) Fp8MoePrefillDownKernel(const Fp8ExpertPt
                                                                const Fp8PrefillTile* __restrict__ tiles,
                                                                const int* __restrict__ tile_count,
                                                                const float* __restrict__ mid,
-                                                               float* __restrict__ dn) {
+                                                               float* __restrict__ dn,
+                                                               const int* __restrict__ tile_begin = nullptr) {
   constexpr int BM = 64, BN = 64, BK = 32, PAD = 8;
   static_assert(kHidden % 128 == 0 && kMoeInter % 128 == 0);
   __shared__ uint16_t As[BM][BK + PAD];
@@ -2423,9 +2580,10 @@ __global__ void __launch_bounds__(256) Fp8MoePrefillDownKernel(const Fp8ExpertPt
   const int row_l = lane & 15;
   const int lr = t >> 2;          // 0..63
   const int lc = (t & 3) * 8;     // 0, 8, 16, 24
+  const int t_start = tile_begin ? tile_begin[0] : 0;
   const int total = tile_count[0];
 
-  for (int tid = blockIdx.x; tid < total; tid += gridDim.x) {
+  for (int tid = t_start + blockIdx.x; tid < total; tid += gridDim.x) {
     const Fp8PrefillTile tile = tiles[tid];
     const Fp8ExpertPtrs ep = experts[tile.expert];
     const int sb = tile.n0 / kFp8Block;
@@ -2513,12 +2671,17 @@ __global__ void __launch_bounds__(256) Fp8MoeInverseKernel(const int* __restrict
 //   - HcQ8MixKernel:  128 blocks (kHidden/16) x 8 waves (4 streams x 2 K-halves), 512 B coalesced
 //     LoadNT(uint4), broadcast t from LDS (0 bank conflicts), 4 upfront loads/wave.
 
+// 272-block (128-thread) INT8 HC dots kernel: masks off dead padded rows 260..271 in tile 16
+// (-8.11 MB DRAM/step across 80 inject sites) and optionally publishes fnq progress to the lookahead helper.
+// Bitwise identical to full-tile evaluation.
 template <int R_MAX>
 __global__ void __launch_bounds__(128) HcQ8DotsKernel(const uint8_t* __restrict__ fnq, int M,
                                                       const float* __restrict__ H,
                                                       float* __restrict__ part,
-                                                      float* __restrict__ pss, int R) {
+                                                      float* __restrict__ pss, int R,
+                                                      bool publish = true) {
   static_assert(kHidden == 2048 && kWide == 8192 && kHc8FnGroup == 64);
+  if (publish) PublishWeights(fnq);
   const int tile = blockIdx.x;
   const int s = blockIdx.y & 3;
   const int kc = blockIdx.y >> 2;
@@ -2528,6 +2691,7 @@ __global__ void __launch_bounds__(128) HcQ8DotsKernel(const uint8_t* __restrict_
   const int half = lane >> 4;
   const int row = lane & 15;
   const int m = tile * 16 + row;
+  const bool active = (m < M);
   const int k0 = kc * 512;
 
   __shared__ union {
@@ -2540,17 +2704,21 @@ __global__ void __launch_bounds__(128) HcQ8DotsKernel(const uint8_t* __restrict_
   const uint4* qp = reinterpret_cast<const uint4*>(fnq) + ((size_t)tile * (kWide / 16) + j_base) * 16;
   const _Float16* sp = reinterpret_cast<const _Float16*>(fnq + ::crucible::Hc8ScaleOffset(M, kWide)) +
                        (size_t)m * (kWide / kHc8FnGroup) + (j_base >> 2);
-  const _Float16 s0 = sp[0];
-  const _Float16 s1 = sp[1];
+  _Float16 s0 = 0, s1 = 0;
 
-  // Issue all 4 coalesced 512-byte LoadNT(uint4)s upfront for R_MAX <= 4 while H stages into LDS.
+  // Issue all 4 coalesced 512-byte LoadNT(uint4)s upfront for R_MAX <= 4 while H stages into LDS,
+  // skipping dead padded rows m >= M in tile 16 (-8.11 MB DRAM/step).
   constexpr bool kExact = (R_MAX <= 4);
-  uint4 q0 = LoadNT(qp + 0 * 16 + lane);
-  uint4 q1 = LoadNT(qp + 2 * 16 + lane);
-  uint4 q2 = {}, q3 = {};
-  if constexpr (kExact) {
-    q2 = LoadNT(qp + 4 * 16 + lane);
-    q3 = LoadNT(qp + 6 * 16 + lane);
+  uint4 q0 = {}, q1 = {}, q2 = {}, q3 = {};
+  if (active) {
+    s0 = sp[0];
+    s1 = sp[1];
+    q0 = LoadNT(qp + 0 * 16 + lane);
+    q1 = LoadNT(qp + 2 * 16 + lane);
+    if constexpr (kExact) {
+      q2 = LoadNT(qp + 4 * 16 + lane);
+      q3 = LoadNT(qp + 6 * 16 + lane);
+    }
   }
 
   for (int r = 0; r < R; ++r) {
@@ -2586,20 +2754,22 @@ __global__ void __launch_bounds__(128) HcQ8DotsKernel(const uint8_t* __restrict_
     }
   };
 
-  if constexpr (kExact) {
-    accum_step(q0, s0, 0);
-    accum_step(q1, s0, 1);
-    accum_step(q2, s1, 2);
-    accum_step(q3, s1, 3);
-  } else {
-    uint4 cur = q0, nxt = q1;
+  if (active) {
+    if constexpr (kExact) {
+      accum_step(q0, s0, 0);
+      accum_step(q1, s0, 1);
+      accum_step(q2, s1, 2);
+      accum_step(q3, s1, 3);
+    } else {
+      uint4 cur = q0, nxt = q1;
 #pragma nounroll
-    for (int p = 0; p < 4; ++p) {
-      uint4 pf = {};
-      if (p + 2 < 4) pf = LoadNT(qp + (2 * (p + 2)) * 16 + lane);
-      accum_step(cur, (p < 2) ? s0 : s1, p);
-      cur = nxt;
-      nxt = pf;
+      for (int p = 0; p < 4; ++p) {
+        uint4 pf = {};
+        if (p + 2 < 4) pf = LoadNT(qp + (2 * (p + 2)) * 16 + lane);
+        accum_step(cur, (p < 2) ? s0 : s1, p);
+        cur = nxt;
+        nxt = pf;
+      }
     }
   }
 
@@ -2617,7 +2787,7 @@ __global__ void __launch_bounds__(128) HcQ8DotsKernel(const uint8_t* __restrict_
     }
   }
   __syncthreads();
-  if (w == 0 && half == 0 && m < M) {
+  if (w == 0 && half == 0 && active) {
 #pragma unroll
     for (int r = 0; r < R_MAX; ++r) {
       if (r >= R) break;
@@ -2635,8 +2805,10 @@ __global__ void __launch_bounds__(256) HcQ8MixKernel(const uint8_t* __restrict__
                                                      const float* __restrict__ pss, int M,
                                                      const float* __restrict__ H,
                                                      float* __restrict__ x,
-                                                     float* __restrict__ post, int R) {
+                                                     float* __restrict__ post, int R,
+                                                     bool publish = true) {
   static_assert(kHidden == 2048 && kRank == 256 && kHc8UpGroup == 32);
+  if (publish) PublishWeights(upq);
   const int b = blockIdx.x;
   const int t = threadIdx.x;
   const int wave = t >> 5;
@@ -2670,7 +2842,6 @@ __global__ void __launch_bounds__(256) HcQ8MixKernel(const uint8_t* __restrict__
   }
   __syncthreads();
 
-  // Thread t owns m = t in [0, 256).
   for (int r = 0; r < R; ++r) {
     float a = 0.f;
 #pragma unroll
@@ -2742,13 +2913,482 @@ __global__ void __launch_bounds__(256) HcQ8MixKernel(const uint8_t* __restrict__
   }
 }
 
+// Generalized 36/40-WG resident R=1..8 INT8 HC kernel (CRUCIBLE_PERSISTENT_DECODE=1, opt-in):
+// Fuses HcQ8DotsKernel<R_MAX> + PersistentGridBarrier::Sync + HcQ8MixKernel<R_MAX> into one resident launch
+// (36 WGs when lookahead=4, 40 WGs when lookahead=0, 32 WGs when lookahead=8), cutting 81 kernel launch
+// boundaries/step across all 81 HC sites, publishing fnq/upq progress to the lookahead helper, skipping
+// the 12 zero-padded dead rows in tile 16 (-8.11 MB DRAM/step), and keeping Phase 1 / Phase 2 LDS unioned.
+// Bitwise identical (0.000000 max_abs_diff) to unfused HcQ8DotsKernel<R_MAX> + HcQ8MixKernel<R_MAX>.
+template <int R_MAX>
+__global__ void __launch_bounds__(256, 2) PersistentHcQ8Kernel(
+    const uint8_t* __restrict__ fnq, const uint8_t* __restrict__ upq,
+    const float* __restrict__ w1, int M, const float* __restrict__ H,
+    float* __restrict__ part, float* __restrict__ pss,
+    float* __restrict__ x, float* __restrict__ post, int R,
+    ::crucible::persistent_decode::PersistentGridBarrier barrier, uint32_t target_gen) {
+  static_assert(kHidden == 2048 && kWide == 8192 && kRank == 256 && kHc8FnGroup == 64 && kHc8UpGroup == 32);
+  static_assert(R_MAX >= 1 && R_MAX <= ::crucible::persistent_decode::kPersistentHcQ8MaxRows);
+  constexpr bool kExact = (R_MAX <= 4);
+  PublishWeights(fnq);
+
+  const int bid = blockIdx.x;
+  const int grid_wgs = gridDim.x;
+  const int t = threadIdx.x;
+  const int sub = t >> 7;        // 0 or 1 (two 128-thread tile workers per WG in Phase 1)
+  const int lt = t & 127;        // 0..127 inside each 4-wave worker
+  const int w = lt >> 5;         // 0..3 wave inside worker
+  const int lane = lt & 31;      // 0..31 lane
+  const int half = lane >> 4;    // 0 or 1
+  const int row = lane & 15;     // 0..15
+
+  __shared__ union {
+    struct {
+      float hs[R_MAX][512];
+      float w_sq[4][R_MAX];
+      float partial[2][4][16][R_MAX];
+    } p1;
+    struct {
+      float inv[R_MAX][kStreams];
+      float ts[R_MAX][kRank];
+      float g_part[2][kStreams][16][R_MAX];
+    } p2;
+  } smem;
+
+  // ---- Phase 1: HcQ8Dots across grid_wgs resident WGs (16 primary + (grid_wgs - 16) helper WGs) ----
+  const int tiles = (M + 15) / 16;
+  const int full_pairs = tiles / 2;
+  const bool has_tail = (tiles & 1) != 0;
+  const int first_pairs = (grid_wgs <= 16 || full_pairs < 3) ? full_pairs : 3;
+  const int per_ks_rem = full_pairs - first_pairs;
+  const int total_rem = 16 * per_ks_rem;
+  const _Float16* fn_scales = reinterpret_cast<const _Float16*>(fnq + ::crucible::Hc8ScaleOffset(M, kWide));
+
+  auto stage_hs = [&](int ks, bool write_pss) {
+    const int s_dot = ks & 3;
+    const int kc_dot = ks >> 2;
+    const int k0 = kc_dot * 512;
+    if (write_pss) {
+      if (sub == 0) {
+        for (int r = 0; r < R; ++r) {
+          const float4 fv = *reinterpret_cast<const float4*>(H + ((size_t)r * kStreams + s_dot) * kHidden + k0 + lt * 4);
+          *reinterpret_cast<float4*>(&smem.p1.hs[r][lt * 4]) = fv;
+          float sq = fv.x * fv.x + fv.y * fv.y + fv.z * fv.z + fv.w * fv.w;
+          sq = WaveSum(sq);
+          if (lane == 0) smem.p1.w_sq[w][r] = sq;
+        }
+      }
+      __syncthreads();
+      if (t < R) {
+        pss[(kc_dot * kStreams + s_dot) * kHcWRows + t] =
+            (smem.p1.w_sq[0][t] + smem.p1.w_sq[1][t]) + (smem.p1.w_sq[2][t] + smem.p1.w_sq[3][t]);
+      }
+    } else {
+      const int total_f4 = R * 128;
+      for (int idx = t; idx < total_f4; idx += 256) {
+        const int r = idx >> 7;
+        const int l4 = idx & 127;
+        const float4 fv = *reinterpret_cast<const float4*>(H + ((size_t)r * kStreams + s_dot) * kHidden + k0 + l4 * 4);
+        *reinterpret_cast<float4*>(&smem.p1.hs[r][l4 * 4]) = fv;
+      }
+      __syncthreads();
+    }
+  };
+
+  auto load_pair_q = [&](int ks, int t0, int t1, uint4& oq0, uint4& oq1, uint4& oq2, uint4& oq3, _Float16& os0,
+                         _Float16& os1, bool& oactive, int& om, const uint4*& oqp) {
+    const int s_dot = ks & 3;
+    const int kc_dot = ks >> 2;
+    const int tile = (sub == 0) ? t0 : t1;
+    om = tile * 16 + row;
+    oactive = (tile >= 0 && tile < tiles && om < M);
+    if (oactive) {
+      const int j_base = s_dot * 128 + kc_dot * 32 + w * 8;
+      oqp = reinterpret_cast<const uint4*>(fnq) + ((size_t)tile * (kWide / 16) + j_base) * 16;
+      const _Float16* sp = fn_scales + (size_t)om * (kWide / kHc8FnGroup) + (j_base >> 2);
+      os0 = sp[0];
+      os1 = sp[1];
+      oq0 = LoadNT(oqp + 0 * 16 + lane);
+      oq1 = LoadNT(oqp + 2 * 16 + lane);
+      if constexpr (kExact) {
+        oq2 = LoadNT(oqp + 4 * 16 + lane);
+        oq3 = LoadNT(oqp + 6 * 16 + lane);
+      }
+    }
+  };
+
+  {
+    const bool primary = (bid < 16);
+    const int rem_wgs = grid_wgs - 16;
+    const int rem_id = bid - 16;
+    const int start = primary ? 0 : (total_rem > 0 ? (rem_id * total_rem) / rem_wgs : 0);
+    const int n_steps = primary ? (first_pairs + (has_tail ? 1 : 0))
+                                : (total_rem > 0 ? ((rem_id + 1) * total_rem) / rem_wgs - start : 0);
+
+    auto step_desc = [&](int st, int& ks, int& t0, int& t1) {
+      if (primary) {
+        ks = bid;
+        if (st < first_pairs) {
+          t0 = 2 * st;
+          t1 = 2 * st + 1;
+        } else {
+          t0 = tiles - 1;
+          t1 = -1;
+        }
+      } else {
+        const int idx = start + st;
+        ks = idx / per_ks_rem;
+        const int p = first_pairs + (idx % per_ks_rem);
+        t0 = 2 * p;
+        t1 = 2 * p + 1;
+      }
+    };
+
+    int cur_ks = -1;
+    uint4 pq0 = {}, pq1 = {}, pq2 = {}, pq3 = {};
+    _Float16 ps0 = 0, ps1 = 0;
+    bool pactive = false;
+    int pm = 0;
+    const uint4* pqp = nullptr;
+    if (n_steps > 0) {
+      int ks0, t00, t01;
+      step_desc(0, ks0, t00, t01);
+      // Prefetch step 0's fnq weights BEFORE staging H so DRAM latency hides behind stage_hs + __syncthreads().
+      load_pair_q(ks0, t00, t01, pq0, pq1, pq2, pq3, ps0, ps1, pactive, pm, pqp);
+    }
+
+#pragma nounroll
+    for (int step = 0; step < n_steps; ++step) {
+      int ks, t0, t1;
+      step_desc(step, ks, t0, t1);
+      const bool changed = (ks != cur_ks);
+      if (changed) {
+        stage_hs(ks, primary);
+        cur_ks = ks;
+      }
+
+      // Software-pipeline step + 1's LoadNT upfront (for kExact R <= 4) so DRAM fetches overlap with compute + sync.
+      uint4 nq0 = {}, nq1 = {}, nq2 = {}, nq3 = {};
+      _Float16 ns0 = 0, ns1 = 0;
+      bool nactive = false;
+      int nm = 0;
+      const uint4* nqp = nullptr;
+      if constexpr (kExact) {
+        if (step + 1 < n_steps) {
+          int nks, nt0, nt1;
+          step_desc(step + 1, nks, nt0, nt1);
+          load_pair_q(nks, nt0, nt1, nq0, nq1, nq2, nq3, ns0, ns1, nactive, nm, nqp);
+        }
+      }
+
+      const int s_dot = ks & 3;
+      const int kc_dot = ks >> 2;
+      float acc[R_MAX];
+#pragma unroll
+      for (int r = 0; r < R_MAX; ++r) acc[r] = 0.f;
+
+      if (pactive) {
+        auto accum_step = [&](const uint4 qv, _Float16 sc, int step_local) {
+          const prefill::H16 wf = ::crucible::Hc8Dequant(qv, sc);
+          const int base = w * 128 + (step_local * 2 + half) * 16;
+          if constexpr (kExact) {
+#pragma unroll
+            for (int r = 0; r < R_MAX; ++r) {
+              int bv = base;
+              asm volatile("" : "+v"(bv));
+              const float* hr = smem.p1.hs[r] + bv;
+#pragma unroll
+              for (int i = 0; i < 16; ++i) acc[r] = fmaf(static_cast<float>(wf[i]), hr[i], acc[r]);
+              __builtin_amdgcn_sched_barrier(0);
+            }
+          } else {
+#pragma nounroll
+            for (int r = 0; r < R; ++r) {
+              const float* hr = smem.p1.hs[r] + base;
+#pragma unroll
+              for (int i = 0; i < 16; ++i) acc[r] = fmaf(static_cast<float>(wf[i]), hr[i], acc[r]);
+              __builtin_amdgcn_sched_barrier(0);
+            }
+          }
+        };
+
+        if constexpr (kExact) {
+          accum_step(pq0, ps0, 0);
+          accum_step(pq1, ps0, 1);
+          accum_step(pq2, ps1, 2);
+          accum_step(pq3, ps1, 3);
+        } else {
+          uint4 cur = pq0, nxt = pq1;
+#pragma nounroll
+          for (int p = 0; p < 4; ++p) {
+            uint4 pf = {};
+            if (p + 2 < 4) pf = LoadNT(pqp + (2 * (p + 2)) * 16 + lane);
+            accum_step(cur, (p < 2) ? ps0 : ps1, p);
+            cur = nxt;
+            nxt = pf;
+          }
+        }
+      }
+
+      if constexpr (!kExact) {
+        if (step + 1 < n_steps) {
+          int nks, nt0, nt1;
+          step_desc(step + 1, nks, nt0, nt1);
+          load_pair_q(nks, nt0, nt1, nq0, nq1, nq2, nq3, ns0, ns1, nactive, nm, nqp);
+        }
+      }
+
+#pragma unroll
+      for (int r = 0; r < R_MAX; ++r) {
+        if constexpr (!kExact) {
+          if (r >= R) break;
+        }
+        acc[r] += __shfl_xor(acc[r], 16);
+      }
+      if (!changed) __syncthreads();
+      if (pactive && half == 0) {
+#pragma unroll
+        for (int r = 0; r < R_MAX; ++r) {
+          if constexpr (!kExact) {
+            if (r >= R) break;
+          }
+          smem.p1.partial[sub][w][row][r] = acc[r];
+        }
+      }
+      __syncthreads();
+      if (pactive && w == 0 && half == 0) {
+#pragma unroll
+        for (int r = 0; r < R_MAX; ++r) {
+          if constexpr (!kExact) {
+            if (r >= R) break;
+          }
+          const float v = (smem.p1.partial[sub][0][row][r] + smem.p1.partial[sub][1][row][r]) +
+                          (smem.p1.partial[sub][2][row][r] + smem.p1.partial[sub][3][row][r]);
+          part[((size_t)(kc_dot * kStreams + s_dot) * kHcWRows + r) * kHcWPad + pm] = v;
+        }
+      }
+
+      pq0 = nq0;
+      pq1 = nq1;
+      pq2 = nq2;
+      pq3 = nq3;
+      ps0 = ns0;
+      ps1 = ns1;
+      pactive = nactive;
+      pm = nm;
+      pqp = nqp;
+    }
+  }
+
+  // ---- On-chip grid barrier (GL0 cache invalidation + acquire fence) ----
+  if (!barrier.Sync(target_gen)) return;
+  PublishWeights(upq);
+
+  // ---- Phase 2: HcQ8Mix across grid_wgs resident WGs (strided 128 output blocks, software-pipelined) ----
+  const int wave = t >> 5;
+  const int s_mix = wave & 3;
+  const int kh = wave >> 2;
+  const _Float16* up_scales = reinterpret_cast<const _Float16*>(upq + ::crucible::Hc8ScaleOffset(kWide, kRank));
+
+  // Prefetch the first output block b = bid upfront while inv/ts/post compute.
+  const int ut0 = s_mix * (kHidden / 16) + bid;
+  const uint4* qp0 = reinterpret_cast<const uint4*>(upq) + ((size_t)ut0 * (kRank / 16) + kh * 8) * 16;
+  uint4 q0 = LoadNT(qp0 + 0 * 16 + lane);
+  uint4 q1 = LoadNT(qp0 + 2 * 16 + lane);
+  uint4 q2 = LoadNT(qp0 + 4 * 16 + lane);
+  uint4 q3 = LoadNT(qp0 + 6 * 16 + lane);
+  const _Float16* sp0 = up_scales + (size_t)(ut0 * 16 + row) * (kRank / kHc8UpGroup) + kh * 4;
+  _Float16 s0 = sp0[0], s1 = sp0[1], s2 = sp0[2], s3 = sp0[3];
+
+  if (t < R * kStreams) {
+    const int r = t / kStreams, st = t % kStreams;
+    float a = 0.f;
+#pragma unroll
+    for (int kc = 0; kc < 4; ++kc) a += pss[(kc * kStreams + st) * kHcWRows + r];
+    smem.p2.inv[r][st] = rsqrtf(a / kHidden + kEps);
+  }
+  __syncthreads();
+
+  for (int r = 0; r < R; ++r) {
+    float a = 0.f;
+#pragma unroll
+    for (int st = 0; st < kStreams; ++st) {
+      float sum = 0.f;
+#pragma unroll
+      for (int kc = 0; kc < 4; ++kc) sum += part[((size_t)(kc * kStreams + st) * kHcWRows + r) * kHcWPad + t];
+      a += smem.p2.inv[r][st] * sum;
+    }
+    smem.p2.ts[r][t] = Silu(a * 0.25f);
+  }
+  if (bid == 0 && post != nullptr && M >= kRank + kStreams && t < R * kStreams) {
+    const int r = t / kStreams, st = t % kStreams;
+    const int m_inj = kRank + st;
+    float a = 0.f;
+#pragma unroll
+    for (int s2_i = 0; s2_i < kStreams; ++s2_i) {
+      float sum = 0.f;
+#pragma unroll
+      for (int kc = 0; kc < 4; ++kc) sum += part[((size_t)(kc * kStreams + s2_i) * kHcWRows + r) * kHcWPad + m_inj];
+      a += smem.p2.inv[r][s2_i] * sum;
+    }
+    post[r * kStreams + st] = 2.f * Sigmoid(a * 0.25f);
+  }
+  __syncthreads();
+
+#pragma nounroll
+  for (int b = bid; b < kHidden / 16; b += grid_wgs) {
+    // Software-pipeline the next output block nb = b + grid_wgs while computing current block b.
+    const int nb = b + grid_wgs;
+    uint4 nq0 = {}, nq1 = {}, nq2 = {}, nq3 = {};
+    _Float16 ns0 = 0, ns1 = 0, ns2 = 0, ns3 = 0;
+    if constexpr (kExact) {
+      if (nb < kHidden / 16) {
+        const int ut = s_mix * (kHidden / 16) + nb;
+        const uint4* qp = reinterpret_cast<const uint4*>(upq) + ((size_t)ut * (kRank / 16) + kh * 8) * 16;
+        nq0 = LoadNT(qp + 0 * 16 + lane);
+        nq1 = LoadNT(qp + 2 * 16 + lane);
+        nq2 = LoadNT(qp + 4 * 16 + lane);
+        nq3 = LoadNT(qp + 6 * 16 + lane);
+        const _Float16* sp = up_scales + (size_t)(ut * 16 + row) * (kRank / kHc8UpGroup) + kh * 4;
+        ns0 = sp[0];
+        ns1 = sp[1];
+        ns2 = sp[2];
+        ns3 = sp[3];
+      }
+    }
+
+    float acc[R_MAX];
+#pragma unroll
+    for (int r = 0; r < R_MAX; ++r) acc[r] = 0.f;
+
+    auto accum_up = [&](const uint4 qv, _Float16 sc, int p) {
+      const prefill::H16 wf = ::crucible::Hc8Dequant(qv, sc);
+      const int base = kh * 128 + (p * 2 + half) * 16;
+      if constexpr (kExact) {
+#pragma unroll
+        for (int r = 0; r < R_MAX; ++r) {
+          int bv = base;
+          asm volatile("" : "+v"(bv));
+          const float* tr = smem.p2.ts[r] + bv;
+#pragma unroll
+          for (int i = 0; i < 16; ++i) acc[r] = fmaf(static_cast<float>(wf[i]), tr[i], acc[r]);
+          __builtin_amdgcn_sched_barrier(0);
+        }
+      } else {
+#pragma nounroll
+        for (int r = 0; r < R; ++r) {
+          const float* tr = smem.p2.ts[r] + base;
+#pragma unroll
+          for (int i = 0; i < 16; ++i) acc[r] = fmaf(static_cast<float>(wf[i]), tr[i], acc[r]);
+          __builtin_amdgcn_sched_barrier(0);
+        }
+      }
+    };
+
+    accum_up(q0, s0, 0);
+    accum_up(q1, s1, 1);
+    accum_up(q2, s2, 2);
+    accum_up(q3, s3, 3);
+
+    if constexpr (!kExact) {
+      if (nb < kHidden / 16) {
+        const int ut = s_mix * (kHidden / 16) + nb;
+        const uint4* qp = reinterpret_cast<const uint4*>(upq) + ((size_t)ut * (kRank / 16) + kh * 8) * 16;
+        nq0 = LoadNT(qp + 0 * 16 + lane);
+        nq1 = LoadNT(qp + 2 * 16 + lane);
+        nq2 = LoadNT(qp + 4 * 16 + lane);
+        nq3 = LoadNT(qp + 6 * 16 + lane);
+        const _Float16* sp = up_scales + (size_t)(ut * 16 + row) * (kRank / kHc8UpGroup) + kh * 4;
+        ns0 = sp[0];
+        ns1 = sp[1];
+        ns2 = sp[2];
+        ns3 = sp[3];
+      }
+    }
+
+#pragma unroll
+    for (int r = 0; r < R_MAX; ++r) {
+      if constexpr (!kExact) {
+        if (r >= R) break;
+      }
+      acc[r] += __shfl_xor(acc[r], 16);
+    }
+    if (b != bid) __syncthreads();
+    if (half == 0) {
+#pragma unroll
+      for (int r = 0; r < R_MAX; ++r) {
+        if constexpr (!kExact) {
+          if (r >= R) break;
+        }
+        smem.p2.g_part[kh][s_mix][row][r] = acc[r];
+      }
+    }
+    __syncthreads();
+
+    if (wave == 0 && half == 0) {
+      const int d = b * 16 + row;
+#pragma unroll
+      for (int r = 0; r < R_MAX; ++r) {
+        if constexpr (!kExact) {
+          if (r >= R) break;
+        }
+        float sum = 0.f;
+#pragma unroll
+        for (int st = 0; st < kStreams; ++st) {
+          const float g = smem.p2.g_part[0][st][row][r] + smem.p2.g_part[1][st][row][r];
+          sum += Sigmoid(g) * H[((size_t)r * kStreams + st) * kHidden + d] * smem.p2.inv[r][st] *
+                 w1[(size_t)st * kHidden + d];
+        }
+        x[(size_t)r * kHidden + d] = RoundH(sum * 0.25f);
+      }
+    }
+
+    q0 = nq0;
+    q1 = nq1;
+    q2 = nq2;
+    q3 = nq3;
+    s0 = ns0;
+    s1 = ns1;
+    s2 = ns2;
+    s3 = ns3;
+  }
+}
+
+inline void LaunchPersistentHcQ8(const ::crucible::HcW8& q8, int M, const float* w1, const float* H, int R,
+                                 float* x, float* post, const ::crucible::HcWScratch& sc,
+                                 ::crucible::persistent_decode::PersistentGridBarrier barrier,
+                                 uint32_t target_gen, hipStream_t stream = nullptr) {
+  const unsigned wgs = barrier.expected_wgs;
+  auto go = [&]<int RM>() {
+    PersistentHcQ8Kernel<RM><<<wgs, 256, 0, stream>>>(q8.fn, q8.up, w1, M, H, sc.part, sc.pss, x, post, R, barrier,
+                                                      target_gen);
+  };
+  if (R == 1) go.template operator()<1>();
+  else if (R == 2) go.template operator()<2>();
+  else if (R == 3) go.template operator()<3>();
+  else if (R == 4) go.template operator()<4>();
+  else go.template operator()<8>();
+}
+
+inline void LaunchPersistentHcQ8Rows(const ::crucible::HcW8& q8, int M, const float* w1, const float* H, int R,
+                                     float* x, float* post, const ::crucible::HcWScratch& sc,
+                                     ::crucible::persistent_decode::PersistentGridBarrier barrier,
+                                     uint32_t& gen, hipStream_t stream = nullptr) {
+  for (int r0 = 0; r0 < R; r0 += kMaxRows) {
+    const int n = (R - r0 < kMaxRows) ? (R - r0) : kMaxRows;
+    LaunchPersistentHcQ8(q8, M, w1, H + (size_t)r0 * kWide, n, x + (size_t)r0 * kHidden,
+                         post ? post + (size_t)r0 * kStreams : nullptr, sc, barrier, ++gen, stream);
+  }
+}
+
 inline void LaunchHcQ8Valu(const ::crucible::HcW8& q8, int M, const float* w1, const float* H, int R, float* x,
-                           float* post, const ::crucible::HcWScratch& sc, hipStream_t stream = nullptr) {
-  const dim3 dgrid(kHcWTiles, kStreams * 4);
+                           float* post, const ::crucible::HcWScratch& sc, hipStream_t stream = nullptr,
+                           bool publish_dots = true, bool publish_mix = true) {
+  const int tiles = (M + 15) / 16;
+  const dim3 dgrid(tiles, kStreams * 4);
   const dim3 mgrid(kHidden / 16);
   auto go = [&]<int RM>() {
-    HcQ8DotsKernel<RM><<<dgrid, 128, 0, stream>>>(q8.fn, M, H, sc.part, sc.pss, R);
-    HcQ8MixKernel<RM><<<mgrid, 256, 0, stream>>>(q8.up, w1, sc.part, sc.pss, M, H, x, post, R);
+    HcQ8DotsKernel<RM><<<dgrid, 128, 0, stream>>>(q8.fn, M, H, sc.part, sc.pss, R, publish_dots);
+    HcQ8MixKernel<RM><<<mgrid, 256, 0, stream>>>(q8.up, w1, sc.part, sc.pss, M, H, x, post, R, publish_mix);
   };
   if (R == 1) go.template operator()<1>();
   else if (R == 2) go.template operator()<2>();
@@ -2761,16 +3401,17 @@ inline void LaunchHcQ8Valu(const ::crucible::HcW8& q8, int M, const float* w1, c
 // row has the R = 1 arithmetic at any R and any row offset (tests/qwen4_batch_rows_test.hip). The
 // launches run in order on one stream, so they can share the scratch.
 inline void LaunchHcQ8Rows(const ::crucible::HcW8& q8, int M, const float* w1, const float* H, int R, float* x,
-                           float* post, const ::crucible::HcWScratch& sc, hipStream_t stream = nullptr) {
+                           float* post, const ::crucible::HcWScratch& sc, hipStream_t stream = nullptr,
+                           bool publish_dots = true, bool publish_mix = true) {
   for (int r0 = 0; r0 < R; r0 += kMaxRows) {
     const int n = (R - r0 < kMaxRows) ? (R - r0) : kMaxRows;
     LaunchHcQ8Valu(q8, M, w1, H + (size_t)r0 * kWide, n, x + (size_t)r0 * kHidden,
-                   post ? post + (size_t)r0 * kStreams : nullptr, sc, stream);
+                   post ? post + (size_t)r0 * kStreams : nullptr, sc, stream, publish_dots, publish_mix);
   }
 }
 
 // ---- Fused Shared-Expert Down (BF16 [2048, 512]) + MoE Combine (1-barrier, 256 blocks) ---------
-template <int R_MAX, bool ABLATE>
+template <int R_MAX, bool ABLATE, bool DYN_K = false>
 __global__ void __launch_bounds__(256) Fp8MoeSharedDownCombineKernel(const uint16_t* __restrict__ Wsd,
                                                                      const float* __restrict__ sh_mid,
                                                                      const float* __restrict__ routed_dn,
@@ -2778,7 +3419,8 @@ __global__ void __launch_bounds__(256) Fp8MoeSharedDownCombineKernel(const uint1
                                                                      const float* __restrict__ wts,
                                                                      const float* __restrict__ post,
                                                                      float* __restrict__ out, int ldo, int R,
-                                                                     float* __restrict__ ys = nullptr) {
+                                                                     float* __restrict__ ys = nullptr,
+                                                                     int top_k = kTopK) {
   static_assert(kMoeInter == 512);
   constexpr bool kExact = (R_MAX <= 4);
   __shared__ uint4 xs[R_MAX][128];  // 2 KB/row (R=1: 2 KB, R=8: 16 KB -> 3-4 blocks/CU)
@@ -2815,12 +3457,22 @@ __global__ void __launch_bounds__(256) Fp8MoeSharedDownCombineKernel(const uint1
     }
     const float sh_dn = WaveSum(acc[r]);
     if (lane == 0) {
-      const float* wr = wts + (size_t)r * kSlots;
-      float sum = wr[kTopK] * sh_dn;
+      float sum;
+      if constexpr (!DYN_K) {
+        const float* wr = wts + (size_t)r * kSlots;
+        sum = wr[kTopK] * sh_dn;
 #pragma unroll
-      for (int k = 0; k < kTopK; ++k) {
-        const int idx = slot_map[(size_t)r * kTopK + k];
-        sum = fmaf(wr[k], routed_dn[(size_t)idx * kHidden + d], sum);
+        for (int k = 0; k < kTopK; ++k) {
+          const int idx = slot_map[(size_t)r * kTopK + k];
+          sum = fmaf(wr[k], routed_dn[(size_t)idx * kHidden + d], sum);
+        }
+      } else {
+        const float* wr = wts + (size_t)r * (top_k + 1);
+        sum = wr[top_k] * sh_dn;
+        for (int k = 0; k < top_k; ++k) {
+          const int idx = slot_map[(size_t)r * top_k + k];
+          sum = fmaf(wr[k], routed_dn[(size_t)idx * kHidden + d], sum);
+        }
       }
       if constexpr (ABLATE) {
         out[(size_t)r * ldo + d] = sum;
@@ -2835,36 +3487,148 @@ __global__ void __launch_bounds__(256) Fp8MoeSharedDownCombineKernel(const uint1
   }
 }
 
-inline void LaunchFp8MoeSharedDownCombine(const uint16_t* Wsd, const float* sh_mid, const float* routed_dn,
-                                          const int* slot_map, const float* wts, const float* post, float* out,
-                                          int ldo, int R, bool ablate, float* ys = nullptr,
-                                          hipStream_t stream = nullptr) {
-  const int blocks = (kHidden + 7) / 8;
-  for (int r0 = 0; r0 < R; r0 += 8) {
-    const int n = (R - r0 < 8) ? (R - r0) : 8;
-    const float* sm = sh_mid + (size_t)r0 * kMoeInter;
-    const int* smap = slot_map + (size_t)r0 * kTopK;
-    const float* wr = wts + (size_t)r0 * kSlots;
-    const float* pr = post ? post + (size_t)r0 * kStreams : nullptr;
-    float* outr = out + (size_t)r0 * ldo;
-    float* ysr = ys ? ys + (size_t)r0 * kHidden : nullptr;
-    auto go = [&]<int RM>() {
-      if (ablate)
-        Fp8MoeSharedDownCombineKernel<RM, true><<<blocks, 256, 0, stream>>>(Wsd, sm, routed_dn, smap, wr, nullptr, outr,
-                                                                            ldo, n, ysr);
-      else
-        Fp8MoeSharedDownCombineKernel<RM, false><<<blocks, 256, 0, stream>>>(Wsd, sm, routed_dn, smap, wr, pr, outr,
-                                                                             ldo, n);
-    };
-    if (n == 1) go.template operator()<1>();
-    else if (n == 2) go.template operator()<2>();
-    else if (n == 3) go.template operator()<3>();
-    else if (n == 4) go.template operator()<4>();
-    else go.template operator()<8>();
+// LaunchFp8MoeSharedDownCombine is defined in qwen4_moe_dyn.h (included at end of file).
+
+inline void LaunchBf16LinearView(const uint16_t* W, const ::crucible::huff_bf16::Bf16HuffmanDeviceView& huff,
+                                 int O, int I, const void* x_ptr, int ldx, float* y, int ldy,
+                                 const float* post, int R, bool half_x, bool residual,
+                                 hipStream_t stream = nullptr, bool allow_square_fp16_r8 = false,
+                                 bool exact_decode = false, uint16_t* unpack_scratch = nullptr,
+                                 size_t unpack_cap_elems = 0, bool bulk_prefill = false) {
+  if (R <= 0) return;
+  const ::crucible::Bf16LinearPath path = ::crucible::SelectBf16LinearPath(R, I, residual, exact_decode, bulk_prefill);
+  const bool want_wmma = (path == ::crucible::Bf16LinearPath::kWmma128 || path == ::crucible::Bf16LinearPath::kWmma64);
+  const ::crucible::Bf16LinearViewAction action = ::crucible::SelectBf16LinearViewAction(
+      W != nullptr, huff.Valid(), want_wmma, O, I, unpack_scratch != nullptr, unpack_cap_elems);
+  if (action == ::crucible::Bf16LinearViewAction::kRawLinear) {
+    LaunchBf16Linear(W, O, I, x_ptr, ldx, y, ldy, post, R, half_x, residual, stream, allow_square_fp16_r8,
+                     exact_decode, bulk_prefill);
+    return;
+  }
+  if (action == ::crucible::Bf16LinearViewAction::kUnpackThenWmma) {
+    ::crucible::huff_bf16::LaunchBf16HuffmanUnpack(huff, unpack_scratch, stream);
+    LaunchBf16Linear(unpack_scratch, O, I, x_ptr, ldx, y, ldy, post, R, half_x, residual, stream,
+                     allow_square_fp16_r8, exact_decode, bulk_prefill);
+    return;
+  }
+  ::crucible::huff_bf16::LaunchBf16HuffmanGemv(huff, x_ptr, ldx, y, ldy, post, R, half_x, residual, kHidden, kStreams,
+                                               R > 4, stream);
+}
+
+inline void LaunchBf16DraftLinearView(const uint16_t* W, const ::crucible::huff_bf16::Bf16HuffmanDeviceView& huff,
+                                      const int* sel, int O_draft, const float* x, int ldx, float* y, int ldy,
+                                      int R, bool individual, hipStream_t stream = nullptr) {
+  if (R <= 0) return;
+  if (huff.Valid()) {
+    ::crucible::huff_bf16::LaunchBf16HuffmanDraftLinear(huff, sel, O_draft, x, ldx, y, ldy, R, individual, stream);
+    return;
+  }
+  LaunchBf16DraftLinear(W, sel, O_draft, x, ldx, y, ldy, R, individual, stream);
+}
+
+// ---- Fused Shared-Expert Down (BF16 Huffman-in-LDS [2048, 512], rows_per_sb = 8) + MoE Combine ---
+template <int R_MAX, bool ABLATE, bool DYN_K = false>
+__global__ void __launch_bounds__(128) Bf16HuffmanSharedDownCombineKernel(
+    ::crucible::huff_bf16::Bf16HuffmanDeviceView sd_huff, const float* __restrict__ sh_mid,
+    const float* __restrict__ routed_dn, const int* __restrict__ slot_map, const float* __restrict__ wts,
+    const float* __restrict__ post, float* __restrict__ out, int ldo, int R, float* __restrict__ ys = nullptr,
+    int top_k = kTopK) {
+  static_assert(kMoeInter == 512);
+  constexpr bool kExact = (R_MAX <= 4);
+  __shared__ uint32_t lds_lut[::crucible::huff_bf16::kBf16LutEntries];
+  for (int i = threadIdx.x; i < ::crucible::huff_bf16::kBf16LutEntries; i += blockDim.x) lds_lut[i] = sd_huff.lut_u32[i];
+  __syncthreads();
+
+  const int lane = threadIdx.x & 31;
+  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int sb = blockIdx.x * 4 + wave;
+  if (sb >= sd_huff.num_superblocks) return;
+
+  const uint32_t w0 = __builtin_amdgcn_readfirstlane(sd_huff.sb_word_off[sb]);
+  ::crucible::huff_bf16::WaveBitReader br;
+  br.Init(sd_huff.huff_words, sd_huff.huff_total_bytes, w0, lane);
+
+  const int row0 = sb * sd_huff.rows_per_sb;
+  const int row_end = (row0 + sd_huff.rows_per_sb < kHidden) ? (row0 + sd_huff.rows_per_sb) : kHidden;
+
+  for (int d = row0; d < row_end; ++d) {
+    float acc[R_MAX];
+#pragma unroll
+    for (int r = 0; r < R_MAX; ++r) acc[r] = 0.f;
+
+    const uint32_t* sm_row = sd_huff.sm_u32x2 + static_cast<size_t>(d) * 2 * 64;
+    for (int g = 0; g < 2; ++g) {
+      const ::crucible::huff_bf16::U32x2 sm2 =
+          ::crucible::huff_bf16::LoadSmU32x2NT(sm_row + (static_cast<size_t>(g) * 32 + lane) * 2);
+      const int k_base = g * 256 + lane * 8;
+      br.Refill();
+      {
+        const float w0v = ::crucible::huff_bf16::ReconstructBf16F32<0x00000404u>(sm2.x, br.NextEntryS1(lds_lut));
+        const float w1v = ::crucible::huff_bf16::ReconstructBf16F32<0x01010404u>(sm2.x, br.NextEntryS1(lds_lut));
+        ::crucible::huff_bf16::AccumPair<R_MAX, false, kExact>(w0v, w1v, sh_mid, kMoeInter, k_base + 0, R, acc);
+      }
+      br.Refill();
+      {
+        const float w2v = ::crucible::huff_bf16::ReconstructBf16F32<0x02020404u>(sm2.x, br.NextEntryS1(lds_lut));
+        const float w3v = ::crucible::huff_bf16::ReconstructBf16F32<0x03030404u>(sm2.x, br.NextEntryS1(lds_lut));
+        ::crucible::huff_bf16::AccumPair<R_MAX, false, kExact>(w2v, w3v, sh_mid, kMoeInter, k_base + 2, R, acc);
+      }
+      br.Refill();
+      {
+        const float w4v = ::crucible::huff_bf16::ReconstructBf16F32<0x00000404u>(sm2.y, br.NextEntryS1(lds_lut));
+        const float w5v = ::crucible::huff_bf16::ReconstructBf16F32<0x01010404u>(sm2.y, br.NextEntryS1(lds_lut));
+        ::crucible::huff_bf16::AccumPair<R_MAX, false, kExact>(w4v, w5v, sh_mid, kMoeInter, k_base + 4, R, acc);
+      }
+      br.Refill();
+      {
+        const float w6v = ::crucible::huff_bf16::ReconstructBf16F32<0x02020404u>(sm2.y, br.NextEntryS1(lds_lut));
+        const float w7v = ::crucible::huff_bf16::ReconstructBf16F32<0x03030404u>(sm2.y, br.NextEntryS1(lds_lut));
+        ::crucible::huff_bf16::AccumPair<R_MAX, false, kExact>(w6v, w7v, sh_mid, kMoeInter, k_base + 6, R, acc);
+      }
+    }
+
+    for (int r = 0; r < R_MAX; ++r) {
+      if constexpr (!kExact) {
+        if (r >= R) break;
+      }
+      const float sh_dn = WaveSum(acc[r]);
+      if (lane == 0) {
+        float sum;
+        if constexpr (!DYN_K) {
+          const float* wr = wts + static_cast<size_t>(r) * kSlots;
+          sum = wr[kTopK] * sh_dn;
+#pragma unroll
+          for (int k = 0; k < kTopK; ++k) {
+            const int idx = slot_map[static_cast<size_t>(r) * kTopK + k];
+            sum = fmaf(wr[k], routed_dn[static_cast<size_t>(idx) * kHidden + d], sum);
+          }
+        } else {
+          const float* wr = wts + static_cast<size_t>(r) * (top_k + 1);
+          sum = wr[top_k] * sh_dn;
+          for (int k = 0; k < top_k; ++k) {
+            const int idx = slot_map[static_cast<size_t>(r) * top_k + k];
+            sum = fmaf(wr[k], routed_dn[static_cast<size_t>(idx) * kHidden + d], sum);
+          }
+        }
+        if constexpr (ABLATE) {
+          out[static_cast<size_t>(r) * ldo + d] = sum;
+          if (ys) ys[static_cast<size_t>(r) * kHidden + d] = sh_dn;
+        } else {
+          const float* pr = post + static_cast<size_t>(r) * kStreams;
+#pragma unroll
+          for (int s = 0; s < kStreams; ++s) out[static_cast<size_t>(r) * ldo + s * kHidden + d] += pr[s] * sum;
+        }
+      }
+    }
   }
 }
 
+// LaunchFp8MoeSharedDownCombineView is defined in qwen4_moe_dyn.h (included at end of file).
+
 // ---- Split-4 FP16 MoE Router GEMV ([257, 2048], 129 blocks vs 33 in DenseGemvKernel) -----------
+// For R > 4 (R_MAX == 8), one workgroup per two output rows loads W once via LoadNT and loops over
+// 8-row slices of x, avoiding redundant non-temporal weight reads (4x at R = 32) with bitwise identical
+// FP32 accumulation to R = 1..4.
 template <int R_MAX>
 __global__ void __launch_bounds__(256) F16RouterSplit4Kernel(const __half* __restrict__ W, int O,
                                                              const float* __restrict__ x, int ldx,
@@ -2876,76 +3640,91 @@ __global__ void __launch_bounds__(256) F16RouterSplit4Kernel(const __half* __res
     float partial[2][4][R_MAX];
   } smem;
 
-  if constexpr (kExact) {
-#pragma unroll
-    for (int r = 0; r < R_MAX; ++r) smem.xs[r][threadIdx.x] = Float8ToHalfU4(x + (size_t)r * ldx + threadIdx.x * 8);
-  } else {
-    for (int r = 0; r < R; ++r) smem.xs[r][threadIdx.x] = Float8ToHalfU4(x + (size_t)r * ldx + threadIdx.x * 8);
-  }
-  __syncthreads();
-
   const int wave = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int row_in_blk = wave >> 2;  // 0..1
   const int q_id = wave & 3;         // 0..3 (512 elems each)
-  const int o = blockIdx.x * 2 + row_in_blk;
+  const int o = int(blockIdx.x) * 2 + row_in_blk;
   const bool active = (o < O);
+  const int k_base = q_id * 512;
 
-  float acc[R_MAX];
-#pragma unroll
-  for (int r = 0; r < R_MAX; ++r) acc[r] = 0.f;
-
+  uint4 w0{}, w1{};
   if (active) {
-    const int k_base = q_id * 512;
     const __half* w_row = W + (size_t)o * kHidden + k_base + lane * 8;
-    const uint4 w0 = LoadNT(reinterpret_cast<const uint4*>(w_row));
-    const uint4 w1 = LoadNT(reinterpret_cast<const uint4*>(w_row + 256));
-    auto accum_f16 = [&](const uint4 w4, int local_k) {
-      const __half* wh = reinterpret_cast<const __half*>(&w4);
-      float wf[8];
+    w0 = LoadNT(reinterpret_cast<const uint4*>(w_row));
+    w1 = LoadNT(reinterpret_cast<const uint4*>(w_row + 256));
+  }
+
+  for (int first = 0; first < (kExact ? 1 : R); first += R_MAX) {
+    if constexpr (!kExact) {
+      if (first > 0) __syncthreads();
+    }
+    const int n_rows = kExact ? R_MAX : min(R_MAX, R - first);
+    const float* x_chunk = x + size_t(first) * ldx;
+    float* y_chunk = y + size_t(first) * ldy;
+
+    if constexpr (kExact) {
 #pragma unroll
-      for (int i = 0; i < 8; ++i) wf[i] = __half2float(wh[i]);
+      for (int r = 0; r < R_MAX; ++r)
+        smem.xs[r][threadIdx.x] = Float8ToHalfU4(x_chunk + (size_t)r * ldx + threadIdx.x * 8);
+    } else {
+      for (int r = 0; r < n_rows; ++r)
+        smem.xs[r][threadIdx.x] = Float8ToHalfU4(x_chunk + (size_t)r * ldx + threadIdx.x * 8);
+    }
+    __syncthreads();
+
+    float acc[R_MAX];
+#pragma unroll
+    for (int r = 0; r < R_MAX; ++r) acc[r] = 0.f;
+
+    if (active) {
+      auto accum_f16 = [&](const uint4 w4, int local_k) {
+        const __half* wh = reinterpret_cast<const __half*>(&w4);
+        float wf[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) wf[i] = __half2float(wh[i]);
+#pragma unroll
+        for (int r = 0; r < R_MAX; ++r) {
+          if constexpr (!kExact) {
+            if (r >= n_rows) break;
+          }
+          const uint4 x4 = smem.xs[r][(local_k >> 3) + lane];
+          const __half* xh = reinterpret_cast<const __half*>(&x4);
+#pragma unroll
+          for (int i = 0; i < 8; ++i) acc[r] = fmaf(wf[i], __half2float(xh[i]), acc[r]);
+        }
+      };
+      accum_f16(w0, k_base);
+      accum_f16(w1, k_base + 256);
 #pragma unroll
       for (int r = 0; r < R_MAX; ++r) {
         if constexpr (!kExact) {
-          if (r >= R) break;
+          if (r >= n_rows) break;
         }
-        const uint4 x4 = smem.xs[r][(local_k >> 3) + lane];
-        const __half* xh = reinterpret_cast<const __half*>(&x4);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) acc[r] = fmaf(wf[i], __half2float(xh[i]), acc[r]);
+        acc[r] = WaveSum(acc[r]);
       }
-    };
-    accum_f16(w0, k_base);
-    accum_f16(w1, k_base + 256);
-#pragma unroll
-    for (int r = 0; r < R_MAX; ++r) {
-      if constexpr (!kExact) {
-        if (r >= R) break;
-      }
-      acc[r] = WaveSum(acc[r]);
     }
-  }
-  __syncthreads();
-  if (active && lane == 0) {
+    __syncthreads();
+    if (active && lane == 0) {
 #pragma unroll
-    for (int r = 0; r < R_MAX; ++r) {
-      if constexpr (!kExact) {
-        if (r >= R) break;
+      for (int r = 0; r < R_MAX; ++r) {
+        if constexpr (!kExact) {
+          if (r >= n_rows) break;
+        }
+        smem.partial[row_in_blk][q_id][r] = acc[r];
       }
-      smem.partial[row_in_blk][q_id][r] = acc[r];
     }
-  }
-  __syncthreads();
-  if (active && q_id == 0 && lane == 0) {
+    __syncthreads();
+    if (active && q_id == 0 && lane == 0) {
 #pragma unroll
-    for (int r = 0; r < R_MAX; ++r) {
-      if constexpr (!kExact) {
-        if (r >= R) break;
+      for (int r = 0; r < R_MAX; ++r) {
+        if constexpr (!kExact) {
+          if (r >= n_rows) break;
+        }
+        const float v = (smem.partial[row_in_blk][0][r] + smem.partial[row_in_blk][1][r]) +
+                        (smem.partial[row_in_blk][2][r] + smem.partial[row_in_blk][3][r]);
+        y_chunk[(size_t)r * ldy + o] = v;
       }
-      const float v = (smem.partial[row_in_blk][0][r] + smem.partial[row_in_blk][1][r]) +
-                      (smem.partial[row_in_blk][2][r] + smem.partial[row_in_blk][3][r]);
-      y[(size_t)r * ldy + o] = v;
     }
   }
 }
@@ -2953,18 +3732,16 @@ __global__ void __launch_bounds__(256) F16RouterSplit4Kernel(const __half* __res
 inline void LaunchF16RouterSplit4(const __half* W, int O, const float* x, int ldx, float* y, int ldy, int R,
                                   hipStream_t stream = nullptr) {
   const int blocks = (O + 1) / 2;
-  for (int r0 = 0; r0 < R; r0 += 8) {
-    const int n = (R - r0 < 8) ? (R - r0) : 8;
-    const float* xr = x + (size_t)r0 * ldx;
-    float* yr = y + (size_t)r0 * ldy;
-    if (n == 1) F16RouterSplit4Kernel<1><<<blocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
-    else if (n == 2) F16RouterSplit4Kernel<2><<<blocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
-    else if (n == 3) F16RouterSplit4Kernel<3><<<blocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
-    else if (n == 4) F16RouterSplit4Kernel<4><<<blocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
-    else F16RouterSplit4Kernel<8><<<blocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
-  }
+  if (R <= 0) return;
+  if (R == 1) F16RouterSplit4Kernel<1><<<blocks, 256, 0, stream>>>(W, O, x, ldx, y, ldy, R);
+  else if (R == 2) F16RouterSplit4Kernel<2><<<blocks, 256, 0, stream>>>(W, O, x, ldx, y, ldy, R);
+  else if (R == 3) F16RouterSplit4Kernel<3><<<blocks, 256, 0, stream>>>(W, O, x, ldx, y, ldy, R);
+  else if (R == 4) F16RouterSplit4Kernel<4><<<blocks, 256, 0, stream>>>(W, O, x, ldx, y, ldy, R);
+  else F16RouterSplit4Kernel<8><<<blocks, 256, 0, stream>>>(W, O, x, ldx, y, ldy, R);
 }
 
 #endif  // !defined(MODULAR_SKIP_SHARED_GLOBALS)
 
 }  // namespace crucible::qwen4
+
+#include "qwen4_moe_dyn.h"

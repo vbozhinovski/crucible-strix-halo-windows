@@ -1,8 +1,8 @@
-"""Tests for tools/version_gate.py: tree version, served /v1/models, and .needs manifest commit check."""
+"""Tests for tools/version_gate.py: tree version, served /v1/models, and bundle commit check."""
 
 from __future__ import annotations
 
-import hashlib
+from bundle_fakes import FIVE_PLUGINS, SIX_PLUGINS, write_bundle
 import http.server
 import json
 import os
@@ -57,11 +57,9 @@ def make_tagged_repo(root: Path, tag: str = "v0.34.0") -> tuple[Path, str]:
 
 def make_assets(root: Path, tag: str, commit: str, *, manifest_tag: str | None = None, sums_ok: bool = True) -> Path:
     root.mkdir(parents=True, exist_ok=True)
-    stem = f"crucible-engine-{tag}-gfx1151-rocm7.2-linux-x86_64"
-    needs = root / f"{stem}.needs"
-    needs.write_text(f"format 1\ntag {manifest_tag or tag}\ncommit {commit}\narch gfx1151\nrocm 7.2\n")
-    digest = hashlib.sha256(needs.read_bytes()).hexdigest() if sums_ok else "0" * 64
-    (root / "SHA256SUMS").write_text(f"{digest}  {needs.name}\n")
+    write_bundle(root, tag, commit, change=lambda entries, m: m.update(tag=manifest_tag or tag))
+    if not sums_ok:
+        (root / "SHA256SUMS").write_text("invalid\n")
     return root
 
 
@@ -121,6 +119,30 @@ def test_manifest_commit_matching_public_tag_passes(tmp_path):
     assert done.returncode == 0 and "VERSION GATE PASS v0.34.0" in done.stdout
 
 
+@pytest.mark.parametrize("tag,accepted", [
+    ("v0.44.27", True), ("v0.44.34", False), ("v0.45.1", True), ("v0.45.2", False),
+])
+def test_five_plugins_only_match_their_published_tags(tmp_path, tag, accepted):
+    repo, commit = make_tagged_repo(tmp_path / "pub", tag)
+    assets = tmp_path / "dist"
+    assets.mkdir()
+    write_bundle(assets, tag, commit, plugins=FIVE_PLUGINS)
+    problems = version_gate.check_manifest(tag, repo, assets)
+    assert (not problems) == accepted, problems
+
+
+@pytest.mark.parametrize("tag,accepted", [
+    ("v0.46.0", True), ("v0.54.0", True), ("v0.55.0", True), ("v0.55.1", False), ("v0.56.0", False),
+])
+def test_six_plugins_only_match_their_published_tags(tmp_path, tag, accepted):
+    repo, commit = make_tagged_repo(tmp_path / "pub", tag)
+    assets = tmp_path / "dist"
+    assets.mkdir()
+    write_bundle(assets, tag, commit, plugins=SIX_PLUGINS)
+    problems = version_gate.check_manifest(tag, repo, assets)
+    assert (not problems) == accepted, problems
+
+
 def test_manifest_commit_differing_from_public_tag_fails(tmp_path):
     repo, commit = make_tagged_repo(tmp_path / "pub", "v0.34.0")
     wrong = "1" * 40 if commit != "1" * 40 else "2" * 40
@@ -133,7 +155,38 @@ def test_manifest_commit_differing_from_public_tag_fails(tmp_path):
 
 def test_manifest_wrong_tag_and_stale_sha256sums_fail(tmp_path):
     repo, commit = make_tagged_repo(tmp_path / "pub", "v0.34.0")
-    assets = make_assets(tmp_path / "dist", "v0.34.0", commit, manifest_tag="v0.33.9", sums_ok=False)
+    assets = make_assets(tmp_path / "dist", "v0.34.0", commit, manifest_tag="v0.33.9")
     problems = version_gate.check_manifest("v0.34.0", repo, assets)
     assert any("tag" in p and "v0.33.9" in p for p in problems)
-    assert any("SHA256SUMS" in p for p in problems)
+    make_assets(assets, "v0.34.0", commit, sums_ok=False)
+    assert "SHA256SUMS" in version_gate.check_manifest("v0.34.0", repo, assets)[0]
+
+
+def test_gate_requires_exactly_two_regular_files(tmp_path):
+    repo, commit = make_tagged_repo(tmp_path / "pub")
+    assets = make_assets(tmp_path / "dist", "v0.34.0", commit)
+    extra = assets / "stale.gz"
+    extra.touch()
+    assert version_gate.check_manifest("v0.34.0", repo, assets)
+    extra.unlink()
+    for path in list(assets.iterdir()):
+        moved = path.rename(tmp_path / path.name)
+        path.symlink_to(moved)
+        assert version_gate.check_manifest("v0.34.0", repo, assets)
+        moved.replace(path)
+
+
+@pytest.mark.parametrize("label,mutate,want", [
+    ("dirty build_info", lambda m: m["build_info"].update(dirty="1"), "dirty"),
+    ("missing dirty", lambda m: m["build_info"].pop("dirty", None), "dirty"),
+    ("mismatched build_info commit", lambda m: m["build_info"].update(commit="0" * 40), "commit"),
+    ("mismatched build_info binary_sha256", lambda m: m["build_info"].update(binary_sha256="0" * 64), "binary_sha256"),
+    ("empty build_info", lambda m: m["build_info"].clear(), "dirty"),
+])
+def test_manifest_rejects_dirty_or_mismatched_build_info(tmp_path, label, mutate, want):
+    repo, commit = make_tagged_repo(tmp_path / "pub", "v0.34.0")
+    assets = tmp_path / "dist"
+    assets.mkdir()
+    write_bundle(assets, "v0.34.0", commit, change=lambda _entries, m: mutate(m))
+    problems = version_gate.check_manifest("v0.34.0", repo, assets)
+    assert problems and any(want in p for p in problems), (label, problems)

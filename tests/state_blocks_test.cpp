@@ -28,6 +28,8 @@ constexpr int hipMemcpyDeviceToHost = 0, hipMemcpyHostToDevice = 1;
 int hipMemcpy(void* out, const void* in, size_t n, int) { std::memcpy(out, in, n); return 0; }
 int hipStreamSynchronize(int) { return 0; }
 #define HIP_OK(expr) assert((expr) == 0)
+#define HIP_OK_CLEANUP(x) HIP_OK(x)  // the destructor form (engine/gfx1151/common.h)
+#include "../engine/gfx1151/limits.h"
 #include "../engine/runtime/state_disk.h"
 #include "../engine/runtime/lazy_snapshot.h"
 #include "support/disk_test_dir.h"
@@ -100,6 +102,7 @@ StateDiskOptions Options(char id, const std::string& name) {
   // The tier logic is under test, not the host disk: a fixed 1 TiB of free space, whatever the real filesystem holds.
   // A test of the reserve or the full path sets its own free_space after this.
   options.free_space = [] { return uint64_t(1) << 40; };
+  options.nvme_temp_celsius = [] { return std::optional<int>{40}; };
   return options;
 }
 ConversationPolicy Policy(const StateTenant& tenant = kLocalTenant) {
@@ -115,10 +118,10 @@ std::vector<int> Tokens(size_t n, int salt = 0) {
 }
 auto Any = [](const StateMeta&) { return true; };
 
-uint64_t SpanBytes(const Layout& layout, size_t rows, size_t mpos) {
+uint64_t SpanBytes(const Layout& layout, size_t rows, size_t mpos, int kvl = 0) {
   uint64_t bytes = 0;
   for (const auto& [layer, slots] : layout)
-    for (const auto& span : QsaSnapshotSpans(0, slots, layer == kLayers ? mpos : rows)) bytes += span.bytes;
+    for (const auto& span : QsaSnapshotSpans(kvl, slots, layer == kLayers ? mpos : rows)) bytes += span.bytes;
   return bytes;
 }
 SnapshotGeometry Geometry(const TestSnapshot& s, uint64_t head = kHead, uint64_t tail = kTail) {
@@ -346,16 +349,30 @@ void PlanWholeOnMismatch() {
   Restores(disk, *s);
 }
 
-// Each KV layout that this binary knows gives blocks (the only one today: fp16, layout 0).
+// Each KV layout that this binary knows gives blocks (fp16=0, q8=1, q8-q4_1=5).
 void PlanEachKvLayout() {
-  const auto s = Make(Tokens(2 * kRows), kRows, 2);
-  for (const int kvl : {0}) {
+  for (const int kvl : {kQsaKvLayoutFp16, kQsaKvLayoutQ8, kQsaKvLayoutQ8Q4_1}) {
+    const auto s = Make(Tokens(2 * kRows), kRows, 2);
     auto g = Geometry(*s);
     g.kvl = kvl;
+    g.total = kHead + SpanBytes(kLayout, 2 * kRows, kRows, kvl) + kTail;
     const auto plan = PlanBlocks(g, kRows);
     assert(!plan.whole && plan.blocks.size() == 3);
-    assert(RangeBytes(plan.blocks[0].ranges) == 2 * kRows * KvqPositionBytes(kvl) + kRows * kQsaRawDim * 4 + 16384 +
-                                                 2 * kRows * KvqPositionBytes(kvl) + 16384);
+    const uint64_t kv_tot = KvqTotalPositionBytes(kvl);
+    assert(RangeBytes(plan.blocks[0].ranges) == kRows * kv_tot + kRows * kQsaRawDim * 4 + 16384 +
+                                                 kRows * kv_tot + 16384);
+    assert(RangeBytes(plan.blocks[2].ranges) == kRows * kv_tot + kRows * kQsaRawDim * 4 + 16384);
+    std::vector<std::span<const StreamRange>> lists{plan.rest};
+    for (const auto& b : plan.blocks) lists.push_back(b.ranges);
+    assert(RangesCover(lists, g.total));
+  }
+  // Unknown kvl falls back cleanly to whole-file plan.
+  {
+    const auto s = Make(Tokens(2 * kRows), kRows, 2);
+    auto g = Geometry(*s);
+    g.kvl = 99;
+    const auto plan = PlanBlocks(g, kRows);
+    assert(plan.whole && plan.blocks.empty());
   }
 }
 
@@ -413,6 +430,87 @@ void ComposedDigestEqualsFlat() {
   const auto plan = PlanBlocks(Geometry(*base), kRows);
   for (const auto& block : plan.blocks) assert(DigestRanges(composed, block.ranges) == DigestRanges(flat, block.ranges));
   assert(DigestRanges(composed, plan.rest) == DigestRanges(flat, plan.rest));
+}
+
+template<class Parse>
+void RejectDamagedHeader(std::vector<uint8_t> bytes, size_t end, std::mt19937& rng, Parse parse) {
+  const auto rejected = [&](size_t length) {
+    try {
+      parse(bytes.data(), length);
+      assert(false);
+    } catch (const std::runtime_error&) {}
+  };
+  rejected(rng() % bytes.size());
+  bytes[rng() % end] ^= uint8_t(1u << (rng() % 8));
+  rejected(bytes.size());
+}
+
+void GeneratedHeaders() {
+  std::mt19937 rng(31415);
+  const auto s = Make(Tokens(16), 0, 5, nullptr, {});
+  for (int trial = 0; trial < 2048; ++trial) {
+    StateMeta meta;
+    meta.key = s->hist = Tokens(4 + rng() % 256, int(rng() % 1000));
+    const auto length = s->hist.size();
+    assert(RetainedPrefix::FromFields({length, length - 1, length - 2, 1}, s->retained));
+    auto& r = s->resume;
+    r.length = length;
+    r.prompt_boundary = rng() % r.length;
+    r.pending_tokens = Tokens(rng() % 9);
+    r.logits.resize(rng() % 1025);
+    for (auto& logit : r.logits) logit = float(int(rng() % 1000) - 500) / 8;
+    auto& p = meta.policy;
+    for (auto& byte : p.tenant) byte = uint8_t(rng());
+    p.spec = rng() % 8;
+    p.sampled = rng() % 2;
+    p.margin_bits = rng();
+    p.confidence_bits = rng();
+    p.draft_selection = Tokens(rng() % 12);
+    const size_t size = s->bytes.size(), cut = 1 + rng() % (size - 1);
+    const std::vector<StreamRange> rest{{cut, size - cut}};
+    StateBlockEntry block{{}, cut, {{0, cut}}};
+    for (auto& byte : block.digest) byte = uint8_t(rng());
+    const std::vector<uint64_t> sums{rng()};
+    const auto bytes = BuildStateHeader("test", meta, *s, kRows, {block}, rest, sums);
+    const auto full = ParseStateHeader(bytes.data(), bytes.size());
+    const auto index = ParseStateHeader(bytes.data(), full.index_used, false);
+    assert(index.meta.policy == p && index.meta.key == meta.key && index.meta.resume.logits.empty());
+    assert(index.meta.resume.pending_tokens == r.pending_tokens && index.meta.resume.prompt_boundary == r.prompt_boundary);
+    assert(full.hist == s->hist && full.resume.length == r.length && full.resume.logits == r.logits);
+    assert(full.retained == s->retained.Fields());
+    assert(full.sums == sums && full.rest == rest && full.blocks.size() == 1);
+    assert(full.blocks[0].ranges == block.ranges && full.blocks[0].digest == block.digest);
+    const auto part = ParseStateFixed(bytes.data(), bytes.size(), kStateMagic, kStateVersion);
+    RejectDamagedHeader(bytes, part.used, rng, [](auto data, size_t n) { ParseStateHeader(data, n); });
+    const auto encoded = BuildBlockHeader({"test", p.tenant, block.digest, cut, 0, sums});
+    const auto parsed = ParseBlockHeader(encoded.data(), encoded.size());
+    assert(parsed.tenant == p.tenant && parsed.digest == block.digest && parsed.payload == cut && parsed.sums == sums);
+    const auto fixed = ParseStateFixed(encoded.data(), encoded.size(), kBlockMagic, kBlockVersion);
+    RejectDamagedHeader(encoded, fixed.used, rng, ParseBlockHeader);
+  }
+}
+
+void MissingResumeSection() {
+  const auto s = Make(Tokens(5), 0, 1);
+  StateMeta meta;
+  meta.key = s->hist;
+  const std::vector<StreamRange> rest{{0, s->bytes.size()}};
+  auto bytes = BuildStateHeader("test", meta, *s, 0, {}, rest, {0});
+  const auto part = ParseStateFixed(bytes.data(), bytes.size(), kStateMagic, kStateVersion);
+  // Even with a valid index checksum, a short resume section must fail at restart.
+  const uint64_t minimum = part.used - part.index_used - s->resume.logits.size() * sizeof(float);
+  for (uint64_t remaining = 0; remaining < minimum; ++remaining) {
+    const uint64_t used = part.index_used + remaining;
+    std::memcpy(bytes.data() + 24, &used, 8);
+    const auto sum = StateChecksum(bytes.data(), part.index_used - 8);
+    std::memcpy(bytes.data() + part.index_used - 8, &sum, 8);
+    for (bool full : {false, true}) {
+      try {
+        ParseStateHeader(bytes.data(), bytes.size(), full);
+        assert(false);
+      } catch (const std::runtime_error&) {}
+    }
+  }
 }
 
 // A state file whose ranges miss or overlap one byte is refused: the parser checks the cover itself.
@@ -1139,6 +1237,7 @@ void LadderOff() {
   off_options.today = on_options.today = [] { return std::string("2026-11-17"); };
   Disk off(off_options), on(on_options);
   for (const auto& s : turns) SpillOk(off, s), SpillOk(on, s);
+  assert(off.Stats().written == turns.size() && on.Stats().written == turns.size());
   assert((Kept(off, turns) == std::vector<size_t>{870, 875, kTip}));
   assert(off.Stats().pruned == turns.size() - 3 && !off.Best(Diverge(ids, 805), Policy(), false, Any));
   assert(on.DayWritten() == off.DayWritten() && on.Stats().written_bytes == off.Stats().written_bytes);
@@ -1470,6 +1569,8 @@ void IndexScale() {
 }
 
 int main() {
+  GeneratedHeaders();
+  MissingResumeSection();
   PlanCover();
   PlanSpansMatchSave();
   PlanWholeOnMismatch();

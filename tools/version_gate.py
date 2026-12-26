@@ -5,7 +5,7 @@ Usage:
     python3 version_gate.py v0.34.0 --tree PUBLIC_TREE [--assets ASSETS_DIR] [--url http://127.0.0.1:8790 [--api-key-file FILE]]
 
 --tree    an exported tree (or a public checkout): VERSION and the ENGINE_BUILD_VERSION line of engine/cli/version.h.
---assets  a release assets folder (or .needs file): verifies the .needs tag, commit == public tag commit, and SHA256SUMS.
+--assets  the two release files: check the archive, the member hashes and the public tag commit.
 --url     a running server of the release build: GET /v1/models must report crucible_version, and data[0].crucible_version,
           equal to the tag. The key file is read only to send it as a Bearer header; its text is never printed.
 
@@ -25,11 +25,12 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from crucible_cli import bundle  # noqa: E402
+
 TAG_RE = re.compile(r"v(0\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))")
 HEADER_RE = re.compile(r'#define ENGINE_BUILD_VERSION "([^"]*)"')
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
-ENGINE_ARCH = "gfx1151"
-ENGINE_ROCM = "7.2"
 
 
 class GateError(Exception):
@@ -67,52 +68,37 @@ def check_tree(tag: str, tree: Path) -> list[str]:
 
 
 def check_manifest(tag: str, tree: Path, assets: Path) -> list[str]:
-    """Verify the release .needs manifest commit matches refs/tags/<tag>^{commit} in the public repo."""
+    """Check exactly the files to upload, not a subset named by the checksum file."""
     plain_version(tag)
-    stem = f"crucible-engine-{tag}-{ENGINE_ARCH}-rocm{ENGINE_ROCM}-linux-x86_64"
-    needs = assets / f"{stem}.needs" if assets.is_dir() else assets
+    archive = assets / bundle.asset_name(tag)
+    sums = assets / "SHA256SUMS"
     try:
-        raw = needs.read_bytes()
-    except OSError:
-        return [f"manifest: cannot read {needs}"]
-    fields: dict[str, str] = {}
-    for line in raw.decode("utf-8", errors="replace").splitlines():
-        parts = line.strip().split(None, 1)
-        if len(parts) == 2 and parts[0] not in fields:
-            fields[parts[0]] = parts[1]
-    problems: list[str] = []
-    man_tag = fields.get("tag", "")
-    if man_tag != tag:
-        problems.append(f"{needs.name} tag says {man_tag!r}, expected {tag!r}")
-    man_commit = fields.get("commit", "")
-    if not SHA40_RE.fullmatch(man_commit):
-        problems.append(f"{needs.name} commit is not a 40-hex SHA: {man_commit!r}")
-    else:
-        proc = subprocess.run(
-            ["git", "-C", str(tree), "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"],
-            capture_output=True, text=True, check=False,
-        )
-        if proc.returncode != 0 or not SHA40_RE.fullmatch(proc.stdout.strip()):
-            problems.append(f"public tree {tree} has no tag {tag} (tag the public release commit before uploading)")
-        else:
-            tag_commit = proc.stdout.strip()
-            if man_commit != tag_commit:
-                problems.append(
-                    f"{needs.name} commit {man_commit} differs from public tag {tag} commit {tag_commit} "
-                    "(install.sh refuses a mismatch)"
-                )
-    sums = needs.parent / "SHA256SUMS"
-    if sums.is_file():
-        want_sha = hashlib.sha256(raw).hexdigest()
-        recorded = None
-        for line in sums.read_text(encoding="utf-8", errors="replace").splitlines():
-            parts = line.strip().split(None, 1)
-            if len(parts) == 2 and parts[1].lstrip("*") == needs.name:
-                recorded = parts[0]
-                break
-        if recorded != want_sha:
-            problems.append(f"SHA256SUMS does not match {needs.name} ({recorded!r} != {want_sha})")
-    return problems
+        if assets.is_symlink() or not assets.is_dir() or set(assets.iterdir()) != {archive, sums}:
+            return [f"Expected exactly {archive.name} and SHA256SUMS in {assets}."]
+        for path in (sums, archive):
+            if path.is_symlink() or not path.is_file():
+                return [f"Expected a regular file, not a link: {path}"]
+        if sums.stat().st_size > 1024:
+            return ["SHA256SUMS is too large."]
+        digest = bundle.sums_hash(sums.read_bytes(), archive.name)
+        with archive.open("rb") as src:
+            if hashlib.file_digest(src, "sha256").hexdigest() != digest:
+                return [f"SHA256SUMS does not match {archive.name}."]
+        proc = subprocess.run(["git", "-C", str(tree), "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"],
+                              capture_output=True, text=True, check=False)
+        if proc.returncode or not SHA40_RE.fullmatch(proc.stdout.strip()):
+            return [f"Public tree {tree} has no tag {tag}. Tag the release commit before uploading."]
+        expected_commit = proc.stdout.strip()
+        manifest = bundle.verify(archive, tag, expected_commit, published=True)
+        build_info = manifest.get("build_info")
+        flashnext_sha = manifest["members"]["libcrucible_flashnext.so"]["sha256"]
+        if (not isinstance(build_info, dict) or build_info.get("dirty") != "0"
+                or build_info.get("commit") != expected_commit
+                or build_info.get("binary_sha256") != flashnext_sha):
+            return ["Release manifest build_info must have dirty='0', matching commit, and matching binary_sha256."]
+    except (OSError, ValueError) as exc:
+        return [str(exc)]
+    return []
 
 
 class _NoProxyNoRedirect(urllib.request.HTTPRedirectHandler):
@@ -149,7 +135,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("tag", help="the release tag, for example v0.34.0")
     parser.add_argument("--tree", type=Path, help="an exported tree or a public checkout")
-    parser.add_argument("--assets", type=Path, help="release assets folder or .needs manifest to check against the tag")
+    parser.add_argument("--assets", type=Path, help="release assets folder to check against the tag")
     parser.add_argument("--url", help="base URL of a running server of the release build")
     parser.add_argument("--api-key-file", type=Path, help="key file for a server that needs a key")
     args = parser.parse_args(argv)

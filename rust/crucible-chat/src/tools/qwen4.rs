@@ -1,0 +1,723 @@
+//! The Qwen4 tool-call parsers of server/qwen4_format.py: schema-aware parameter typing (_schema_type,
+//! decode_parameter_value), the final parser of Qwen4ToolOutput (parse_qwen4_function), the standalone detector
+//! (Qwen4ToolParser) and parse_assistant_response_ids.
+use super::frame::{match_at, Definitions, FUNCTION, PARAMETER, PARAMETER_CLOSE, PARAMETER_OPEN};
+use super::output::{checked_value, parse_parameters_loop, strict_json, unchecked, Soft, CHECKPOINT};
+use super::schema::{nested_past_limit, resolve, types, WorkBudget};
+use super::{malformed, ToolError, ToolResult};
+use crate::pyjson;
+use crate::pystr;
+use crate::qwen4::{py_str, IM_END, THINK_CLOSE, THINK_OPEN, TOOL_CALL_CLOSE, TOOL_CALL_OPEN};
+use crate::tokenizer::SegmentTokenizer;
+use crate::value::{Dict, Value};
+use crate::{Error, Result};
+use regex::Regex;
+use std::sync::LazyLock;
+
+/// _strip_param_newlines: CRLF to LF, then one leading and one trailing newline off.
+pub fn strip_param_newlines(raw: &str) -> String {
+    let value = raw.replace("\r\n", "\n");
+    let value = value.strip_prefix('\n').unwrap_or(&value);
+    value.strip_suffix('\n').unwrap_or(value).to_string()
+}
+
+/// _schema_type: the JSON schema type as qwen4_detector.py infers it. budget None: a new budget for the $ref.
+pub fn schema_type(
+    schema: Option<&Value>,
+    root: Option<&Value>,
+    budget: Option<&mut WorkBudget>,
+) -> ToolResult<Option<String>> {
+    schema_type_in(schema, root, budget)
+}
+
+/// With no budget, each resolve takes a new WorkBudget, as the original's "budget or WorkBudget()" does.
+fn schema_type_in(
+    schema: Option<&Value>,
+    root: Option<&Value>,
+    mut b: Option<&mut WorkBudget>,
+) -> ToolResult<Option<String>> {
+    let Some(mut schema) = schema.filter(|s| matches!(s, Value::Dict(_))) else { return Ok(None) };
+    if let Some(root) = root.filter(|r| matches!(r, Value::Dict(_))) {
+        if schema.get("$ref").is_some() {
+            let resolved = match b.as_deref_mut() {
+                Some(b) => resolve(schema, root, 0, b)?,
+                None => resolve(schema, root, 0, &mut WorkBudget::new())?,
+            };
+            if matches!(resolved, Value::Dict(_)) && !std::ptr::eq(resolved, schema) {
+                schema = resolved;
+            }
+        }
+    }
+    let d = schema.as_dict().expect("a dict");
+    match d.get("type") {
+        Some(Value::Str(t)) => return Ok(Some(t.to_lowercase())),
+        Some(Value::List(items)) => {
+            let first = items.iter().find(|item| item.as_str() != Some("null"));
+            return Ok(Some(first.map_or("null".to_string(), |item| py_str(item).to_lowercase())));
+        }
+        _ => {}
+    }
+    for union_key in ["anyOf", "oneOf"] {
+        if let Some(Value::List(choices)) = d.get(union_key) {
+            let mut inferred = Vec::with_capacity(choices.len());
+            for choice in choices {
+                inferred.push(schema_type_in(Some(choice), root, b.as_deref_mut())?);
+            }
+            return Ok(inferred.into_iter().flatten().find(|t| !t.is_empty() && t != "null"));
+        }
+    }
+    if d.contains_key("properties") {
+        return Ok(Some("object".into()));
+    }
+    if d.contains_key("items") {
+        return Ok(Some("array".into()));
+    }
+    if let Some(constant) = d.get("const") {
+        let kind = match constant {
+            Value::Null => "null",
+            Value::Str(_) => "string",
+            Value::Bool(_) => "boolean",
+            Value::Int(_) | Value::Big(_) => "integer",
+            Value::Float(_) => "number",
+            Value::Dict(_) => "object",
+            Value::List(_) => "array",
+        };
+        return Ok(Some(kind.into()));
+    }
+    if let Some(Value::List(choices)) = d.get("enum") {
+        let values: Vec<&Value> = choices.iter().filter(|v| !v.is_null()).collect();
+        if values.is_empty() {
+            return Ok(Some("null".into()));
+        }
+        let all = |test: fn(&Value) -> bool| values.iter().all(|v| test(v));
+        if all(|v| matches!(v, Value::Str(_))) {
+            return Ok(Some("string".into()));
+        }
+        if all(|v| matches!(v, Value::Bool(_))) {
+            return Ok(Some("boolean".into()));
+        }
+        if all(|v| matches!(v, Value::Int(_) | Value::Big(_))) {
+            return Ok(Some("integer".into()));
+        }
+        if all(|v| matches!(v, Value::Int(_) | Value::Big(_) | Value::Float(_))) {
+            return Ok(Some("number".into()));
+        }
+    }
+    Ok(None)
+}
+
+/// The result of decode_parameter_value: the raw text itself (Python returns the same object), or a decoded value
+/// (tainted: it holds a lone surrogate, see pyjson::loads_report).
+#[derive(Clone, Debug)]
+pub enum Decoded {
+    Raw,
+    Value(Value, bool),
+    /// JSON that nests deeper than pyjson reads (pyjson::JsonError::is_too_deep), of a kind that keeps the value:
+    /// Python has the value, and json_value refuses it later. The detector (into_value) takes the raw text.
+    TooDeep {
+        dict: bool,
+    },
+}
+
+impl Decoded {
+    pub fn into_value(self, raw: &str) -> Value {
+        match self {
+            Decoded::Raw => Value::str(raw),
+            Decoded::Value(v, _) => v,
+            Decoded::TooDeep { .. } => Value::str(raw),
+        }
+    }
+}
+
+/// Python int(f) of an integral float: exact, also above i64.
+pub fn float_to_int(f: f64) -> Value {
+    // [-2^63, 2^63): the i64 range (Value::Big holds only ints outside it).
+    if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f) {
+        return Value::Int(f as i64);
+    }
+    // f = mantissa * 2^exponent with exponent > 0: double a decimal digit vector.
+    let bits = f.abs().to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i64 - 1075;
+    let mantissa = (bits & ((1u64 << 52) - 1)) | (1u64 << 52);
+    let mut digits: Vec<u8> = mantissa.to_string().bytes().rev().map(|d| d - b'0').collect();
+    for _ in 0..exponent {
+        let mut carry = 0u8;
+        for d in digits.iter_mut() {
+            let x = *d * 2 + carry;
+            *d = x % 10;
+            carry = x / 10;
+        }
+        if carry > 0 {
+            digits.push(carry);
+        }
+    }
+    let mut text: String = digits.iter().rev().map(|d| char::from(b'0' + d)).collect();
+    if f < 0.0 {
+        text.insert(0, '-');
+    }
+    Value::Big(text)
+}
+
+/// decode_parameter_value: a string schema keeps the raw text; other types parse JSON and fall back to the raw
+/// text when it does not parse or has another type.
+pub fn decode_parameter_value(
+    raw: &str,
+    schema: Option<&Value>,
+    root: Option<&Value>,
+    budget: Option<&mut WorkBudget>,
+) -> ToolResult<Decoded> {
+    let kind = schema_type(schema, root, budget)?;
+    if kind.as_deref() == Some("string") {
+        return Ok(Decoded::Raw);
+    }
+    let (value, tainted) = match pyjson::loads_report(raw, strict_json()) {
+        Ok(result) => result,
+        Err(error) if error.is_too_deep() => {
+            let dict = raw.trim_start().starts_with('{');
+            return Ok(match kind.as_deref() {
+                Some("object") if dict => Decoded::TooDeep { dict },
+                Some("array") if !dict => Decoded::TooDeep { dict },
+                Some("integer" | "number" | "boolean" | "null" | "object" | "array") => Decoded::Raw,
+                _ => Decoded::TooDeep { dict },
+            });
+        }
+        Err(_) => return Ok(Decoded::Raw),
+    };
+    let keep = |ok: bool, value: Value| if ok { Decoded::Value(value, tainted) } else { Decoded::Raw };
+    Ok(match kind.as_deref() {
+        Some("integer") => match value {
+            Value::Int(_) | Value::Big(_) => Decoded::Value(value, false),
+            Value::Float(f) if f.is_finite() && f.fract() == 0.0 => Decoded::Value(float_to_int(f), false),
+            _ => Decoded::Raw,
+        },
+        Some("number") => keep(matches!(value, Value::Int(_) | Value::Big(_) | Value::Float(_)), value),
+        Some("boolean") => keep(matches!(value, Value::Bool(_)), value),
+        Some("object") => keep(matches!(value, Value::Dict(_)), value),
+        Some("array") => keep(matches!(value, Value::List(_)), value),
+        Some("null") => keep(value.is_null(), value),
+        _ => Decoded::Value(value, tainted),
+    })
+}
+
+/// qwen4_argument_value: one parameter with schema-aware typing and the soft or strict checks.
+pub fn qwen4_argument_value(
+    raw: &str,
+    schema: &Value,
+    root: &Value,
+    b: &mut WorkBudget,
+    mut soft: Soft<'_>,
+    whole: bool,
+) -> ToolResult<Value> {
+    let value = strip_param_newlines(raw);
+    let kind = schema_type(Some(schema), Some(root), Some(b))?;
+    let decoded = decode_parameter_value(&value, Some(schema), Some(root), Some(b))?;
+    let declared = types(schema, root, 0, b)?;
+    let is_raw = matches!(decoded, Decoded::Raw);
+    let not_json = match kind.as_deref() {
+        Some(kind) => kind != "string" && !declared.has("string") && is_raw,
+        None => !declared.has("string") && !declared.is_empty() && is_raw,
+    };
+    if not_json {
+        unchecked(&mut soft, "parameter_json", "a parameter is not valid JSON for its declared type.")?;
+        return Ok(Value::Str(value));
+    }
+    let (parsed, tainted) = match decoded {
+        Decoded::Raw => (Value::str(&value), false),
+        Decoded::Value(v, tainted) => (v, tainted),
+        Decoded::TooDeep { dict } => (nested_past_limit(dict), false),
+    };
+    checked_value(parsed, tainted, &value, schema, root, b, soft, whole)
+}
+
+/// parse_qwen4_function: one "<function=NAME>...</function>" block with Qwen4 typing and CRLF normalization.
+pub fn parse_qwen4_function(
+    block: &str,
+    definitions: &Definitions,
+    b: &mut WorkBudget,
+    soft: Soft<'_>,
+    whole: bool,
+) -> ToolResult<Value> {
+    let normalized = block.replace("\r\n", "\n");
+    let body = pystr::lstrip(&normalized);
+    let Some((function_end, name)) = match_at(&FUNCTION, body, 0) else {
+        return Err(malformed("expected a function tag.", "function_tag"));
+    };
+    let name = pystr::strip(name);
+    if name.is_empty() {
+        return Err(malformed("expected a function name.", "function_tag"));
+    }
+    parse_parameters_loop(body, function_end, name, &CHECKPOINT, definitions, b, soft, whole, qwen4_argument_value)
+}
+
+static TOOLCALL_HEAD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<tool_call>(?:\r?\n)?<function=[^<>\r\n]*>").expect("pattern"));
+/// The tags that can come next in a call: a parameter, the end tags, or the next call.
+static TOOLCALL_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"<parameter=|</function>(?:\r?\n)?</tool_call>|<tool_call>(?:\r?\n)?<function=[^<>\r\n]*>")
+        .expect("pattern")
+});
+/// A value that holds this ran into the next call.
+static CALL_IN_VALUE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<function=[^<>\r\n]*>\s*<parameter=").expect("pattern"));
+static TOOLCALL_FULL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?s)\A<tool_call>(?:\r?\n<function=(?P<name>[^<>\r\n]*?)>(?:\r?\n(?P<body>.*?))?\r?\n</function>\r?\n</tool_call>|(?:\r?\n)?<function=(?P<name2>[^<>\r\n]*?)>(?:\r?\n)?(?P<body2>.*?)</function>(?:\r?\n)?</tool_call>)\z",
+    )
+    .expect("pattern")
+});
+static PARAMETER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?s)(?:(?:\A|\r?\n)<parameter=(?P<key>[^<>\r\n]*?)>(?:\r?\n(?P<value>.*?))?\r?\n</parameter>|<parameter=(?P<key2>[^<>\r\n]*?)>(?P<value2>.*?)</parameter>)",
+    )
+    .expect("pattern")
+});
+
+fn capture_pair<'a>(caps: &'a regex::Captures<'a>, first: &str, second: &str) -> (&'a str, &'a str) {
+    if let Some(a) = caps.name(first) {
+        let b = caps.name(second).map_or("", |m| m.as_str());
+        return (a.as_str(), b);
+    }
+    let a = caps.name(&format!("{first}2")).map_or("", |m| m.as_str());
+    let b = caps.name(&format!("{second}2")).map_or("", |m| m.as_str());
+    (a, b)
+}
+
+/// _get: dict.get, or getattr (None) for any other value.
+fn get<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    value.get(key)
+}
+
+/// _tool_properties: (properties, parameters) of the named function among the tools ({} when absent).
+fn tool_properties<'t>(name: &str, tools: &'t [Value]) -> (Option<&'t Value>, Option<&'t Value>) {
+    for tool in tools {
+        if get(tool, "type").and_then(Value::as_str) != Some("function") {
+            continue;
+        }
+        let Some(function) = get(tool, "function") else { continue };
+        if get(function, "name").and_then(Value::as_str) != Some(name) {
+            continue;
+        }
+        let parameters = get(function, "parameters").filter(|p| p.truthy());
+        let properties = parameters.and_then(|p| get(p, "properties")).filter(|p| p.truthy());
+        let properties = properties.filter(|p| matches!(p, Value::Dict(_)));
+        let parameters = parameters.filter(|p| matches!(p, Value::Dict(_)));
+        return (properties, parameters);
+    }
+    (None, None)
+}
+
+/// _parse_parameters: the detector's arguments ({key: decoded value}; a repeated key keeps its first position).
+fn parse_parameters(body: &str, schemas: Option<&Value>, root: Option<&Value>) -> ToolResult<Dict> {
+    let mut args = Dict::new();
+    for caps in PARAMETER_RE.captures_iter(body) {
+        let (key, value) = capture_pair(&caps, "key", "value");
+        let schema = schemas.and_then(|s| s.get(key));
+        // A {} root is falsy in Python's isinstance check only by type, so it still resolves.
+        let decoded = decode_parameter_value(value, schema, root.or(Some(&super::EMPTY_DICT)), None)?;
+        args.insert(key.to_string(), decoded.into_value(value));
+    }
+    Ok(args)
+}
+
+fn decode_detector_call(name: &str, body: &str, tools: &[Value]) -> ToolResult<Option<(String, Dict)>> {
+    let body = body.replace("\r\n", "\n");
+    let name = pystr::strip(name);
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let (schemas, root) = tool_properties(name, tools);
+    Ok(Some((name.to_string(), parse_parameters(&body, schemas, root)?)))
+}
+
+/// What follows the function tag of a call.
+enum CallEnd {
+    /// The index after its end tags. joined: a cut value ran into the next call, so its text is of two calls.
+    At { end: usize, joined: bool },
+    /// The next call starts here, and this one has no end tags.
+    Next(usize),
+    Open,
+}
+
+/// The end of the call whose body starts at text[read..]. Tags in a parameter value are data. A value that starts with
+/// a line end also ends with one, so an end tag inside its lines is data. finished: no more text comes.
+fn detector_call_end(text: &str, mut read: usize, finished: bool) -> CallEnd {
+    let mut joined = false;
+    while let Some(tag) = TOOLCALL_TAG.find_at(text, read) {
+        if tag.as_str().starts_with(TOOL_CALL_OPEN) {
+            return CallEnd::Next(tag.start());
+        }
+        if tag.as_str() != PARAMETER_OPEN {
+            return CallEnd::At { end: tag.end(), joined };
+        }
+        let Some((value, _)) = match_at(&PARAMETER, text, tag.start()) else {
+            read = tag.end();
+            continue;
+        };
+        let close = |tag: &str| text[value..].find(tag).map(|at| value + at);
+        let runs_on = |end: usize| CALL_IN_VALUE.is_match(&text[value..end]);
+        let lines = value == text.len() || text[value..].starts_with(['\r', '\n']);
+        read = match close("\n</parameter>").filter(|_| lines) {
+            Some(end) if !runs_on(end) => end,
+            None if lines && !finished => return CallEnd::Open,
+            _ => {
+                let Some(end) = close(PARAMETER_CLOSE) else { return CallEnd::Open };
+                joined |= runs_on(end);
+                end
+            }
+        };
+    }
+    CallEnd::Open
+}
+
+fn detector_calls(text: &str, tools: &[Value], finished: bool) -> ToolResult<Vec<(String, Dict)>> {
+    let (mut calls, mut from) = (Vec::new(), 0);
+    while let Some(head) = TOOLCALL_HEAD.find_at(text, from) {
+        from = match detector_call_end(text, head.end(), finished) {
+            CallEnd::Open => break,
+            CallEnd::Next(next) => next,
+            CallEnd::At { end, joined: true } => end,
+            CallEnd::At { end, joined: false } => {
+                if let Some(caps) = TOOLCALL_FULL.captures(&text[head.start()..end]) {
+                    let (name, body) = capture_pair(&caps, "name", "body");
+                    calls.extend(decode_detector_call(name, body, tools)?);
+                }
+                end
+            }
+        };
+    }
+    Ok(calls)
+}
+
+/// A parsed assistant turn of parse_assistant_response_ids.
+#[derive(Clone, Debug)]
+pub struct AssistantResponse {
+    pub reasoning_content: Option<String>,
+    pub content: Option<String>,
+    /// (name, arguments) of each call.
+    pub tool_calls: Vec<(String, Dict)>,
+}
+
+fn tool_error(error: ToolError) -> Error {
+    match error {
+        ToolError::Type(m) => Error::Type(m),
+        other => Error::Value(other.to_string()),
+    }
+}
+
+/// parse_assistant_response_ids: a generated assistant body, split at its control token IDs.
+pub fn parse_assistant_response_ids(ids: &[u32], tok: &SegmentTokenizer, tools: &[Value]) -> Result<AssistantResponse> {
+    let tags = [THINK_OPEN, THINK_CLOSE, TOOL_CALL_OPEN, TOOL_CALL_CLOSE, IM_END];
+    let mut controls = [0u32; 5];
+    for (slot, tag) in controls.iter_mut().zip(tags) {
+        let encoded = tok.tokenize_segment(tag, true)?;
+        if encoded.len() != 1 {
+            return Err(Error::Value(format!("'{tag}' must encode to one control token ID")));
+        }
+        *slot = encoded[0];
+    }
+    let distinct: std::collections::HashSet<u32> = controls.iter().copied().collect();
+    if distinct.len() != controls.len() {
+        return Err(Error::Value("protocol control token IDs must be distinct".into()));
+    }
+    let [think_open, think_close, call_open, call_close, im_end] = controls;
+    let ids = match ids.iter().position(|&t| t == im_end) {
+        Some(end) => &ids[..end],
+        None => ids,
+    };
+    let decode = |a: usize, b: usize| tok.decode(&ids[a..b]);
+    let close_after = |id: u32, tag: &str, start: usize| {
+        ids[start..]
+            .iter()
+            .position(|&t| t == id)
+            .map(|i| start + i)
+            .ok_or_else(|| Error::Value(format!("incomplete assistant block: missing {tag} control ID")))
+    };
+    let mut reasoning = None;
+    let mut start = 0;
+    if ids.first() == Some(&think_open) {
+        let close = close_after(think_close, THINK_CLOSE, 1)?;
+        reasoning = Some(decode(1, close)?);
+        start = close + 1;
+    } else {
+        // Generated Qwen4 turns start after the prompt's <think> token and can emit </think><tool_call>
+        // directly with no intervening newline.
+        let before_call = ids.iter().position(|&t| t == call_open).unwrap_or(ids.len());
+        if let Some(close) = ids[..before_call].iter().position(|&t| t == think_close) {
+            reasoning = Some(decode(0, close)?);
+            start = close + 1;
+        }
+    }
+    let next_open = |from: usize| ids[from..].iter().position(|&t| t == call_open).map_or(ids.len(), |i| from + i);
+    let first = next_open(start);
+    let prefix = decode(start, first)?;
+    let mut result = AssistantResponse {
+        reasoning_content: reasoning,
+        content: (!prefix.is_empty()).then_some(prefix),
+        tool_calls: Vec::new(),
+    };
+    let mut pos = first;
+    while pos < ids.len() {
+        let close = close_after(call_close, TOOL_CALL_CLOSE, pos + 1)?;
+        let text = format!("{TOOL_CALL_OPEN}{}{TOOL_CALL_CLOSE}", decode(pos + 1, close)?);
+        let Some(caps) = TOOLCALL_FULL.captures(&text) else {
+            return Err(Error::Value("invalid tool-call function/parameter markup".into()));
+        };
+        let (raw_name, raw_body) = capture_pair(&caps, "name", "body");
+        let name = pystr::strip(raw_name).to_string();
+        let (schemas, root) = tool_properties(&name, tools);
+        let arguments = parse_parameters(raw_body, schemas, root).map_err(tool_error)?;
+        result.tool_calls.push((name, arguments));
+        pos = next_open(close + 1);
+    }
+    Ok(result)
+}
+
+/// One call of the detector: its index, name and arguments as json.dumps(ensure_ascii=False) writes them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCallItem {
+    pub tool_index: usize,
+    pub name: String,
+    pub parameters: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StreamingParseResult {
+    pub normal_text: String,
+    pub calls: Vec<ToolCallItem>,
+}
+
+/// _partial_open_suffix.
+fn partial_open_suffix(text: &str) -> usize {
+    super::held_suffix(text, &[TOOL_CALL_OPEN])
+}
+
+/// Qwen4ToolParser: the standalone batch and streaming Qwen4 XML tool parser (qwen4_detector.py without SGLang).
+#[derive(Clone, Debug, Default)]
+pub struct Qwen4ToolParser {
+    buffer: String,
+    normal_pos: usize,
+    /// The index of the last call sent (-1: none).
+    pub current_tool_id: i64,
+    pub prev_tool_call_arr: Vec<(String, Dict)>,
+    pub streamed_args_for_tool: Vec<String>,
+}
+
+impl Qwen4ToolParser {
+    pub fn new() -> Self {
+        Qwen4ToolParser { current_tool_id: -1, ..Default::default() }
+    }
+
+    pub fn has_tool_call(text: &str) -> bool {
+        text.contains(TOOL_CALL_OPEN)
+    }
+
+    pub fn detect_and_parse(text: &str, tools: &[Value]) -> ToolResult<StreamingParseResult> {
+        let Some(open) = text.find(TOOL_CALL_OPEN) else {
+            return Ok(StreamingParseResult { normal_text: text.to_string(), calls: Vec::new() });
+        };
+        let calls = detector_calls(&text[open..], tools, true)?
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, arguments))| ToolCallItem {
+                tool_index: index,
+                name,
+                parameters: pyjson::dumps(&Value::Dict(arguments)),
+            })
+            .collect();
+        Ok(StreamingParseResult { normal_text: text[..open].to_string(), calls })
+    }
+
+    fn emit_normal(&mut self, limit: Option<usize>) -> String {
+        let limit = limit.unwrap_or_else(|| self.buffer.len() - partial_open_suffix(&self.buffer));
+        if limit <= self.normal_pos {
+            return String::new();
+        }
+        let text = self.buffer[self.normal_pos..limit].to_string();
+        self.normal_pos = limit;
+        text
+    }
+
+    pub fn parse_streaming_increment(&mut self, new_text: &str, tools: &[Value]) -> ToolResult<StreamingParseResult> {
+        self.buffer.push_str(new_text);
+        self.read(tools, false)
+    }
+
+    fn read(&mut self, tools: &[Value], finished: bool) -> ToolResult<StreamingParseResult> {
+        let Some(open) = self.buffer.find(TOOL_CALL_OPEN) else {
+            return Ok(StreamingParseResult { normal_text: self.emit_normal(None), calls: Vec::new() });
+        };
+        let normal_text = self.emit_normal(Some(open));
+        let mut calls = Vec::new();
+        let parsed = detector_calls(&self.buffer[open..], tools, finished)?;
+        let skip = usize::try_from(self.current_tool_id + 1).expect("at least -1");
+        for (name, arguments) in parsed.into_iter().skip(skip) {
+            self.current_tool_id += 1;
+            let parameters = pyjson::dumps(&Value::Dict(arguments.clone()));
+            self.streamed_args_for_tool.push(parameters.clone());
+            self.prev_tool_call_arr.push((name.clone(), arguments));
+            let tool_index = usize::try_from(self.current_tool_id).expect("non-negative");
+            calls.push(ToolCallItem { tool_index, name, parameters });
+        }
+        Ok(StreamingParseResult { normal_text, calls })
+    }
+
+    pub fn finish(&mut self, tools: &[Value]) -> ToolResult<StreamingParseResult> {
+        let mut result = self.read(tools, true)?;
+        if !self.buffer.contains(TOOL_CALL_OPEN) {
+            result.normal_text.push_str(&self.buffer[self.normal_pos..]);
+            self.normal_pos = self.buffer.len();
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::thinking::{ThinkSplitter, END as THINK_END};
+    use crate::tools::output::{Flavor, ToolOutput, ToolRequest};
+    use crate::tokenizer::SegmentTokenizer;
+
+    fn sample_tools() -> Vec<Value> {
+        pyjson::loads(
+            r#"[
+              {"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer"}},"required":["path"]}}},
+              {"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}
+            ]"#,
+        )
+        .unwrap()
+        .as_list()
+        .unwrap()
+        .to_vec()
+    }
+
+    #[test]
+    fn qwen4_parser_handles_think_close_immediately_followed_by_tool_call() {
+        let tools = sample_tools();
+        // No newline between </think> and <tool_call>, and both newline-framed and compact XML forms.
+        let standard = "plan</think><tool_call>\n<function=read>\n<parameter=path>\nsrc/main.rs\n</parameter>\n<parameter=line>\n42\n</parameter>\n</function>\n</tool_call>";
+        let compact = "plan</think><tool_call><function=read><parameter=path>src/main.rs</parameter><parameter=line>42</parameter></function></tool_call>";
+        let parallel = "plan</think><tool_call><function=ping></function></tool_call><tool_call>\n<function=read>\n<parameter=path>\na.rs\n</parameter>\n</function>\n</tool_call>";
+
+        for input in [standard, compact] {
+            let parsed = Qwen4ToolParser::detect_and_parse(input, &tools).unwrap();
+            assert_eq!(parsed.normal_text, "plan</think>");
+            assert_eq!(parsed.calls.len(), 1, "input={input}");
+            assert_eq!(parsed.calls[0].name, "read");
+            let args = pyjson::loads(&parsed.calls[0].parameters).unwrap();
+            assert_eq!(args.get("path").and_then(Value::as_str), Some("src/main.rs"));
+            assert!(matches!(args.get("line"), Some(Value::Int(42))));
+        }
+
+        // Streaming across the </think><tool_call> boundary with character-level chunks.
+        let mut split = ThinkSplitter::new(true, THINK_END, None);
+        let req = ToolRequest {
+            tools: tools.clone(),
+            tool_choice: Value::str("auto"),
+            parallel_tool_calls: true,
+            constraint: false,
+        };
+        let mut out = ToolOutput::new(Flavor::Qwen4, req, true, false).unwrap();
+        for ch in parallel.chars() {
+            let mut s = String::new();
+            s.push(ch);
+            let (_, answer) = split.feed(&s, None);
+            if !answer.is_empty() {
+                let shown = out.feed(&answer).unwrap();
+                assert!(shown.is_empty(), "unexpected visible content: {shown:?}");
+            }
+        }
+        let (msg, _, reason) = out.finish("stop").unwrap();
+        assert_eq!(reason, "tool_calls");
+        assert_eq!(split.reasoning, "plan");
+        assert!(msg.get("content").unwrap().is_null());
+        let calls = msg.get("tool_calls").unwrap().as_list().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].get("function").unwrap().get("name").and_then(Value::as_str), Some("ping"));
+        assert_eq!(calls[1].get("function").unwrap().get("name").and_then(Value::as_str), Some("read"));
+    }
+
+    #[test]
+    fn parse_assistant_response_ids_handles_generated_think_close_to_tool_call_without_newline() {
+        let dir = std::env::temp_dir().join(format!("crucible-q4-parse-ids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut vocab = Dict::new();
+        for (i, tok) in [
+            "plan", "src/a.rs", "<function=read>", "<parameter=path>", "</parameter>", "</function>", "\n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            vocab.insert((*tok).to_string(), Value::Int(i as i64));
+        }
+        let added = [
+            ("<|endoftext|>", 248044),
+            ("<|im_start|>", 248045),
+            ("<|im_end|>", 248046),
+            ("<tool_call>", 248058),
+            ("</tool_call>", 248059),
+            ("<think>", 248068),
+            ("</think>", 248069),
+        ];
+        for (t, id) in added {
+            vocab.insert(t.to_string(), Value::Int(id));
+        }
+        let added_json: Vec<String> = added
+            .iter()
+            .map(|(t, id)| {
+                format!(r#"{{"id":{id},"content":"{t}","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}}"#)
+            })
+            .collect();
+        let tok_json = format!(
+            r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{}],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":{{"type":"Fuse"}},"model":{{"type":"WordLevel","vocab":{},"unk_token":"plan"}}}}"#,
+            added_json.join(","),
+            pyjson::dumps(&Value::Dict(vocab))
+        );
+        std::fs::write(dir.join("tokenizer.json"), tok_json).unwrap();
+        let tok = SegmentTokenizer::load(&dir, true).unwrap();
+        let tools = sample_tools();
+
+        // Generated Qwen4 body: prompt already contained <think>, so output is reasoning + </think><tool_call> (no newline).
+        let ids_standard = vec![0, 248069, 248058, 6, 2, 6, 3, 6, 1, 6, 4, 6, 5, 6, 248059, 248046];
+        let parsed = parse_assistant_response_ids(&ids_standard, &tok, &tools).unwrap();
+        assert_eq!(parsed.reasoning_content.as_deref(), Some("plan"));
+        assert_eq!(parsed.content, None);
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].0, "read");
+        assert_eq!(parsed.tool_calls[0].1.get("path").and_then(Value::as_str), Some("src/a.rs"));
+
+        // Compact XML directly after </think> with no newlines at all.
+        let ids_compact = vec![0, 248069, 248058, 2, 3, 1, 4, 5, 248059, 248046];
+        let parsed_compact = parse_assistant_response_ids(&ids_compact, &tok, &tools).unwrap();
+        assert_eq!(parsed_compact.reasoning_content.as_deref(), Some("plan"));
+        assert_eq!(parsed_compact.content, None);
+        assert_eq!(parsed_compact.tool_calls.len(), 1);
+        assert_eq!(parsed_compact.tool_calls[0].0, "read");
+        assert_eq!(parsed_compact.tool_calls[0].1.get("path").and_then(Value::as_str), Some("src/a.rs"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn newline_framed_parameter_preserves_inline_closing_tags() {
+        let tools = sample_tools();
+        let payload = concat!(
+            "<tool_call>\n",
+            "<function=read>\n",
+            "<parameter=path>\n",
+            "const CLOSE = \"</parameter></function></tool_call>\";\n",
+            "</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
+        );
+        let out = Qwen4ToolParser::detect_and_parse(payload, &tools).unwrap();
+        assert_eq!(out.calls.len(), 1);
+        assert_eq!(out.calls[0].name, "read");
+        assert!(
+            out.calls[0].parameters.contains("</parameter></function></tool_call>"),
+            "inline closing tags must not truncate standard newline-framed parameters: {}",
+            out.calls[0].parameters
+        );
+    }
+}

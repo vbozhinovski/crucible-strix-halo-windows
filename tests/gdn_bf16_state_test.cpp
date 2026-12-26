@@ -5,6 +5,7 @@
 //   3. 64-step GDN recurrent decode precision: 100% FP32 arithmetic with BF16 state load/store vs FP32 reference,
 //      confirming small, non-divergent max abs and relative L2 error on outputs and state.
 //   4. Switch semantics for CRUCIBLE_GDN_STATE_BF16 (including CRUCIBLE_EXACT=1 override and invalid input).
+#include "../engine/gfx1151/limits.h"
 #include "../engine/layers/gdn_state_bf16.h"
 
 #include <array>
@@ -282,7 +283,8 @@ void TestInPlace48HeadRoundTripInvariant() {
 void TestSwitchSemantics() {
   unsetenv("CRUCIBLE_EXACT");
   unsetenv("CRUCIBLE_GDN_STATE_BF16");
-  assert(!GdnStateBf16On());
+  assert(GdnStateBf16On());
+  assert(!GdnStateBf16On(/*use_pgdn=*/true));
 
   setenv("CRUCIBLE_GDN_STATE_BF16", "0", 1);
   assert(!GdnStateBf16On());
@@ -413,6 +415,26 @@ void TestSerialChunkVerifyReplayBitwiseInvariance() {
   assert(s_vr == s_serial);
 }
 
+// Q4-01: EnsureGdnFp32 and MaterializeGdn must unpack BF16-tagged snapshots even when gdn_state_bf16_ is false.
+void TestGdnStateTransitionPredicates() {
+  for (bool gdn_state_bf16 : {false, true}) {
+    for (bool gdn_bf16 : {false, true}) {
+      for (bool gdn_bf16_unknown : {false, true}) {
+        const bool want_unpack = gdn_bf16 || gdn_bf16_unknown;
+        assert(NeedGdnUnpackToFp32(gdn_bf16, gdn_bf16_unknown) == want_unpack);
+        assert(NeedGdnMaterializeFp32Unpack(gdn_state_bf16, gdn_bf16, gdn_bf16_unknown) ==
+               (!gdn_state_bf16 && want_unpack));
+        assert(NeedGdnPackToBf16(gdn_state_bf16, gdn_bf16, gdn_bf16_unknown) ==
+               (gdn_state_bf16 && (!gdn_bf16 || gdn_bf16_unknown)));
+      }
+    }
+  }
+  // Exact regression case: FP32 mode (gdn_state_bf16=false) after restoring a snapshot (gdn_bf16_unknown=true).
+  assert(NeedGdnUnpackToFp32(false, true));
+  assert(NeedGdnMaterializeFp32Unpack(false, false, true));
+  assert(!NeedGdnPackToBf16(false, false, true));
+}
+
 }  // namespace
 
 int main() {
@@ -422,6 +444,7 @@ int main() {
   Test64StepRecurrencePrecision();
   TestSwitchSemantics();
   TestSerialChunkVerifyReplayBitwiseInvariance();
+  TestGdnStateTransitionPredicates();
   std::cout << "gdn_bf16_state_test: ok\n";
   return 0;
 }

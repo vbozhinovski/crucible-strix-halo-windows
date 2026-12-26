@@ -6,6 +6,8 @@ HIPCC ?= $(ROCM_PATH)/bin/hipcc
 GPU_ARCH ?= gfx1151
 PYTHON ?= python3
 CXXFLAGS ?= -O2 -g
+# Only cache C++ compilations. The assembler reads the grammar helper through .incbin.
+CPU_CXX = $(if $(CPU_CXX_LAUNCHER),$(CPU_CXX_LAUNCHER) )$(CXX)
 HIPFLAGS ?= -O3
 CPPFLAGS ?=
 LDFLAGS ?=
@@ -26,13 +28,54 @@ CPU_SOURCES := $(filter-out tests/gen_cli_cpu_test.cpp tests/gen_jobs_cpu_test.c
 CPU_BINARIES := $(addprefix build/,$(basename $(CPU_SOURCES)))
 CPU_TESTS := $(filter-out build/tests/draft_vocab_test build/tests/gen_cli_cpu_test build/tests/gen_jobs_cpu_test,$(patsubst %.cpp,build/%,$(wildcard tests/*_test.cpp)))
 CPU_TESTS += build/bench/static_layout build/bench/test_migration_wait
+# Host tests in model folders (CMake names: nemochonk_<unit>_test, glm5next_unified_kv_test). Without this line CI
+# never ran them, and nemochonk_session_test failed on main unnoticed after #169. CMake keeps the other NemoChonk host
+# tests: serve and plugin need extra sources or the host plugin, and ops, linear, gdp and dsa have a .hip file of the
+# same name, which the build/%: %.hip rule would pick.
+NEMO_CONSTRAINT_TESTS := $(addprefix build/tests/nemochonk/test_,session ablation router_bias dflash2)
+NEMO_PLAIN_CPU_TESTS := $(addprefix build/tests/nemochonk/test_,loader routed_grouped_moe kld_long trunk prompt_pass workspace_layout)
+NEMO_CPU_TESTS := $(NEMO_CONSTRAINT_TESTS) $(NEMO_PLAIN_CPU_TESTS)
+MODEL_CPU_TESTS := $(NEMO_CPU_TESTS) build/tests/nemochonk/kernel_huffman_test build/tests/glm5next/test_glm5next_unified_kv build/tests/muse_glimmer/test_muse_glimmer_cpu build/tests/runtime/pass_wait_test
+CPU_BINARIES += $(MODEL_CPU_TESTS)
+CPU_TESTS += $(MODEL_CPU_TESTS)
 # Header dependencies come from the -MMD files (DEPFILES, included at the end), per program. Do not list all
 # headers as prerequisites: one header edit would rebuild every program (34 min to 3 h).
 DEPFILES := $(addsuffix .d,$(HIP_BINARIES) $(PINNED_HC_BINARIES) $(CPU_BINARIES))
 
-.PHONY: FORCE update rollback qwen4-engine isa-check split-groups split-facts all engine binaries benchmarks cpu-tests gpu-tests test test-fast release-engine test-server test-service test-cpu test-reference test-gpu help print-constraint-build print-constraint-run print-cpp-non-constraint-build print-cpp-non-constraint-run
+.PHONY: FORCE update rollback qwen4-engine crucible isa-check split-groups split-facts all engine binaries benchmarks cpu-tests gpu-tests test test-fast release-engine test-rust test-service test-cpu test-reference test-gpu help print-constraint-build print-constraint-run print-cpp-non-constraint-build print-cpp-non-constraint-run
 all: engine
 engine: build/engine/crucible
+CRUCIBLE_STATIC_CODECS ?= 0
+crucible: build/crucible
+.PHONY: pd-prefill
+pd-prefill: build/pd-prefill
+build/pd-prefill: FORCE
+	@mkdir -p $(@D)
+	CRUCIBLE_STATIC_CODECS=$(CRUCIBLE_STATIC_CODECS) cargo build --manifest-path rust/Cargo.toml --locked --release -p crucible-server --bin pd-prefill
+	cp "$${CARGO_TARGET_DIR:-rust/target}/release/pd-prefill" $@
+build/crucible: FORCE
+	@mkdir -p $(@D)
+	$(if $(CRUCIBLE_GIT_SHA),CRUCIBLE_GIT_SHA=$(CRUCIBLE_GIT_SHA) )CRUCIBLE_STATIC_CODECS=$(CRUCIBLE_STATIC_CODECS) cargo build --manifest-path rust/Cargo.toml --locked --release -p crucible-server --bin crucible
+	cp "$${CARGO_TARGET_DIR:-rust/target}/release/crucible" $@
+
+# Per-family dynamic engine plugins for local source builds (all eight release plugins).
+PLUGIN_FAMILIES := qwen4 flashnext glm5next inkling2 deepseekv41 nemochonk muse_glimmer hy4flash
+CMAKE ?= cmake
+CMAKE_GENERATOR ?= $(if $(shell command -v ninja 2>/dev/null),Ninja,Unix Makefiles)
+PLUGIN_JOBS ?= $(or $(patsubst -j%,%,$(filter -j%,$(MAKEFLAGS))),1)
+
+define PLUGIN_RULE
+build/lib/libcrucible_$(1).so: FORCE
+	@mkdir -p build/lib
+	env -u MAKEFLAGS -u MFLAGS $$(CMAKE) -S . -B build/cmake-$(1) -G "$$(CMAKE_GENERATOR)" \
+	  -DROCM_PATH="$$(ROCM_PATH)" -DGPU_ARCH="$$(GPU_ARCH)" \
+	  -DQWEN4_MODEL_TARGET=$(if $(filter qwen4,$(1)),ON,OFF)
+	env -u MAKEFLAGS -u MFLAGS $$(CMAKE) --build build/cmake-$(1) -j $$(PLUGIN_JOBS) \
+	  --target $(if $(filter qwen4 flashnext,$(1)),crucible_plugin,crucible_plugin_$(1))
+	cp -f "build/cmake-$(1)/lib/libcrucible_$(1).so" "$$@.tmp"
+	mv -f "$$@.tmp" "$$@"
+endef
+$(foreach f,$(PLUGIN_FAMILIES),$(eval $(call PLUGIN_RULE,$(f))))
 binaries: $(HIP_BINARIES) $(CPU_BINARIES)
 benchmarks: $(filter build/bench/%,$(HIP_BINARIES) $(CPU_BINARIES))
 cpu-tests: $(filter build/tests/%,$(CPU_BINARIES)) $(CPU_TESTS)
@@ -96,22 +139,22 @@ XGR_PATCHED := $(XGR_DIR)/cpp/json_schema_converter.cc
 XGR_PATCH_json_schema_converter := third_party/patches/xgrammar/0001-bounded-string-control-characters.patch
 $(patsubst %.cc,build/%.o,$(filter-out $(XGR_PATCHED),$(XGR_SOURCES))): build/%.o: %.cc Makefile
 	@mkdir -p $(@D)
-	$(CXX) -std=c++17 -O2 -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+	$(CPU_CXX) -std=c++17 -O2 -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
 build/patched/$(XGR_DIR)/cpp/json_schema_converter.cc: $(XGR_DIR)/cpp/json_schema_converter.cc $(XGR_PATCH_json_schema_converter) tools/vendor_patch.py
 	python3 -I tools/vendor_patch.py $< $(XGR_PATCH_json_schema_converter) $@ --path $<
 build/$(XGR_DIR)/cpp/json_schema_converter.o: build/patched/$(XGR_DIR)/cpp/json_schema_converter.cc Makefile
 	@mkdir -p $(@D)
-	$(CXX) -std=c++17 -O2 -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) -iquote $(XGR_DIR)/cpp -fmacro-prefix-map=build/patched/= $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+	$(CPU_CXX) -std=c++17 -O2 -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) -iquote $(XGR_DIR)/cpp -fmacro-prefix-map=build/patched/= $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
 # -isystem: the codec reads the mask cache of a compiled grammar (third_party/xgrammar/cpp/compiled_grammar_impl.h).
 build/engine/runtime/constraint_xgr.o: engine/runtime/constraint_xgr.cc Makefile
 	@mkdir -p $(@D)
-	$(CXX) -std=c++20 -O2 -g -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) -isystem $(XGR_DIR)/cpp $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+	$(CPU_CXX) -std=c++20 -O2 -g -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) -isystem $(XGR_DIR)/cpp $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
 $(CONSTRAINT_HELPER): engine/runtime/constraint_helper_main.cc $(CONSTRAINT_CORE) Makefile
 	@mkdir -p $(@D)
 	$(CXX) -std=c++20 -O2 -s $(PREFIX_MAP_FLAGS) -MMD -MP -MF $@.d $< $(CONSTRAINT_CORE) -pthread -o $@
 build/engine/runtime/constraint_helper_image.o: engine/runtime/constraint_helper_image.cc Makefile
 	@mkdir -p $(@D)
-	$(CXX) -std=c++20 -O2 -fPIC $(PREFIX_MAP_FLAGS) -MMD -MP -MF $@.d -c $< -o $@
+	$(CPU_CXX) -std=c++20 -O2 -fPIC $(PREFIX_MAP_FLAGS) -MMD -MP -MF $@.d -c $< -o $@
 build/engine/runtime/constraint_helper_image_data.o: engine/runtime/constraint_helper_image.S $(CONSTRAINT_HELPER) Makefile
 	@mkdir -p $(@D)
 	$(CXX) -c -DGRAMMAR_HELPER_PATH='"$(CONSTRAINT_HELPER)"' $< -o $@
@@ -123,6 +166,8 @@ $(CONSTRAINT_SETTINGS): FORCE
 	@$(PYTHON) -I tools/release_engine.py lib-settings --out $@ --cxx='$(call shq,$(CXX))' --xgr-defines='$(call shq,$(XGR_DEFINES))' --xgr-includes='$(call shq,$(XGR_INCLUDES))'
 $(CONSTRAINT_OBJECTS) $(CONSTRAINT_HELPER): $(CONSTRAINT_SETTINGS)
 CONSTRAINT_TESTS := build/tests/constraint_test build/tests/constraint_property_test build/tests/constraint_session_test build/tests/constraint_guard_test build/tests/constraint_hostile_test build/tests/constraint_fuzz_runner build/tests/constraint_text_check build/tests/phase_sampling_test
+# Only the NemoChonk tests that include nemochonk_backend.h link the grammar library; the other four run in the sharded cpp matrix.
+CONSTRAINT_TESTS += $(NEMO_CONSTRAINT_TESTS)
 # The guard test compares the helper's grammars with an in-process compile, so it includes the library headers.
 build/tests/constraint_guard_test build/tests/constraint_fuzz_runner: CPPFLAGS += $(XGR_DEFINES) $(XGR_INCLUDES)
 $(CONSTRAINT_TESTS): $(CONSTRAINT_LIB)
@@ -130,7 +175,7 @@ ADDON_LIB := build/engine/runtime/libcrucible_addon.a
 ADDON_LDLIBS := -Wl,-L$(dir $(ADDON_LIB)),-lcrucible_addon
 build/engine/runtime/addon_pipeline.o: engine/runtime/addon_pipeline.cc engine/runtime/addon_pipeline.h Makefile
 	@mkdir -p $(@D)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) $(PREFIX_MAP_FLAGS) -std=c++20 -fPIC -UNDEBUG -MMD -MP -MF $@.d -c $< -o $@
+	$(CPU_CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) $(PREFIX_MAP_FLAGS) -std=c++20 -fPIC -UNDEBUG -MMD -MP -MF $@.d -c $< -o $@
 $(ADDON_LIB): build/engine/runtime/addon_pipeline.o
 	@mkdir -p $(@D)
 	rm -f $@ && ar rcs $@ $^
@@ -140,6 +185,14 @@ $(filter build/tests/%,$(CPU_BINARIES)): LDLIBS += $(ADDON_LIB)
 $(HIP_BINARIES) build/engine/crucible.mono build/engine/crucible-qwen4: $(ADDON_LIB)
 $(HIP_BINARIES) build/engine/crucible.mono build/engine/crucible-qwen4: LDLIBS += $(ADDON_LDLIBS)
 endif
+# The engine C ABI (engine/ffi/crucible_c_api.h, Pillar 2) on the CPU fake backend: the C layer, the fake engine and
+# the serve-line relay, as plain objects for its unit tests. The Rust crate rust/crucible-ffi builds the same files itself.
+FFI_FAKE_OBJECTS := build/engine/ffi/crucible_c_api.o build/engine/ffi/fake_backend.o build/engine/ffi/serve_relay.o
+DEPFILES += $(FFI_FAKE_OBJECTS:.o=.d)
+build/tests/crucible_c_api_test build/tests/crucible_serve_line_test: $(FFI_FAKE_OBJECTS)
+build/tests/crucible_c_api_test build/tests/crucible_serve_line_test: LDLIBS += $(FFI_FAKE_OBJECTS)
+# The serve-line test relays to tests/fake_batch_engine.py by its absolute path (the test can run from any folder).
+build/tests/crucible_serve_line_test.o: CPPFLAGS += -DCRUCIBLE_REPO_ROOT='"$(abspath .)"'
 # A host-linker option, not the archive path or a plain -l: hipcc compiles every input file after its -x hip as
 # device source, and it unbundles a -l archive for the device link (tools/devsplit.py does not run that step).
 CONSTRAINT_LDLIBS := -Wl,-L$(dir $(CONSTRAINT_LIB)),-lcrucible_constraint
@@ -162,7 +215,7 @@ ENGINE_FLAGS = $(CPPFLAGS) $(HIPFLAGS) $(PREFIX_MAP_FLAGS) -std=c++20 --offload-
 # so the helper removes the old output first and fails when the compiler leaves none.
 HIPCC_CHECKED = bash tools/hipcc_checked.sh $@
 ENGINE_HIPCC = $(HIPCC_CHECKED) $(HIPCC) $(ENGINE_FLAGS)
-# The engine recipe also writes build/engine/crucible.build-info (commit, clean tree, hash of the binary); release-engine reads it.
+# The engine recipe also writes build/engine/crucible.build-info (commit, clean tree, hash of the binary).
 ENGINE_STAMP = $(PYTHON) -I tools/release_engine.py stamp
 # The end of the stamp also records the compiler, its version, the compile settings, ROCM_PATH and the settings of the constraint
 # library (CXX, its path and version, XGR_DEFINES, XGR_INCLUDES: the values of CONSTRAINT_SETTINGS); it reads the hipcc environment
@@ -231,15 +284,19 @@ build/%: %.hip Makefile
 	$(HIPCC_CHECKED) $(HIPCC) $(CPPFLAGS) $(HIPFLAGS) -std=c++20 --offload-arch=$(GPU_ARCH) --rocm-path=$(ROCM_PATH) -I$(ROCM_PATH)/include -MMD -MP -MF $@.d $< $(LDFLAGS) $(LDLIBS) -o $@
 
 build/tests/qwen4_dflash2_test.o: CPPFLAGS += -DCRUCIBLE_REPO_ROOT='"$(abspath .)"'
+# test_kld_long has both a .cc CPU test and a .hip GPU binary; override the %.hip rule for the CPU test.
+build/tests/nemochonk/test_kld_long: build/tests/nemochonk/test_kld_long.o
+	@mkdir -p $(@D)
+	$(CXX) $(SANITIZERS) $< $(LDFLAGS) $(LDLIBS) -o $@
 
 .SECONDARY: $(addsuffix .o,$(CPU_BINARIES))
 build/%.o: %.cpp Makefile
 	@mkdir -p $(@D)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) -std=c++20 -UNDEBUG -MMD -MP -MF $(patsubst %.o,%.d,$@) -c $< -o $@
+	$(CPU_CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) -std=c++20 -UNDEBUG -MMD -MP -MF $(patsubst %.o,%.d,$@) -c $< -o $@
 
 build/%.o: %.cc Makefile
 	@mkdir -p $(@D)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) -std=c++20 -UNDEBUG -MMD -MP -MF $(patsubst %.o,%.d,$@) -c $< -o $@
+	$(CPU_CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) -std=c++20 -UNDEBUG -MMD -MP -MF $(patsubst %.o,%.d,$@) -c $< -o $@
 
 build/%: build/%.o
 	@mkdir -p $(@D)
@@ -265,35 +322,48 @@ update:
 rollback:
 	@env -u MAKEFLAGS -u MFLAGS bash tools/update.sh --rollback
 
-# make release-engine: build the engine for the release tag in VERSION and write the three release files to dist/.
-# Run it on a commit that carries the tag vVERSION, with a clean tree. RELEASE_LIBDIRS names folders that hold the
-# libraries ROCm needs when ROCM_PATH does not (for example fmt). The release refuses an engine whose build-info (written by
-# the engine recipe) shows another commit, a dirty tree or another hash: delete build/engine/crucible and run it again. Upload the files of dist/ to the release of the tag.
+# Package only the unified server and the portable plugins. RELEASE_LIBDIRS adds library search paths.
 RELEASE_TAG = v$(shell cat VERSION)
-release-engine: engine
+release-engine:
 	@test -z "$$(git status --porcelain --untracked-files=no)" || { echo 'release-engine: the tree has local changes. Commit them first.' >&2; exit 1; }
 	@test "$$(git rev-parse '$(RELEASE_TAG)^{commit}' 2>/dev/null)" = "$$(git rev-parse HEAD)" || { echo 'release-engine: HEAD is not the commit of tag $(RELEASE_TAG). Tag the release commit first.' >&2; exit 1; }
-	$(PYTHON) tools/release_engine.py release --binary build/engine/crucible --rocm-path $(ROCM_PATH) $(foreach d,$(RELEASE_LIBDIRS),--libdir $(d)) --tag $(RELEASE_TAG) --commit "$$(git rev-parse HEAD)" --out dist/release-$(RELEASE_TAG)
+	@mkdir -p build/lib
+	$(ENGINE_STAMP) begin --server build/crucible
+	bash tools/build_release_server.sh --out build/crucible
+	$(ENGINE_STAMP) end --server build/crucible
+	for f in $(PLUGIN_FAMILIES); do $(ENGINE_STAMP) begin --plugin "build/lib/libcrucible_$$f.so" || exit 1; done
+	GPU_ARCH=gfx1151 bash tools/build_release_plugins.sh --out build/lib --crucible-bin build/crucible
+	for f in $(PLUGIN_FAMILIES); do $(ENGINE_STAMP) end --plugin "build/lib/libcrucible_$$f.so" || exit 1; done
+	$(PYTHON) tools/release_engine.py release --server-binary build/crucible \
+	  $(foreach f,$(PLUGIN_FAMILIES),--$(f)-plugin build/lib/libcrucible_$(f).so) \
+	  --rocm-path $(ROCM_PATH) $(foreach d,$(RELEASE_LIBDIRS),--libdir $(d)) --tag $(RELEASE_TAG) --commit "$$(git rev-parse HEAD)" --out dist/release-$(RELEASE_TAG)
 
 test: test-cpu
 
 # The edit loop: the C++ unit tests (incremental build, run in parallel) and the tests/ Python suite on 8 workers.
-# server/tests (make test-server) is the slow part; run it when server/ changes. make test-cpu runs everything.
+# Run `make test-rust` when rust/ changes; `make test-cpu` runs everything.
 TEST_JOBS ?= 8
-# The server tests that are cheap (under a second) and check a documented line: part of test-fast. The rest is make test-server.
-SERVER_FAST_TESTS = server/tests/test_docker_hosts.py
+# xdist already runs tests in parallel. Avoid one full OpenBLAS pool per worker.
+OPENBLAS_NUM_THREADS ?= 1
 # The public CI's shellcheck (ubuntu-24.04 apt 0.9.0) flags notes that newer versions do not. When the pinned release binary
 # is installed (koalaman v0.9.0 linux.x86_64, tarball sha256 700324c6...), tests/test_install_sh.py must run it, not skip.
 SHELLCHECK_CI ?= $(wildcard $(HOME)/.local/share/shellcheck-0.9.0/shellcheck)
-test-fast:
+test-fast: build/crucible
 	$(MAKE) -j$(TEST_JOBS) cpu-tests
+	$(MAKE) run-fast
+
+# A build scheduler can release its compile lock before this step.
+.PHONY: run-fast
+run-fast:
+	@test -x build/crucible || { echo 'Build the CLI before run-fast.' >&2; exit 1; }
 	tools/run_cpu_tests.sh $(TEST_JOBS) $(CPU_TESTS)
 	build/tests/draft_vocab_test tests/data/draft/blocks65536.txt
-	CRUCIBLE_SHELLCHECK_CI="$(SHELLCHECK_CI)" CXX="$(CXX)" $(PYTHON) -m pytest -q -rs -p no:cacheprovider -n $(TEST_JOBS) tests $(SERVER_FAST_TESTS)
+	OPENBLAS_NUM_THREADS="$(OPENBLAS_NUM_THREADS)" CRUCIBLE_SHELLCHECK_CI="$(SHELLCHECK_CI)" CXX="$(CXX)" $(PYTHON) -m pytest -q -rs -p no:cacheprovider -n $(TEST_JOBS) --dist=worksteal tests
 
 
-test-server:
-	$(PYTHON) -m pytest -q -p no:cacheprovider -n $(TEST_JOBS) server/tests
+test-rust:
+	cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+	bash rust/test_sanitized.sh
 
 # The service tests need a systemd user manager (systemd-run --user), so a sandboxed build worker skips them: run this target on a
 # normal user session. tests/service holds the fault tests F1 to F12 (CRUCIBLE_SERVICE_TESTS=1 turns them on). The last line is the
@@ -303,20 +373,21 @@ test-service:
 	$(if $(wildcard tests/service),CRUCIBLE_SERVICE_TESTS=1 $(PYTHON) -m pytest -q -p no:cacheprovider tests/service)
 	$(PYTHON) tools/service_faulttest.py --fake
 
-test-cpu: cpu-tests
+test-cpu: cpu-tests build/crucible
 	@set -eu; for test in $(CPU_TESTS); do echo "TEST $$test"; "$$test"; done
 	build/tests/draft_vocab_test tests/data/draft/blocks65536.txt
-	CXX="$(CXX)" $(PYTHON) -m pytest -q -p no:cacheprovider -n $(TEST_JOBS) tests
-	$(PYTHON) -m pytest -q -n $(TEST_JOBS) server/tests
-	$(PYTHON) -m pytest -q -p no:cacheprovider tools/tests/test_isa_diff.py
+	OPENBLAS_NUM_THREADS="$(OPENBLAS_NUM_THREADS)" CXX="$(CXX)" $(PYTHON) -m pytest -q -p no:cacheprovider -n $(TEST_JOBS) --dist=worksteal tests
+	bash rust/test_sanitized.sh
+	$(PYTHON) -m pytest -q -p no:cacheprovider tools/tests
+	$(PYTHON) -m pytest -q -p no:cacheprovider tools/bf16
 	# Own run: the ngram16 tools import their sibling modules (common, codec) by plain name.
 	$(PYTHON) -m pytest -q -p no:cacheprovider tools/ngram16
 	$(PYTHON) -m unittest discover -s bench/suite -p 'test_*.py'
-	$(PYTHON) -m pytest -q ref/test_exl3_ref.py ref/test_prefill.py ref/test_vision_ref.py
+	$(PYTHON) -m pytest -q -p no:cacheprovider ref --ignore=ref/test_quality_formats.py --ignore=ref/test_vision_hf.py
 
 # PyTorch CPU is an optional dependency. No fp64 model oracle runs here.
 test-reference:
-	$(PYTHON) -m pytest -q ref/test_quality_formats.py ref/test_vision_hf.py
+	$(PYTHON) -m pytest -q -p no:cacheprovider ref/test_quality_formats.py ref/test_vision_hf.py
 
 # The gate tool owns GPU scheduling, fresh artifacts, and the CPU oracle lock.
 test-gpu: engine
@@ -324,6 +395,6 @@ test-gpu: engine
 	$(PYTHON) tools/gates.py $(GATE_ARGS)
 
 help:
-	@printf '%s\n' 'make: build the engine' 'make update: move to the newest release (CKPT=<model folder> adds the GPU self-test); make rollback: undo it' 'make binaries: build standard C++ and HIP binaries' 'make release-engine: build the engine for the release tag and write the release files to dist/' 'make test-fast: C++ unit tests and tests/ on 8 workers (the edit loop)' 'make test-server: server/tests on 8 workers' 'make test-service: systemd fault tests and the dry run of the night driver (needs a user session)' 'make test-cpu: run all offline CPU tests' 'make test-reference: run optional PyTorch CPU codec tests' 'make test-gpu GATE_ARGS="...": run shared manual gates' 'See docs/BUILD.md for dependencies and options.'
+	@printf '%s\n' 'make: build the engine' 'make crucible: build the unified zero-Python Rust crucible binary at build/crucible' 'make pd-prefill: build the experimental remote prefill producer at build/pd-prefill' 'make update: move to the newest release (CKPT=<model folder> adds the GPU self-test); make rollback: undo it' 'make binaries: build standard C++ and HIP binaries' 'make release-engine: package the server and eight plugins in dist/' 'make test-fast: C++ unit tests and tests/ on 8 workers (the edit loop)' 'make test-rust: Rust clippy and ASan/UBSan test suite' 'make test-service: systemd fault tests and the dry run of the night driver (needs a user session)' 'make test-cpu: run all offline CPU tests' 'make test-reference: run optional PyTorch CPU codec tests' 'make test-gpu GATE_ARGS="...": run shared manual gates' 'See docs/BUILD.md for dependencies and options.'
 
 -include $(DEPFILES) build/engine/crucible.mono.d build/engine/crucible-qwen4.d

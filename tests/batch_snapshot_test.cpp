@@ -1,98 +1,5 @@
-#include "../engine/model/flashnext/geometry.h"
-#include "../engine/model/flashnext/fixed_state.h"
-#include "../engine/runtime/retained_prefix.h"
-#include "../engine/runtime/bounds.h"
-#include "../engine/layers/cache_storage.h"
-#include <algorithm>
-#include <array>
-#include <cassert>
-#include <cstring>
-#include <cstdlib>
-#include <cstdint>
-#include <map>
-#include <memory>
-#include <stdexcept>
-#include <vector>
-using namespace crucible;
-using __half = uint16_t;
-constexpr int kPend = 258;
-constexpr size_t QsaPoolFloats(int n) { return size_t((n + 127) / 128) * 4096; }
-struct DeviceSpan { const void* pointer; size_t bytes; };
-constexpr int hipMemcpyDeviceToHost = 0, hipMemcpyHostToDevice = 1;
-std::map<uintptr_t, size_t> pinned;
-bool fail_pinned_allocation = false;
-int snapshot_fences = 0;
-int hipStreamSynchronize(int stream) { assert(stream == 0); ++snapshot_fences; return 0; }
-bool IsPinned(const void* p, size_t n) {
-  const auto address = uintptr_t(p);
-  for (const auto& [base, bytes] : pinned)
-    if (address >= base && address - base <= bytes && n <= bytes - (address - base)) return true;
-  return false;
-}
-template<class T> int hipHostMalloc(T** out, size_t n) {
-  if (fail_pinned_allocation) return 1;
-  *out = static_cast<T*>(std::malloc(n));
-  if (!*out) return 1;
-  pinned[uintptr_t(*out)] = n;
-  return 0;
-}
-int hipHostFree(void* p) { assert(pinned.erase(uintptr_t(p)) == 1); std::free(p); return 0; }
-inline int hipMemcpy(void* out, const void* in, size_t n, int direction) {
-  assert(IsPinned(direction == hipMemcpyDeviceToHost ? out : in, n));
-  std::memcpy(out, in, n); return 0;
-}
-#define HIP_OK(expr) assert((expr) == 0)
-struct QsaCache { __half* k; __half* v; float* ik_raw; float* ik_pool; int raw_slots = 0; };
-struct SequenceState {
-  const int capacity, mtp_capacity;
-  bool compact_state = false;
-  std::vector<int> hist;
-  RetainedPrefix retained;
-  std::map<int, float*> gstate, ghist, gpend;
-  bool gdn_lazy = false;  // as engine/runtime/sequence_state.h
-  std::map<int, QsaCache> qc;
-  // As engine/runtime/sequence_state.h: the one list of the fixed-size buffers.
-  std::vector<DeviceSpan> FixedSpans() const {
-    std::vector<DeviceSpan> spans;
-    crucible::VisitFixedState(*this, sizeof(float) * 48 * kMaxRows * kPend,
-                              [&](const void* pointer, size_t bytes) { spans.push_back({pointer, bytes}); });
-    return spans;
-  }
-  float* ple_ring;
-  std::vector<float> g, h, p, ple, raw, pool, trunk_raw, trunk_pool;
-  std::vector<__half> k, v, trunk_k, trunk_v;
-  explicit SequenceState(int cap, int mtp_rows = 0) : capacity(cap), mtp_capacity(mtp_rows ? mtp_rows : cap), g(kGdnStateBytes / sizeof(float)), h(16 * 10240),
-      p(48 * kMaxRows * kPend), ple(16 * kWide), raw(cap * 128), pool(QsaPoolFloats(cap)),
-      trunk_raw(cap * 128), trunk_pool(QsaPoolFloats(cap)), k(cap * 512), v(cap * 512),
-      trunk_k(cap * 512), trunk_v(cap * 512) {
-    gstate[0] = g.data(); ghist[0] = h.data(); gpend[0] = p.data(); ple_ring = ple.data();
-    qc[3] = {trunk_k.data(), trunk_v.data(), trunk_raw.data(), trunk_pool.data()};
-    qc[kLayers] = {k.data(), v.data(), raw.data(), pool.data()};
-  }
-  void Reset() {
-    hist.clear(); retained.Reset();
-    std::fill(g.begin(), g.end(), 0); std::fill(h.begin(), h.end(), 0); std::fill(ple.begin(), ple.end(), 0);
-  }
-};
-struct Engine {
-  std::vector<std::unique_ptr<SequenceState>> sequences_;
-  std::vector<float> logits = std::vector<float>(kVocab);
-  float* logits_ = logits.data();
-  bool mtp_fail = false;
-  void EnsureMtpCache(SequenceState& state, int position) {
-    if (mtp_fail || position != 0) throw std::runtime_error("MTP allocation failed");
-    state.raw.resize(size_t(state.compact_state ? 16 : state.capacity) * 128);
-    state.qc[kLayers] = {state.k.data(), state.v.data(), state.raw.data(), state.pool.data(),
-                        state.compact_state ? 16 : 0};
-  }
-};
-#include "../engine/runtime/conversation_snapshot.h"
+#include "batch_snapshot_fixture.h"
 
-template<class F> void Reject(F run) {
-  bool rejected = false;
-  try { run(); } catch (const std::runtime_error&) { rejected = true; }
-  assert(rejected);
-}
 int main() {
   Engine e;
   e.sequences_.push_back(std::make_unique<SequenceState>(4));
@@ -136,7 +43,12 @@ int main() {
   std::fill(a.k.begin(), a.k.end(), 99); std::fill(stk.begin(), stk.end(), 51);
   std::fill(a.trunk_k.begin(), a.trunk_k.end(), 98);
   std::fill(carry.begin(), carry.end(), 52);
+  // A restored prefix must not read overlap or screened logits from the previous pass.
+  e.overlap_logits_.Set(&a, a.hist.size());
+  e.head_screen_ws_.active = true;
+  e.head_screen_plan_ = &a;
   const auto restored = ConversationStateIO::Restore(e, a, *snapshot, stk.data(), carry.data());
+  assert(!e.overlap_logits_.sequence && !e.head_screen_ws_.active && !e.head_screen_plan_);
   assert(restored.mpos == 3 && restored.length == 2 && restored.pending_tokens == r.pending_tokens);
   assert(a.hist == std::vector<int>({1, 2}) && a.g[0] == 11 && a.h[0] == 12 && a.p[0] == 13 && a.ple[0] == 14);
   assert(a.k[3 * 512 - 1] == 19 && a.k[3 * 512] == 99);
@@ -178,18 +90,18 @@ int main() {
   assert(a.g[0] == 61 && a.hist == snapshot->hist && stk[0] == 31 && carry[0] == 32);
   const auto peer_copy = ConversationStateIO::Save(e, b, peer_resume, peer_stk.data(), peer_carry.data());
   assert(peer_copy->bytes == snapshot->bytes && peer_copy->hist == snapshot->hist);
-  const size_t allocations = pinned.size();
+  const size_t allocations = PinnedCount();
   fail_pinned_allocation = true;
   bool allocation_failed = false;
   try { ConversationStateIO::Save(e, a, r, stk.data(), carry.data()); }
   catch (const std::bad_alloc&) { allocation_failed = true; }
   fail_pinned_allocation = false;
-  assert(allocation_failed && pinned.size() == allocations && a.g[0] == 61);
+  assert(allocation_failed && PinnedCount() == allocations && a.g[0] == 61);
   try {
     PinnedAllocator<float>{}.allocate(std::numeric_limits<size_t>::max());
     assert(false);
   } catch (const std::bad_array_new_length&) {}
-  assert(pinned.size() == allocations);
+  assert(PinnedCount() == allocations);
   SequenceState foreign(4);
   Reject([&] { ConversationStateIO::Save(e, foreign, r, stk.data(), carry.data()); });
   Reject([&] { ConversationStateIO::Save(e, a, r, nullptr, carry.data()); });
@@ -290,6 +202,75 @@ int main() {
     bool lost = false;
     try { lazy->bytes.Copy(); } catch (const SnapshotLost&) { lost = true; }
     assert(lost);
+    e.sequences_.pop_back();
+  }
+  // Regression M3: ConversationStateIO::Restore and SharedSpans must refuse qsa_pool_bf16 mismatch.
+  {
+    e.sequences_.push_back(std::make_unique<SequenceState>(256));
+    e.sequences_.push_back(std::make_unique<SequenceState>(256));
+    SequenceState& bf16_s = *e.sequences_[e.sequences_.size() - 2];
+    SequenceState& fp32_s = *e.sequences_.back();
+    bf16_s.qsa_pool_bf16 = true;
+    bf16_s.qc[3].pool_bf16 = true;
+    bf16_s.qc[kLayers].pool_bf16 = true;
+    bf16_s.hist.assign(128, 11);
+    fp32_s.qsa_pool_bf16 = false;
+    fp32_s.hist.assign(128, 11);
+    fp32_s.g[0] = 99.f;
+    std::vector<float> mstk((kMaxRows + 1) * kWide, 1), mcarry(kWide, 2);
+    ConversationResume mr{128, 0, 0, 5, false, {}, {}};
+    const auto bf16_snap = ConversationStateIO::Save(e, bf16_s, mr, mstk.data(), mcarry.data());
+    assert(bf16_snap->qsa_pool_bf16 == true);
+    Reject([&] { ConversationStateIO::Restore(e, fp32_s, *bf16_snap, mstk.data(), mcarry.data()); });
+    assert(fp32_s.g[0] == 99.f);  // untouched after refusal
+    // SharedSpans must return empty when base snapshot pool precision differs from live state.
+    assert(ConversationStateIO::SharedSpans(fp32_s, 128, {bf16_snap, 128}).empty());
+    assert(!ConversationStateIO::SharedSpans(bf16_s, 128, {bf16_snap, 128}).empty());
+    e.sequences_.pop_back();
+    e.sequences_.pop_back();
+  }
+  // Regression: ConversationStateIO::Restore and SharedSpans must handle kvl = 1 and refuse kv_layout mismatch.
+  {
+    e.sequences_.push_back(std::make_unique<SequenceState>(256));
+    e.sequences_.push_back(std::make_unique<SequenceState>(256));
+    SequenceState& q8_s = *e.sequences_[e.sequences_.size() - 2];
+    SequenceState& fp16_s = *e.sequences_.back();
+    q8_s.qsa_kv_layout = kQsaKvLayoutQ8;
+    q8_s.qc[3].kv_layout = kQsaKvLayoutQ8;
+    q8_s.qc[kLayers].kv_layout = kQsaKvLayoutQ8;
+    q8_s.hist.assign(128, 17);
+    fp16_s.qsa_kv_layout = kQsaKvLayoutFp16;
+    fp16_s.hist.assign(128, 17);
+    fp16_s.g[0] = 77.f;
+    std::vector<float> mstk((kMaxRows + 1) * kWide, 1), mcarry(kWide, 2);
+    ConversationResume mr{128, 0, 0, 5, false, {}, {}};
+    const auto q8_snap = ConversationStateIO::Save(e, q8_s, mr, mstk.data(), mcarry.data());
+    assert(q8_snap->kv_layout == kQsaKvLayoutQ8);
+    const auto fp16_snap = ConversationStateIO::Save(e, fp16_s, mr, mstk.data(), mcarry.data());
+    assert(fp16_snap->kv_layout == kQsaKvLayoutFp16);
+    assert(q8_snap->bytes.size() < fp16_snap->bytes.size());
+    Reject([&] { ConversationStateIO::Restore(e, fp16_s, *q8_snap, mstk.data(), mcarry.data()); });
+    assert(fp16_s.g[0] == 77.f);
+    Reject([&] { ConversationStateIO::Restore(e, q8_s, *fp16_snap, mstk.data(), mcarry.data()); });
+    assert(ConversationStateIO::SharedSpans(fp16_s, 128, {q8_snap, 128}).empty());
+    assert(!ConversationStateIO::SharedSpans(q8_s, 128, {q8_snap, 128}).empty());
+    // Also verify hybrid Q8 K / Q4_1 V (kvl = 5) snapshot sizing and strict rejection against FP16 & Q8.
+    e.sequences_.push_back(std::make_unique<SequenceState>(256));
+    SequenceState& q84_s = *e.sequences_.back();
+    q84_s.qsa_kv_layout = kQsaKvLayoutQ8Q4_1;
+    q84_s.qc[3].kv_layout = kQsaKvLayoutQ8Q4_1;
+    q84_s.qc[kLayers].kv_layout = kQsaKvLayoutQ8Q4_1;
+    q84_s.hist.assign(128, 17);
+    const auto q84_snap = ConversationStateIO::Save(e, q84_s, mr, mstk.data(), mcarry.data());
+    assert(q84_snap->kv_layout == kQsaKvLayoutQ8Q4_1);
+    assert(q84_snap->bytes.size() < q8_snap->bytes.size());
+    Reject([&] { ConversationStateIO::Restore(e, fp16_s, *q84_snap, mstk.data(), mcarry.data()); });
+    Reject([&] { ConversationStateIO::Restore(e, q8_s, *q84_snap, mstk.data(), mcarry.data()); });
+    Reject([&] { ConversationStateIO::Restore(e, q84_s, *q8_snap, mstk.data(), mcarry.data()); });
+    assert(ConversationStateIO::SharedSpans(q8_s, 128, {q84_snap, 128}).empty());
+    assert(!ConversationStateIO::SharedSpans(q84_s, 128, {q84_snap, 128}).empty());
+    e.sequences_.pop_back();
+    e.sequences_.pop_back();
     e.sequences_.pop_back();
   }
 }

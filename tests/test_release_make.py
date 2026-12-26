@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from bundle_fakes import FAMILIES
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "tools/release_make.sh"
 
@@ -47,7 +49,7 @@ class ReleaseMakeTest(unittest.TestCase):
         self.installer(0)
         r = self.run_it()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.calls(), ["make "])
+        self.assertEqual(self.calls(), ["make engine crucible"])
 
     def test_release_install_fetches_the_release_engine_and_skips_make(self):
         self.mark_release()
@@ -61,7 +63,7 @@ class ReleaseMakeTest(unittest.TestCase):
         self.installer(5)
         r = self.run_it()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.calls()[-1], "make ")
+        self.assertEqual(self.calls()[-1], "make engine crucible")
         self.assertIn("builds the engine from source", r.stdout + r.stderr)
 
     def test_make_failure_is_passed_on(self):
@@ -73,21 +75,42 @@ class ReleaseMakeTest(unittest.TestCase):
     def test_no_installer_in_the_checkout_runs_make(self):
         self.mark_release()
         r = self.run_it()
-        self.assertEqual((r.returncode, self.calls()), (0, ["make "]))
+        self.assertEqual((r.returncode, self.calls()), (0, ["make engine crucible"]))
 
 
 class MakeTargetTest(unittest.TestCase):
     def dry(self, *args):
         return subprocess.run(["make", "-n", "release-engine", *args], cwd=ROOT, capture_output=True, text=True)
 
-    def test_target_builds_the_engine_then_writes_the_release_files(self):
+    def test_target_packages_only_the_server_and_plugins(self):
         r = self.dry("ROCM_PATH=/opt/rocm-x")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("tools/release_engine.py release", r.stdout)
-        self.assertIn("--binary build/engine/crucible", r.stdout)
+        self.assertIn("bash tools/build_release_server.sh --out build/crucible", r.stdout)
+        self.assertIn("GPU_ARCH=gfx1151 bash tools/build_release_plugins.sh", r.stdout)
+        self.assertIn("--server-binary build/crucible", r.stdout)
+        for family in FAMILIES:
+            self.assertIn(f"--{family}-plugin build/lib/libcrucible_{family}.so", r.stdout)
         self.assertIn("--rocm-path /opt/rocm-x", r.stdout)
         self.assertIn("--tag v" + (ROOT / "VERSION").read_text().strip(), r.stdout)
         self.assertIn("--out dist/", r.stdout)
+
+    def test_release_engine_checks_clean_tree_and_tag_before_building_and_locks_cargo(self):
+        r = self.dry()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout
+        clean_pos = out.index("git status --porcelain")
+        tag_pos = out.index("git rev-parse")
+        server_pos = out.index("tools/build_release_server.sh")
+        plugin_pos = out.index("tools/build_release_plugins.sh")
+        self.assertLess(clean_pos, server_pos, "clean-tree check must precede server build")
+        self.assertLess(tag_pos, server_pos, "tag check must precede server build")
+        self.assertLess(server_pos, plugin_pos, "server build must precede plugin build")
+        self.assertNotIn("cargo build", out, "release-engine must build crucible in container via build_release_server.sh")
+        self.assertIn("stamp begin --server build/crucible", out)
+        self.assertIn("stamp end --server build/crucible", out)
+        local = subprocess.run(["make", "-n", "crucible"], cwd=ROOT, capture_output=True, text=True, check=True)
+        self.assertIn("--locked", local.stdout)
 
     def test_target_is_in_help_and_phony(self):
         text = (ROOT / "Makefile").read_text()

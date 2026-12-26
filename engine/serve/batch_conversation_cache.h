@@ -1,5 +1,6 @@
 // One device worker owns this LRU. Retention classes never weaken consumer compatibility.
 #pragma once
+#include "../gfx1151/limits.h"
 #include "../runtime/conversation_cache.h"
 #include "../runtime/conversation_admission.h"
 #include "../runtime/conversation_resume.h"
@@ -13,6 +14,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -123,6 +125,8 @@ class BatchConversationCache {
   struct MemoryLease {
     const std::shared_ptr<SnapshotMemoryLedger> ledger;
     const size_t bytes;
+    // PD readers alias this lease, not the snapshot's other owners (such as a slot save).
+    mutable std::shared_ptr<const Snapshot> pd_base;
     MemoryLease(std::shared_ptr<SnapshotMemoryLedger> ledger, size_t bytes) : ledger(std::move(ledger)), bytes(bytes) {
       if (this->ledger) this->ledger->Update(SnapshotMemoryAction::Allocate, bytes);
     }
@@ -152,7 +156,7 @@ class BatchConversationCache {
   // its branch (a hit, a slot resume, a trusted tail, or a save that extends a used state). One-time requests (a Pi
   // compaction summary: one long prompt that never continues) then cannot push out live sessions. Speed only.
   explicit BatchConversationCache(size_t budget = 0, std::shared_ptr<SnapshotMemoryLedger> ledger = {},
-                                  size_t live = kMaxRows, uint64_t host_reserve = kDefaultHostReserve,
+                                  size_t live = kMaxStreams, uint64_t host_reserve = kDefaultHostReserve,
                                   bool probation = true, double idle_seconds = kDefaultIdleSeconds)
       : ledger_(std::move(ledger)), cache_(budget), live_(std::max<size_t>(live, 1)), host_reserve_(host_reserve),
         probation_(probation), idle_seconds_(idle_seconds) {
@@ -188,17 +192,59 @@ class BatchConversationCache {
   }
   void SetDirectMargin(uint64_t margin) { direct_margin_ = margin; }
   std::shared_ptr<const Entry> Find(std::span<const int> ids, const ConversationPolicy& policy,
-                                   size_t boundary, size_t warmup_start, int rows) {
+                                   size_t boundary, size_t warmup_start, int rows, bool require_mtp_carry = false) {
+    std::lock_guard lock(index_mutex_);
     const size_t stable = boundary ? boundary : ids.size();
     return Confirm(cache_.FindEntry(ids, policy, std::min(stable, warmup_start), [&](const Entry& entry) {
-      return BatchCacheConsumerCompatible(entry.snapshot->resume, ids.size(), boundary, warmup_start, rows);
+      return (!require_mtp_carry || entry.snapshot->resume.have_carry) &&
+             BatchCacheConsumerCompatible(entry.snapshot->resume, ids.size(), boundary, warmup_start, rows);
     }));
   }
   // Session replay (G15): the longest generated tail this prompt repeats, leaving at least one row to predict.
   std::shared_ptr<const Entry> FindTail(std::span<const int> ids, const ConversationPolicy& policy) {
     if (ids.size() < 2) return {};
+    std::lock_guard lock(index_mutex_);
     return Confirm(cache_.FindEntry(ids, policy, ids.size() - 1,
                                     [](const Entry& entry) { return !entry.snapshot->resume.prompt_only; }));
+  }
+  // Longest entry (prompt frontier or generated tail) accepted by `accept`, updating LRU and probation marks.
+  template<class Accept>
+  std::shared_ptr<const Entry> FindMatching(std::span<const int> ids, const ConversationPolicy& policy,
+                                            size_t max_length, Accept accept) {
+    if (ids.empty() || max_length == 0) return {};
+    std::lock_guard lock(index_mutex_);
+    return Confirm(cache_.FindEntry(ids, policy, std::min(ids.size(), max_length), accept));
+  }
+  // Read-only, thread-safe lookup of the cached snapshot with the longest common token prefix
+  // (at least `min_tokens`) for `policy`. Retains an immutable `shared_ptr<const Snapshot>` before
+  // releasing `index_mutex_` so callers can hash or read its blocks without holding the lock.
+  std::shared_ptr<const Snapshot> FindLongestPrefix(std::span<const int> ids,
+                                                    const ConversationPolicy& policy,
+                                                    size_t min_tokens) const {
+    if (!min_tokens || ids.size() < min_tokens) return {};
+    std::lock_guard lock(index_mutex_);
+    const Entry* best = nullptr;
+    size_t best_common = 0;
+    cache_.ForEach(policy, [&](std::span<const int> key, const Entry& entry) {
+      if (!entry.snapshot) return;
+      const auto& hist = entry.snapshot->hist;
+      if (hist.size() < min_tokens || hist.size() != key.size()) return;
+      const size_t limit = std::min(hist.size(), ids.size());
+      if (limit <= best_common) return;
+      if (!std::equal(hist.begin(), hist.begin() + min_tokens, ids.begin())) return;
+      const size_t common = size_t(
+          std::mismatch(hist.begin() + min_tokens, hist.begin() + limit, ids.begin() + min_tokens).first -
+          hist.begin());
+      if (common > best_common) {
+        best_common = common;
+        best = &entry;
+      }
+    });
+    if (!best) return {};
+    // The cache holds one reference. Each reader adds one, with a stable owner for the block hash cache.
+    const auto& lease = best->memory;
+    lease->pd_base = best->snapshot;
+    return {lease, lease->pd_base.get()};
   }
   // What Find and FindTail would restore, without a change to the cache (in-slot checkpoints compare against it).
   size_t PeekFind(std::span<const int> ids, const ConversationPolicy& policy, size_t boundary, size_t warmup_start,
@@ -263,13 +309,15 @@ class BatchConversationCache {
     Try(hist.size());
     if (policy.spec != 0 || policy.mtp_prefix != 0 || policy.prefill_rows < 1 || hist.empty()) return Refuse("policy");
     if (!bytes || bytes > cache_.Budget()) return Refuse("budget");
+    if (HasSharedKey(hist, policy)) return Refuse("present");
     const uint64_t parent = Parent(hist, policy);  // before eviction can remove it
     const uint64_t lineage = LineageFor(hist, policy);  // the miss ledger, also before eviction
     const bool proven = ExtendsProven(hist, policy);  // also before eviction
     auto replaced = trusted ? Supersede(hist, policy, [](const Entry& entry) {
       return entry.retention == CacheRetention::Session;
     }) : Supersession{};
-    if (!Admit(bytes, available, resident, !trusted, share, &replaced.fallback))
+    if (!Admit(bytes, available, CacheRetention::Session, resident, !trusted, share, &replaced.fallback, true, hist,
+               &policy))
       return Unmark(replaced.marked, refusal_);
     try {
       auto lease = std::make_shared<MemoryLease>(ledger_, bytes);
@@ -283,8 +331,7 @@ class BatchConversationCache {
         throw std::runtime_error("session replay needs a generated tail with target state or full MTP rows");
       auto entry = std::make_shared<Entry>(Entry{std::move(lease), std::move(snapshot), CacheRetention::Session, guarded,
                                                  ++serials_, parent, prompt_tokens, lineage});
-      return Saved(cache_.Insert(hist, policy, bytes, std::move(entry), false, &replaced.fallback),
-                   trusted, trusted || proven);
+      return Insert(hist, policy, bytes, std::move(entry), replaced, trusted, trusted || proven);
     } catch (const std::bad_alloc&) {
       return Unmark(replaced.marked, "memory");
     }
@@ -302,8 +349,9 @@ class BatchConversationCache {
         !frontier.position || frontier.position > ids.size() || frontier.position % size_t(policy.prefill_rows))
       return Refuse("policy");
     if (!bytes || bytes > cache_.Budget()) return Refuse("budget");
+    if (frontier.retention == CacheRetention::Session && HasSharedKey(ids.first(frontier.position), policy))
+      return Refuse("present");
     // Older Session frontiers that this one extends leave first.
-    // Shared frontiers stay in plain LRU: other sessions can still restore them.
     // A tail is never superseded by a prompt frontier: replay makes it the most valuable entry (G15).
     // A speculative frontier (past the boundary) is a speculative tail: a retry of this prompt, or a next turn that
     // drops the reasoning, cannot use it. It marks nothing until a hit confirms it.
@@ -314,7 +362,8 @@ class BatchConversationCache {
     // Admit counts older superseded points first and defers the deepest when host memory allows.
     const bool proven = proven_before || ExtendsProven(ids.first(frontier.position), policy);
     const uint64_t lineage = LineageFor(ids.first(frontier.position), policy);  // the miss ledger, before eviction
-    if (!Admit(bytes, available, false, frontier.speculative, share, &replaced.fallback))
+    if (!Admit(bytes, available, frontier.retention, false, frontier.speculative, share, &replaced.fallback, true,
+               ids.first(frontier.position), &policy))
       return Unmark(replaced.marked, refusal_);
     try {
       auto lease = std::make_shared<MemoryLease>(ledger_, bytes);
@@ -329,8 +378,7 @@ class BatchConversationCache {
       auto entry = std::make_shared<Entry>(Entry{std::move(lease), std::move(snapshot), frontier.retention, false,
                                                  ++serials_, 0, frontier.position, lineage});
       // A prompt frontier holds client tokens, so it is a confirmed resume point; a speculative one is not yet.
-      return Saved(cache_.Insert(ids.first(frontier.position), policy, bytes, std::move(entry), false,
-                                 &replaced.fallback), !frontier.speculative, proven);
+      return Insert(ids.first(frontier.position), policy, bytes, std::move(entry), replaced, !frontier.speculative, proven);
     } catch (const std::bad_alloc&) {
       return Unmark(replaced.marked, "memory");
     }
@@ -407,7 +455,7 @@ class BatchConversationCache {
   }
   size_t Bytes() const { return cache_.Bytes(); }
   size_t Budget() const { return cache_.Budget(); }
-  // An earlier change: a disk read for a waiting turn uses host memory inside this budget. `outside` gives the bytes of
+  // Staged disk reads count against subsequent saves, including temporary restores. `outside` gives the bytes of
   // the reads (StateDisk::StagedBytes); every save then makes room for them. MakeRoom evicts for a new read of `bytes`
   // as for the save of a client prompt's state (Admit: victims go to the spill hook); false with LastRefusal
   // "protected" or "host" when it cannot. A live resume point (kKept) leaves only when `read_ahead(key)` allows it (the
@@ -426,11 +474,25 @@ class BatchConversationCache {
   // `keep_free`: the host memory that the eviction keeps free when it is more than the host reserve (the read's last
   // guard, kStageKeepFree), so the entries that leave are the ones that the guard needs.
   bool MakeRoom(size_t bytes, uint64_t available, ReadAhead read_ahead = {}, ReadAheadEvicted evicted = {},
-                uint64_t keep_free = 0) {
-    if (!bytes || bytes > cache_.Budget()) {
+                uint64_t keep_free = 0, CacheRetention incoming = CacheRetention::Session) {
+    if (!bytes) {
       refusal_ = "budget";
       return false;
     }
+    // Slot checkpoints and shared prefixes can leave less than one disk state of room, and an
+    // already-admitted oversized staged read can hold staged > room. Lookup consumes staged
+    // snapshots without inserting them into RAM, so bypass the budget cap only when this read
+    // or an already-staged oversized read exceeds room (never for two normal reads summing past
+    // room, and never due to writer-queue bytes), while still enforcing HostReserve / keep_free.
+    size_t shared_bytes = 0;
+    if (incoming == CacheRetention::Session) {
+      cache_.ForEach([&](const Item& item) {
+        if (item.snapshot->retention == CacheRetention::Shared) shared_bytes += item.bytes;
+      });
+    }
+    const size_t room = cache_.Budget() > shared_bytes ? cache_.Budget() - shared_bytes : 0;
+    const size_t staged = staged_ ? staged_() : 0;
+    const bool check_budget = bytes <= room && staged <= room;
     read_ahead_ = std::move(read_ahead);
     read_ahead_evicted_ = std::move(evicted);
     keep_free_ = keep_free;
@@ -439,7 +501,7 @@ class BatchConversationCache {
       BatchConversationCache& cache;
       ~Reset() { cache.read_ahead_ = {}, cache.read_ahead_evicted_ = {}, cache.keep_free_ = 0, cache.reading_ = false; }
     } reset{*this};
-    if (!Admit(bytes, available)) return false;
+    if (!Admit(bytes, available, incoming, false, false, {}, nullptr, check_budget)) return false;
     if (!read_ahead_kept_) return true;
     refusal_ = "spill";
     return false;
@@ -450,10 +512,10 @@ class BatchConversationCache {
   // that its own restore may use (every entry whose key starts the prompt key `prompt`) never leave for those saves.
   // Test 217: the handover copy of another session's point evicted the cold session's 49,152-token entry. Empty: off.
   void Hold(std::span<const int> prompt) { held_.assign(prompt.begin(), prompt.end()); }
-  // The word of the latest refusal, whatever the caller: "policy", "budget" or "memory" from a save's checks before
-  // Admit, "host", "protected" or "resident" from Admit, "spill" from MakeRoom. Each site writes both `refusal_` and
-  // `last_.refused`, so the latest event wins (L10, review 2: a refused save shadowed a later read's word, and the
-  // stage path then named the wrong reason).
+  // The word of the latest refusal, whatever the caller: "policy", "budget", "memory" or "present" from a save's
+  // checks before Admit, "host", "protected" or "resident" from Admit, "spill" from MakeRoom. Each site writes both
+  // `refusal_` and `last_.refused`, so the latest event wins (L10, review 2: a refused save shadowed a later read's
+  // word, and the stage path then named the wrong reason).
   const char* LastRefusal() const { return refusal_; }
   // A save of this state was refused after eviction (`LastRefusal` names why: host, protected or resident): a later
   // turn of the same conversation that finds nothing then names "not_saved" as its miss cause. A
@@ -609,7 +671,7 @@ class BatchConversationCache {
   static constexpr uint64_t kIdleRounds = 16;
   // A resume point that no request used for this long (wall clock) is idle too (a review: with probation, the
   // session clock stops while only one-time requests run, so an abandoned session could stay protected for ever).
-  static constexpr double kDefaultIdleSeconds = 1800;
+  static constexpr double kDefaultIdleSeconds = 0;
   BatchCacheStatus Status() const { return {cache_.Entries(), cache_.Bytes(), cache_.Evictions(), attempts_, last_, {}, {}}; }
   // Test only: how many entries the current plan protects (L1: 0 outside Admit) and how many the last plan did
   // Both change neither an entry nor an order.
@@ -892,6 +954,15 @@ class BatchConversationCache {
     return proven;
   }
   bool Refuse(const char* reason) { last_.refused = reason; refusal_ = reason; return false; }
+  // Insert replaces exact keys even when no eviction is necessary. A session must not
+  // turn a shared prompt into a private frontier or a generated tail at the same key.
+  bool HasSharedKey(std::span<const int> key, const ConversationPolicy& policy) const {
+    bool found = false;
+    cache_.ForEachState(policy, [&](const Item& item) {
+      if (item.snapshot->retention == CacheRetention::Shared && std::ranges::equal(item.ids, key)) found = true;
+    });
+    return found;
+  }
   // Identify the deepest point to keep while its successor is captured.
   template<class Accept>
   Supersession Supersede(std::span<const int> ids, const ConversationPolicy& policy, Accept accept) {
@@ -920,8 +991,19 @@ class BatchConversationCache {
              std::ranges::equal(held.second.hist, item.ids);
     });
   }
+  static bool PdLeased(const Item& item) { return item.snapshot->memory.use_count() > 1; }
+  // Insert can remove an exact match or a deferred victim. A PD reader can take either while create() runs.
   // `proven`: the request itself continued its branch (a trusted tail). A save that extends a proven state is proven.
-  bool Saved(bool saved, bool confirmed, bool proven) {
+  bool Insert(std::span<const int> key, const ConversationPolicy& policy, size_t bytes,
+              std::shared_ptr<const Entry> entry, const Supersession& replaced, bool confirmed, bool proven) {
+    std::lock_guard lock(index_mutex_);
+    bool leased = false;
+    cache_.ForEachState(policy, [&](const Item& item) {
+      if (PdLeased(item) && ((replaced.fallback.tier >= 0 && replaced.fallback.entry == &item) ||
+                             std::ranges::equal(item.ids, key))) leased = true;
+    });
+    if (leased) return Unmark(replaced.marked, "protected");
+    const bool saved = cache_.Insert(key, policy, bytes, std::move(entry), false, &replaced.fallback);
     // An eviction outside Admit gets no room. None happens today: Insert evicts only tiers 0 and 1, which never spill.
     HandVictims(0);
     if (!saved) return Refuse("budget");
@@ -1023,7 +1105,7 @@ class BatchConversationCache {
     std::map<const Item*, bool> live;
     std::set<const Item*> idle, stale;
     for (size_t i = 0; i < heads.size(); ++i) {
-      if (now - heads[i]->active_at > idle_seconds_) stale.insert(heads[i]);
+      if (idle_seconds_ > 0 && now - heads[i]->active_at > idle_seconds_) stale.insert(heads[i]);
       if (clock_ - heads[i]->active > kIdleRounds * live_ || stale.contains(heads[i])) idle.insert(heads[i]);
       live[heads[i]] = i < protect && !idle.contains(heads[i]);
     }
@@ -1067,7 +1149,7 @@ class BatchConversationCache {
         // A session with a resume point has the cache's own clocks; a state on probation has none yet, so the idle
         // time (wall clock) bounds its protection.
         const Item* head = owner.at(item) ? owner.at(item) : headset.contains(item) ? item : nullptr;
-        if (head ? idle.contains(head) || stale.contains(head) : now - item->active_at > idle_seconds_) continue;
+        if (head ? idle.contains(head) || stale.contains(head) : idle_seconds_ > 0 && now - item->active_at > idle_seconds_) continue;
         const bool deepest = std::none_of(items.begin(), items.end(), [&](const Item* other) {
           return other->ids.size() > item->ids.size() && Extends(*other, *item);
         });
@@ -1157,8 +1239,11 @@ class BatchConversationCache {
   // room for is refused as "protected". A copy of a slot's state takes only superseded entries ("resident"). A
   // speculative tail never takes a waiting session's resume point: with more sessions than slots, that state is the
   // next turn of a session that has no slot (tests/slot_copy_soak_test.cpp).
-  bool Admit(size_t bytes, uint64_t available, bool resident = false, bool speculative = false,
-             const SharedSave& share = {}, DeferredEviction* deferred = nullptr) {
+  bool Admit(size_t bytes, uint64_t available, CacheRetention incoming,
+             bool resident = false, bool speculative = false, const SharedSave& share = {},
+             DeferredEviction* deferred = nullptr, bool check_budget = true,
+             std::span<const int> incoming_key = {}, const ConversationPolicy* incoming_policy = nullptr) {
+    std::lock_guard lock(index_mutex_);
     const uint64_t reserve = std::max<uint64_t>(HostReserve(), keep_free_);
     const size_t host_bytes = share.host_bytes && share.host_bytes < bytes ? share.host_bytes : bytes;
     // The eviction hook records what each victim frees with the chunks that this save keeps. The plan's protected set
@@ -1176,7 +1261,9 @@ class BatchConversationCache {
     } reset{*kept_, newest_, shared_floor_};
     const auto freed = [&](const Item& item) { return Freed(item, share.kept); };
     // No eviction needed: skip the plan.
-    if (cache_.ReserveHost(bytes, host_bytes, available, reserve, [](const Item&) { return -1; }, freed)) return true;
+    if (cache_.ReserveHost(bytes, host_bytes, available, reserve, [](const Item&) { return -1; }, freed, nullptr,
+                           check_budget))
+      return true;
     const auto plan = Plan();
     // Review M1: the waiting resume points that the floor does not back (they do not extend it) and that the disk does
     // not keep. They outlast the floor (kWaitingAlone). Each other waiting point outlasts it as before.
@@ -1188,7 +1275,15 @@ class BatchConversationCache {
           alone.insert(item);
     if (cache_.ReserveHost(bytes, host_bytes, available, reserve, [&](const Item& item) {
           const int tier = plan.at(&item);
-          if (Held(item)) return int(kKept);
+          if (Held(item) || PdLeased(item)) return int(kKept);
+          // A Session save never evicts a Shared prefix that its own key extends (first-turn shared
+          // frontier before any peer branch exists), speculative saves never evict Shared prefixes,
+          // and a Session disk read keeps Shared prefixes intact.
+          if (incoming == CacheRetention::Session && item.snapshot->retention == CacheRetention::Shared &&
+              (reading_ || speculative ||
+               (incoming_policy && item.policy == *incoming_policy && item.ids.size() <= incoming_key.size() &&
+                std::equal(item.ids.begin(), item.ids.end(), incoming_key.begin()))))
+            return int(kKept);
           // A speculative save never takes a client prompt's state that waits for its session's next turn, nor the
           // Shared floor (load-miss: the tail of short-1 turn 1 took the system prefix, then left itself).
           if ((resident && tier > kSuperseded) ||
@@ -1200,8 +1295,13 @@ class BatchConversationCache {
           if (newest_.contains(&item)) return int(kNewest);
           if (&item == shared_floor_) return int(kSharedFloor);
           if (alone.contains(&item)) return int(kWaitingAlone);
+          // For a Session save, keep unrelated Shared prefixes behind evictable Session entries (including kNewest),
+          // while still allowing eviction to disk under multi-session pressure.
+          if (incoming == CacheRetention::Session && item.snapshot->retention == CacheRetention::Shared &&
+              tier >= kTrial && tier < kWaiting)
+            return int(kWaiting);
           return tier;
-        }, freed, deferred)) {
+        }, freed, deferred, check_budget)) {
       SpillVictims(available, host_bytes);
       return true;
     }
@@ -1210,7 +1310,9 @@ class BatchConversationCache {
       return false;
     }
     // An empty cache would hold it: only live resume points stand in the way.
-    refusal_ = available + cache_.Bytes() >= reserve + host_bytes ? "protected" : "host";
+    const uint64_t need = host_bytes > UINT64_MAX - reserve ? UINT64_MAX : reserve + host_bytes;
+    const uint64_t have = cache_.Bytes() > UINT64_MAX - available ? UINT64_MAX : available + cache_.Bytes();
+    refusal_ = have >= need ? "protected" : "host";
     return false;
   }
   // The host memory that an eviction frees: the entry less its chunks that another snapshot also uses or that the
@@ -1288,5 +1390,7 @@ class BatchConversationCache {
   const Item* shared_floor_ = nullptr;
   // Whether the disk tier keeps a state (on disk, or an eviction would write it; review M1). Empty: no disk tier.
   std::function<bool(std::span<const int>, const ConversationPolicy&)> disk_keeps_;
+  // Guards `cache_` index mutations against concurrent read-only lookups (e.g. PD receiver base lookup).
+  mutable std::mutex index_mutex_;
 };
 }  // namespace crucible

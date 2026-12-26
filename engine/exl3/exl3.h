@@ -8,12 +8,13 @@
 
 #include "kernels/exl3_gemv.h"
 #include "../gfx1151/common.h"
+#include "../model/flashnext/geometry.h"
 #include "decode_support.h"
 #include "lookahead.h"
 
 namespace crucible {
 
-enum Epilogue { kEpiStore = 0, kEpiResidual = 1 };
+enum Epilogue { kEpiStore = 0, kEpiResidual = 1, kEpiResidualFp16 = 2 };
 
 // One matrix applied to R activation rows. Device-resident so routing kernels
 // can retarget expert jobs (tiles/suh/svh) without a host round trip.
@@ -87,6 +88,20 @@ __device__ __forceinline__ void LinOutBlock(const LinJob& j, int r, int blk, flo
 __device__ __forceinline__ void LinScaleLane(const __half* s, int c, __half out[4]) {
 #pragma unroll
   for (int i = 0; i < 4; ++i) out[i] = s[c + i];
+}
+
+// Retargets a planned LinJob's weight and EXL3 scale pointers from an expert descriptor (m: 0 gate, 1 up, 2 down).
+template <class Expert>
+__device__ __forceinline__ void LinJobSetExpert(LinJob& j, const Expert& ep, int m) {
+  j.tiles = ep.tiles[m];
+  j.suh = ep.suh[m];
+  j.svh = ep.svh[m];
+}
+
+// Output scale pointer (svh) of matrix m of an expert descriptor.
+template <class Expert>
+__device__ __forceinline__ const __half* LinExpertOutScale(const Expert& ep, int m) {
+  return ep.svh[m];
 }
 
 // LinInBlock's arithmetic on 4 fp32 values s that the lane already holds:
@@ -173,7 +188,21 @@ __global__ void __launch_bounds__(256) LinOutKernel(const LinJob* __restrict__ j
   const int w = blockIdx.x * 8 + (threadIdx.x >> 5);
   if (w >= n) return;
   const XfItem it = items[w];
-  LinWriteBlock(jobs[it.job], it.r, it.blk);
+  const LinJob& j = jobs[it.job];
+  if (j.epi == kEpiResidualFp16) {
+    const int lane = threadIdx.x & 31;
+    float v[4];
+    LinOutBlock(j, it.r, it.blk, v);
+    const int c0 = it.blk * 128 + lane * 4;
+    uint16_t* base = reinterpret_cast<uint16_t*>(j.dst) + (size_t)it.r * (j.ldd ? j.ldd : kWide) + c0;
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+      const float g = j.aux[it.r * kStreams + s];
+      Fp16ResidualAdd4(base + s * kHidden, v, g);
+    }
+    return;
+  }
+  LinWriteBlock(j, it.r, it.blk);
 }
 #endif  // MODULAR_SKIP_SHARED_GLOBALS
 
@@ -183,30 +212,32 @@ __global__ void __launch_bounds__(256) LinOutKernel(const LinJob* __restrict__ j
 // Sched: MoeGemvCols' loop (moe_rows.h); the caller guarantees span % kPrefetch == 0.
 // CB: the codebook tag (codebook.h). mul24 lanes own one column and 8 rows of a tile (TilePos), so their dots
 // read 4 dwords of x and their sum adds lanes L and L + 16; kCbMul24Int8 scales the sum by kMul24Step.
-template <int K, int R, int CACHE = 0, bool Front = false, bool Sched = false, int CB = kCbMul1>
+template <int K, int R, int CACHE = 0, bool Front = false, bool Sched = false, int CB = kCbMul1,
+          int FusedWaves = 0, int PF = kPrefetch>
 __device__ __forceinline__ void LinGemvBody(const LinJob& job, const GemvItem& item,
                                             uint32_t* xs, bool in = false) {
   const int lane = threadIdx.x & 31;
   const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
   const LaneWindow<K> win(lane);
   const int q = lane & 3;
-  constexpr int T = 8 * K;
-  constexpr int PF = kPrefetch;
+  constexpr int T = TileDwords(K);
   const int A = job.I >> 4;
   const int span = A / job.S;
   const int a0 = item.s * span;
+  // Interleave the 16-column fragments so ds_read2 can address every
+  // activation row with an immediate offset from one lane pointer.
+  const bool interleave = in && FusedWaves && R > 1;
   if (in) {
     const int blocks = span / 8;
-    for (int i = wave; i < R * blocks; i += 8) {
+    for (int i = wave; i < R * blocks; i += FusedWaves ? FusedWaves : 8) {
       const int r = i / blocks, blk = i % blocks;
       const int c0 = a0 * 16 + blk * 128 + lane * 4;
       const float* src = job.src + (size_t)r * job.lds + c0;
       float v[4];
-#pragma unroll
-      for (int c = 0; c < 4; ++c)
-        v[c] = RoundH(RoundH(src[c]) * __half2float(job.suh[c0 + c]));
-      Wht128(v);
-      __half* dst = reinterpret_cast<__half*>(xs) + r * span * 16 + blk * 128 + lane * 4;
+      LinInLane<false, (FusedWaves != 0)>(src, job.suh + c0, v);
+      const int offset = interleave ? ((blk * 8 + lane / 4) * R + r) * 16 + (lane % 4) * 4
+                                    : r * span * 16 + blk * 128 + lane * 4;
+      __half* dst = reinterpret_cast<__half*>(xs) + offset;
 #pragma unroll
       for (int c = 0; c < 4; ++c) dst[c] = __float2half(v[c] * kHadNorm);
     }
@@ -231,9 +262,10 @@ __device__ __forceinline__ void LinGemvBody(const LinJob& job, const GemvItem& i
       // Front prefetches past the span must not read other chunks.
       const int so = Front ? (tile < span ? ((tile >> 2) * items * 32 + (tile & 3)) * T * 4 : 0x40000000)
                            : tile * T * 4;
-      dst[0] = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so, CACHE);
-      dst[1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, CACHE);
-      dst[2] = __builtin_amdgcn_raw_buffer_load_b32(rs, o2, so, CACHE);
+      constexpr int kEffCache = DecodeStreamCacheHint(CACHE);
+      dst[0] = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so, kEffCache);
+      dst[1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, kEffCache);
+      dst[2] = __builtin_amdgcn_raw_buffer_load_b32(rs, o2, so, kEffCache);
     };
     float acc[R][2];
 #pragma unroll
@@ -255,7 +287,10 @@ __device__ __forceinline__ void LinGemvBody(const LinJob& job, const GemvItem& i
       }
 #pragma unroll
       for (int r = 0; r < R; ++r) {
-        const uint32_t* xr = xs + (r * span + a) * 8;
+        if constexpr (FusedWaves && R > 4) {
+          if (r == 4) __builtin_amdgcn_sched_barrier(0);
+        }
+        const uint32_t* xr = xs + (interleave ? a * R + r : r * span + a) * 8;
         uint32_t xa = xr[q], xb = xr[4 + q];
         __half2 ha = *reinterpret_cast<__half2*>(&xa);
         __half2 hb = *reinterpret_cast<__half2*>(&xb);
@@ -282,6 +317,7 @@ __device__ __forceinline__ void LinGemvBody(const LinJob& job, const GemvItem& i
           load_tile(a + f + PF, ring[f]);
           __builtin_amdgcn_sched_barrier(0);
           dots(a + f, P);
+          if constexpr (FusedWaves && R > 4) __builtin_amdgcn_sched_barrier(0);
         }
       }
     } else {

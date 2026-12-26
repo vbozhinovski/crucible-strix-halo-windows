@@ -52,12 +52,13 @@ std::vector<int> RunPrompt(Engine& eng, std::span<const int> ids, int chunk, boo
     const bool head = replay || (conversation && conversation->continue_tail && i == resume.length);
     int R = ConversationRows(i, ids.size(), head ? std::min(step, kMaxRows) : step, schedule_boundary);
     if constexpr (requires { eng.PrefillLaunchRows(); }) {
-      // Whole grid chunks merge into one bulk launch when no snapshot can fall between them and the launch ends
-      // before the MTP warm-up rows, so the row results and the warm-up pairs stay those of the grid schedule.
+      // Whole grid chunks merge into one bulk launch when no snapshot can fall between them and the launch stops
+      // at PrefillWarmupStop (on Qwen4, a <= step MTP window merges the final chunk and copies only warm_rows <= step).
       const int launch = eng.PrefillLaunchRows();
       if (prefill > 0 && !head && launch > step && !(conversation && conversation->save)) {
         const size_t limit = schedule_boundary > i && schedule_boundary < ids.size() ? schedule_boundary : ids.size();
-        R = PrefillLaunchRows(i, limit, step, launch, mtp_on ? mtp_start : SIZE_MAX);
+        const size_t stop = mtp_on ? PrefillWarmupStop(mtp_prefix, step, mtp_start) : SIZE_MAX;
+        R = PrefillLaunchRows(i, limit, step, launch, stop);
       }
     }
     const bool final = i + R == ids.size();
@@ -86,40 +87,54 @@ std::vector<int> RunPrompt(Engine& eng, std::span<const int> ids, int chunk, boo
     if constexpr (requires { eng.CopyLogits(1, 0); })
       if (save) logits = eng.CopyLogits(1, bulk ? 0 : R - 1);
     if (mtp_on && start_row < R) {
-      const int warm_rows = R - start_row;
-      float* source = eng.H() + size_t(start_row) * kWide;
-      if constexpr (HasGemmPrefill<Engine>)
-        if (bulk) {
-          // A bulk chunk's stacks stay in the engine's padded buffer, not in H().
-          if (warm_rows > prefill) std::abort();  // PromptStacks() holds one grid chunk
-          eng.CopyPrefillStacks(stacks, start_row, warm_rows);
-          source = stacks;
+      auto warm_piece = [&](int piece_off, int piece_rows) {
+        const int piece_start = DraftWarmupRow(i + size_t(piece_off), piece_rows, mtp_start);
+        if (piece_start >= piece_rows) return;
+        const int warm_rows = piece_rows - piece_start;
+        float* source = eng.H() + size_t(piece_off + piece_start) * kWide;
+        if constexpr (HasGemmPrefill<Engine>)
+          if (bulk) {
+            // A bulk chunk's stacks stay in the engine's padded buffer, not in H().
+            // Warming in ascending PrefillGridPieces(R, prefill) keeps warm_rows <= prefill so MtpWarm writing
+            // PrefillH[0..pairs) never overwrites unread rows of later pieces at piece_off + prefill..R.
+            if (warm_rows > prefill) std::abort();  // PromptStacks() holds one grid chunk
+            eng.CopyPrefillStacks(stacks, piece_off + piece_start, warm_rows);
+            source = stacks;
+          }
+        const int pairs = warm_rows - 1 + int(have_carry);
+        // A long warm-up (a large or full MTP window) runs in one bulk pass (mtp_bulk.h); the 8-row loop is skipped.
+        bool warmed = false;
+        if constexpr (requires { eng.MtpWarm(stacks, stacks, ids.data(), 1, 0); })
+          if (bulk && pairs > 0) {
+            warmed = eng.MtpWarm(have_carry ? carry : nullptr, source,
+                                 ids.data() + i + size_t(piece_off + piece_start) + (have_carry ? 0 : 1),
+                                 pairs, mpos);
+            if (warmed) mpos += pairs;
+          }
+        for (int p = 0; p < pairs && !warmed; p += kMaxRows) {
+          const int count = std::min(kMaxRows, pairs - p);
+          const int first = p == 0 && have_carry ? 1 : 0;
+          if (first) copy(stk, carry, kWide);
+          const int source_row = p - int(have_carry) + first;
+          if (count > first)
+            copy(stk + size_t(first) * kWide, source + size_t(source_row) * kWide, size_t(count - first) * kWide);
+          std::vector<int> tokens;
+          for (int j = 0; j < count; ++j)
+            tokens.push_back(ids[i + size_t(piece_off + piece_start) + p + j + (have_carry ? 0 : 1)]);
+          // Consume the old carry before replacing it with the current trunk stack.
+          if (!bulk) copy(carry, source + size_t(warm_rows - 1) * kWide, kWide);
+          mtp(stk, tokens.data(), count, mpos);
+          mpos += count;
         }
-      const int pairs = warm_rows - 1 + int(have_carry);
-      // A long warm-up (a large or full MTP window) runs in one bulk pass (mtp_bulk.h); the 8-row loop is skipped.
-      bool warmed = false;
-      if constexpr (requires { eng.MtpWarm(stacks, stacks, ids.data(), 1, 0); })
-        if (bulk && pairs > 0) {
-          warmed = eng.MtpWarm(have_carry ? carry : nullptr, source, ids.data() + i + start_row + (have_carry ? 0 : 1),
-                               pairs, mpos);
-          if (warmed) mpos += pairs;
-        }
-      for (int p = 0; p < pairs && !warmed; p += kMaxRows) {
-        const int count = std::min(kMaxRows, pairs - p);
-        const int first = p == 0 && have_carry ? 1 : 0;
-        if (first) copy(stk, carry, kWide);
-        const int source_row = p - int(have_carry) + first;
-        if (count > first)
-          copy(stk + size_t(first) * kWide, source + size_t(source_row) * kWide, size_t(count - first) * kWide);
-        std::vector<int> tokens;
-        for (int j = 0; j < count; ++j) tokens.push_back(ids[i + start_row + p + j + (have_carry ? 0 : 1)]);
-        // Consume the old carry before replacing it with the current trunk stack.
-        if (!bulk) copy(carry, source + size_t(warm_rows - 1) * kWide, kWide);
-        mtp(stk, tokens.data(), count, mpos);
-        mpos += count;
+        if (bulk || pairs == 0) copy(carry, source + size_t(warm_rows - 1) * kWide, kWide);
+        have_carry = true;
+      };
+      if (bulk && prefill > 0 && R > prefill) {
+        for (const auto& [piece_off, piece_rows] : PrefillGridPieces(R, prefill))
+          warm_piece(piece_off, piece_rows);
+      } else {
+        warm_piece(0, R);
       }
-      if (bulk || pairs == 0) copy(carry, source + size_t(warm_rows - 1) * kWide, kWide);
-      have_carry = true;
     }
     if (save) {
       ConversationResume state{i + R, mpos, 0, last.back(), have_carry, {}, logits};

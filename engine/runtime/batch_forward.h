@@ -2,6 +2,10 @@
  public:
   void ConfigureServeStreams(int count, uint64_t unused_cache_budget = 0, int short_count = 0, int short_ctx = 0) {
     CheckServeStreams(count, short_count, short_ctx);
+    if (paged_kv_) {
+      while (int(sequences_.size()) < count) AddSequence(ctx_);
+      return;
+    }
     const AdmissionMemory memory = ServeAdmission(count, unused_cache_budget, short_count, short_ctx);
     const auto try_setting = ServeTrial(short_count, short_ctx);
     const auto error = BatchAdmissionError(memory, try_setting);
@@ -16,9 +20,15 @@
       const auto added_spans = sequences_.back()->Spans();
       spans.insert(spans.end(), added_spans.begin(), added_spans.end());
     }
+    const auto pool_spans = EnsureLoopBankPool();
+    spans.insert(spans.end(), pool_spans.begin(), pool_spans.end());
     const char* warmup = crucible::SwitchText("CRUCIBLE_WARMUP");
     if (!spans.empty() && (!warmup || std::string(warmup) != "0")) WarmDeviceBuffers(spans);
   }
+
+  // The native RoPE positions. A --ctx above it is a YaRN layout (the server sets the YaRN word from --ctx), so the fit
+  // keeps --ctx above it: a lower --ctx would turn YaRN off without a word.
+  static constexpr int kFitPlainContext = kNativeCtx;
 
   // Memory stage 2 (batch_admission.h FitServeLayout): the layout that fits the free memory now. It runs once, after
   // the weights and slot 0 exist and before ConfigureServeStreams, which then checks the fitted layout again. A
@@ -30,7 +40,7 @@
     const auto try_setting = ServeTrial(short_count, short_ctx);
     crucible::FitLimits limits;
     limits.min_streams = short_count + 1;
-    limits.floor_context = ctx_ > crucible::kFitPlainContext ? crucible::kFitPlainContext : 0;
+    limits.floor_context = ctx_ > kFitPlainContext ? kFitPlainContext : 0;
     crucible::FitLayout layout = crucible::FitServeLayout(memory, try_setting, limits);
     if (layout.step == crucible::FitStep::kRefused)
       throw crucible::AdmissionRefused(BatchAdmissionError(memory, try_setting) + "\n" + layout.reason);
@@ -94,8 +104,8 @@
   }
 
   void ConfigureStreams(int count) {
-    if (count < 1 || count > kMaxRows) {
-      std::fprintf(stderr, "stream count must be in [1, %d]\n", kMaxRows);
+    if (count < 1 || count > kMaxStreams) {
+      std::fprintf(stderr, "stream count must be in [1, %d]\n", kMaxStreams);
       std::exit(2);
     }
     const size_t extra = count > (int)sequences_.size() ? count - sequences_.size() : 0;
@@ -103,7 +113,7 @@
     crucible::DeviceMemoryInfo(free, total);
     // The measured R=1..8 plan sweep adds about 437 MB after engine construction.
     constexpr size_t kPlanReserveBytes = 512ull << 20;
-    if (extra && (free <= kPlanReserveBytes || extra > (free - kPlanReserveBytes) / SequenceState::ServeBytes(ctx_, compact_state_, mtp_rows_, LoopExtraGdn(), LoopExtraQsa()))) {
+    if (extra && (free <= kPlanReserveBytes || extra > (free - kPlanReserveBytes) / SequenceState::ServeBytes(ctx_, compact_state_, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa(), qsa_pool_bf16_, qsa_kv_layout_))) {
       std::fprintf(stderr, "not enough device memory for stream state; reduce --streams or --ctx\n");
       std::exit(2);
     }
@@ -135,6 +145,7 @@
   std::vector<int> ForwardBatch(const std::vector<int>& tokens, const std::vector<int>& streams,
                                 const std::string& dump = "") {
     InPrefillScope decode_scope(in_prefill_, false);
+    pass_wait_.Begin(false);
     if (loop_request_ && streams.size() > 1) {
       CheckBatch(tokens, streams);
       const int mode0 = StreamLoop(streams[0]);
@@ -144,6 +155,7 @@
       if (mixed) {
         EnsureLoopMixStaging();
         std::vector<int> out(tokens.size(), -1);
+        std::vector<DeepConfReadout::SavedRow> scores(confidence_ ? tokens.size() : 0);
         std::map<int, std::vector<size_t>> groups;
         for (size_t i = 0; i < streams.size(); ++i) groups[StreamLoop(streams[i])].push_back(i);
         for (const auto& [mode, idxs] : groups) {
@@ -151,9 +163,11 @@
           sub_t.reserve(idxs.size()); sub_s.reserve(idxs.size());
           for (size_t idx : idxs) { sub_t.push_back(tokens[idx]); sub_s.push_back(streams[idx]); }
           const auto sub_out = ForwardBatch(sub_t, sub_s, dump);
+          EnsureFullTargetLogits();
           for (size_t k = 0; k < idxs.size(); ++k) {
             const size_t dst = idxs[k];
             out[dst] = sub_out[k];
+            if (confidence_) confidence_->Save(scores, k, dst, 1);
             HIP_OK(hipMemcpyAsync(loop_mix_h_ + dst * kWide, H_ + k * kWide,
                                   sizeof(float) * kWide, hipMemcpyDeviceToDevice, 0));
             HIP_OK(hipMemcpyAsync(loop_mix_logits_ + dst * kVocab, logits_ + k * kVocab,
@@ -163,6 +177,7 @@
         HIP_OK(hipMemcpyAsync(H_, loop_mix_h_, sizeof(float) * tokens.size() * kWide, hipMemcpyDeviceToDevice, 0));
         HIP_OK(hipMemcpyAsync(logits_, loop_mix_logits_, sizeof(float) * tokens.size() * kVocab, hipMemcpyDeviceToDevice, 0));
         HIP_OK(hipStreamSynchronize(0));
+        if (confidence_) confidence_->Restore(scores);
         return out;
       }
     }
@@ -190,7 +205,15 @@
     RunActiveTrunk(R, H_, kWide,
                    [&](int) { Ple(R, 0); Mark("ple"); },
                    [&](int l) { Block(l, m_.L[l], P.L[l], R, 0, 0, R); },
-                   [&](int l) { Dump(dump, l + 1, R); });
+                   [&](int l) {
+                     Dump(dump, l + 1, R);
+                   });
+#ifdef QWEN4_MODEL_TARGET
+    if (dflash2_) {
+      for (int r = 0; r < R; ++r)
+        dflash2_->CommitContext(streams[r], int(sequences_[streams[r]]->hist.size()) - 1, 1, r);
+    }
+#endif
     auto out = Head(m_.final_hc, P, R);
     batch_streams_.clear();
     return out;
@@ -199,13 +222,13 @@
  private:
   std::string serve_fit_note_;
   void CheckServeStreams(int count, int short_count, int short_ctx) const {
-    if (count < 1 || count > kMaxRows) throw std::invalid_argument("batch streams must be in [1,8]");
+    if (count < 1 || count > kMaxStreams) throw std::invalid_argument("batch streams must be in [1,16]");
     if (short_count < 0 || short_count >= count || (short_count && (short_ctx < 1 || short_ctx >= ctx_)))
       throw std::invalid_argument("short streams need 1..streams-1 slots and a short context below --ctx");
   }
   // The admission inputs of a setting, measured now: free host and device memory, and the state of each slot.
   AdmissionMemory ServeAdmission(int count, uint64_t unused_cache_budget, int short_count, int short_ctx) {
-    const auto host_available = AvailableHostMemory();
+    const auto host_available = AvailableHostMemoryForStart();
     if (!host_available) throw std::runtime_error("cannot read available host memory; batch admission is disabled");
     size_t device_free, device_total;
     crucible::DeviceMemoryInfo(device_free, device_total);
@@ -213,13 +236,13 @@
     std::vector<int> contexts;
     for (int slot = 0; slot < count; ++slot) contexts.push_back(SlotContext(slot, count, short_count, short_ctx));
     for (int slot = 0; slot < count; ++slot) {
-      const uint64_t bytes = SequenceState::ServeBytes(contexts[size_t(slot)], compact_state_, mtp_rows_, LoopExtraGdn(), LoopExtraQsa());
+      const uint64_t bytes = SequenceState::ServeBytes(contexts[size_t(slot)], compact_state_, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa(), qsa_pool_bf16_, qsa_kv_layout_);
       slots_state += bytes;
       if (slot < int(sequences_.size())) {
         // An existing compact slot may still lack its MTP cache, so it holds less than its whole state.
         const auto& state = *sequences_[size_t(slot)];
         const uint64_t missing =
-            MissingMtpCacheBytes(state.mtp_capacity, state.compact_state, state.qc.contains(kLayers));
+            MissingMtpCacheBytes(state.mtp_capacity, state.compact_state, state.qc.contains(kLayers), qsa_pool_bf16_, qsa_kv_layout_);
         allocated += bytes - missing;
         first_slot = bytes - missing;  // every existing slot is slot 0 here: ConfigureServeStreams runs once
         added += missing;
@@ -227,6 +250,10 @@
         added += bytes;
       }
     }
+    const uint64_t loop_pool_bytes = LoopPoolBytes(ctx_);
+    slots_state += loop_pool_bytes;
+    if (loop_banks_.empty()) added += loop_pool_bytes;
+    else allocated += loop_pool_bytes;
     added += VisionReserveBytes(contexts);  // zero without --vision
     AdmissionMemory memory;
     memory.host_free = *host_available;
@@ -255,13 +282,16 @@
       for (int slot = 0; slot < streams; ++slot)
         slot_contexts.push_back(slot < streams - short_count ? context : short_ctx + kMaxRows);
       for (const int slot_context : slot_contexts)
-        charge.states_bytes += SequenceState::ServeBytes(slot_context, compact_state_, mtp_rows_, LoopExtraGdn(), LoopExtraQsa());
-      charge.first_slot_bytes = SequenceState::ServeBytes(slot_contexts[0], compact_state_, mtp_rows_, LoopExtraGdn(), LoopExtraQsa()) -
-          MissingMtpCacheBytes(SequenceState::MtpCapacity(slot_contexts[0], mtp_rows_), compact_state_, false);
+        charge.states_bytes += SequenceState::ServeBytes(slot_context, compact_state_, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa(), qsa_pool_bf16_, qsa_kv_layout_);
+      charge.first_slot_bytes = SequenceState::ServeBytes(slot_contexts[0], compact_state_, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa(), qsa_pool_bf16_, qsa_kv_layout_) -
+          MissingMtpCacheBytes(SequenceState::MtpCapacity(slot_contexts[0], mtp_rows_), compact_state_, false, qsa_pool_bf16_, qsa_kv_layout_);
       for (size_t slot = 1; slot < slot_contexts.size(); ++slot)
-        charge.new_states_bytes += SequenceState::ServeBytes(slot_contexts[slot], compact_state_, mtp_rows_, LoopExtraGdn(), LoopExtraQsa());
+        charge.new_states_bytes += SequenceState::ServeBytes(slot_contexts[slot], compact_state_, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa(), qsa_pool_bf16_, qsa_kv_layout_);
+      const uint64_t loop_pool_bytes = LoopPoolBytes(context);
+      charge.states_bytes += loop_pool_bytes;
+      charge.new_states_bytes += loop_pool_bytes;
       charge.new_states_bytes += MissingMtpCacheBytes(
-          SequenceState::MtpCapacity(slot_contexts[0], mtp_rows_), compact_state_, false);
+          SequenceState::MtpCapacity(slot_contexts[0], mtp_rows_), compact_state_, false, qsa_pool_bf16_, qsa_kv_layout_);
       charge.new_states_bytes += VisionReserveBytes(slot_contexts);
       return charge;
     };
@@ -269,11 +299,11 @@
   void CheckBatch(const std::vector<int>& tokens, const std::vector<int>& streams) const {
     std::vector<size_t> lengths;
     std::vector<int> capacities;
-    for (const auto& s : sequences_) {
-      lengths.push_back(s->hist.size());
-      capacities.push_back(s->capacity);
+    for (size_t s = 0; s < sequences_.size(); ++s) {
+      lengths.push_back(sequences_[s]->hist.size());
+      capacities.push_back(sequences_[s]->EffectiveCapacity(StreamLoop(int(s))));
     }
-    const std::string error = BatchError(streams, tokens, lengths, capacities, kMaxRows, kVocab);
+    const std::string error = BatchError(streams, tokens, lengths, capacities, kMaxStreams, kVocab);
     if (!error.empty()) {
       std::fprintf(stderr, "%s\n", error.c_str());
       std::exit(2);
@@ -336,38 +366,103 @@
     return a;
   }
 
+  void QsaCoreOneRow(int li, const QsaArgs& a) {
+#ifdef CRUCIBLE_QSA_TRACE
+    QsaTrace(li, 0);
+#endif
+    const int kvl = a.c.kv_layout;
+    if (kvl == kQsaKvLayoutQ8Q4_1) {
+      if (a.c.pool_bf16) QsaPrepKernel<QsaArgs, 0, true, true, true, false, kQsaKvLayoutQ8Q4_1><<<dim3(kQsaPrepUnits, 1), 256>>>(a);
+      else QsaPrepKernel<QsaArgs, 0, true, true, false, false, kQsaKvLayoutQ8Q4_1><<<dim3(kQsaPrepUnits, 1), 256>>>(a);
+    } else if (kvl == kQsaKvLayoutQ8) {
+      if (a.c.pool_bf16) QsaPrepKernel<QsaArgs, 0, true, true, true, false, kQsaKvLayoutQ8><<<dim3(kQsaPrepUnits, 1), 256>>>(a);
+      else QsaPrepKernel<QsaArgs, 0, true, true, false, false, kQsaKvLayoutQ8><<<dim3(kQsaPrepUnits, 1), 256>>>(a);
+    } else {
+      if (a.c.pool_bf16) QsaPrepKernel<QsaArgs, 0, true, true, true, false, kQsaKvLayoutFp16><<<dim3(kQsaPrepUnits, 1), 256>>>(a);
+      else QsaPrepKernel<QsaArgs, 0, true, true, false, false, kQsaKvLayoutFp16><<<dim3(kQsaPrepUnits, 1), 256>>>(a);
+    }
+    LaunchQsaRetainRaw(a);
+#ifdef CRUCIBLE_QSA_TRACE
+    QsaTrace(li, 1);
+#endif
+    if ((a.pos0 + 1) / 4 > kSelBlocks) LaunchQsaSelect(a, qsa_scratch_);
+#ifdef CRUCIBLE_QSA_TRACE
+    QsaTrace(li, 2);
+#endif
+    if (kvl == kQsaKvLayoutQ8Q4_1)
+      QsaAttnTailKernel<kQsaKvLayoutQ8Q4_1><<<dim3(kKvHeads, 1, kQsaSplits), kQsaGqa * 32>>>(a, qsa_scratch_, qsa_sync_);
+    else if (kvl == kQsaKvLayoutQ8)
+      QsaAttnTailKernel<kQsaKvLayoutQ8><<<dim3(kKvHeads, 1, kQsaSplits), kQsaGqa * 32>>>(a, qsa_scratch_, qsa_sync_);
+    else
+      QsaAttnTailKernel<kQsaKvLayoutFp16><<<dim3(kKvHeads, 1, kQsaSplits), kQsaGqa * 32>>>(a, qsa_scratch_, qsa_sync_);
+#ifdef CRUCIBLE_QSA_TRACE
+    QsaTrace(li, 3);
+#endif
+    if (!warming_) CaptureQsa(a, li);
+  }
+
   void AttentionCore(int li, const Layer& L, const LayerGroups& G, int R, int pos0,
                      int replay, int commit, SequenceState& state, int row) {
     if (L.attn) {
       const QsaArgs a = QsaRow(li, L, G, R, pos0, state, row);
+      if (R == 1) {
+        QsaCoreOneRow(li, a);
+        return;
+      }
 #ifdef CRUCIBLE_QSA_TRACE
       QsaTrace(li, 0);
 #endif
-      // At R = 1 Prep runs the pool and, below 2048 positions, the selection's result; the split attention
-      // merges in its own launch (QsaAttnTailKernel).
-      const bool tail = R == 1;
-      if (tail) {
-        QsaPrepKernel<QsaArgs, 0, true><<<dim3(kQsaPrepUnits, 1), 256>>>(a);
+      if (a.c.kv_layout == kQsaKvLayoutQ8Q4_1)
+        QsaPrepKernel<QsaArgs, 0, false, true, kQsaPoolBf16, false, kQsaKvLayoutQ8Q4_1><<<dim3(kQsaPrepUnits, R), 256>>>(a);
+      else if (a.c.kv_layout == kQsaKvLayoutQ8)
+        QsaPrepKernel<QsaArgs, 0, false, true, kQsaPoolBf16, false, kQsaKvLayoutQ8><<<dim3(kQsaPrepUnits, R), 256>>>(a);
+      else
+        QsaPrepKernel<QsaArgs, 0, false, true, kQsaPoolBf16, false, kQsaKvLayoutFp16><<<dim3(kQsaPrepUnits, R), 256>>>(a);
+      if (a.c.pool_bf16) QsaPoolKernel<QsaArgs, true><<<1, 256>>>(a);
+      else QsaPoolKernel<QsaArgs, false><<<1, 256>>>(a);
+      if (!in_prefill_ && batch_streams_.empty() && R > kQsaRawRingSafeRows && a.c.raw_slots > 0) {
+        const size_t slot = side_qsa_sli_.size();
+        const size_t layer_stride = size_t(kQsaRawSideRows) * kIdxDim;
+        EnsureQsaRawSide(slot + 1);
+        side_qsa_sli_.push_back(StateLayer(li));
+        LaunchQsaRetainRawSpan(a, qsa_raw_side_ + slot * layer_stride);
       } else {
-        QsaPrepKernel<<<dim3(kQsaPrepUnits, R), 256>>>(a);
-        QsaPoolKernel<<<1, 256>>>(a);
+        LaunchQsaRetainRaw(a);
       }
-      LaunchQsaRetainRaw(a);
 #ifdef CRUCIBLE_QSA_TRACE
       QsaTrace(li, 1);
 #endif
-      if (!tail || (pos0 + 1) / 4 > kSelBlocks) LaunchQsaSelect(a, qsa_scratch_);
+      LaunchQsaSelect(a, qsa_scratch_);
 #ifdef CRUCIBLE_QSA_TRACE
       QsaTrace(li, 2);
 #endif
-      if (tail) QsaAttnTailKernel<<<dim3(kKvHeads, 1, kQsaSplits), kQsaGqa * 32>>>(a, qsa_scratch_, qsa_sync_);
-      else LaunchQsaAttn(a, qsa_scratch_);
+      LaunchQsaAttn(a, qsa_scratch_);
 #ifdef CRUCIBLE_QSA_TRACE
       QsaTrace(li, 3);
 #endif
       if (!warming_) CaptureQsa(a, li);
     } else {
-      LaunchGdnCore(GdnRow(li, L, G, R, pos0, replay, commit, state, row), G.state_cache, 0, pend_rows_,
-                    gdn_state_bf16_);
+      GdnArgs ga = GdnRow(li, L, G, R, pos0, replay, commit, state, row);
+      if (!in_prefill_ && batch_streams_.empty() && R > kGdnRingSafeRows) {
+        const size_t slot = side_gdn_sli_.size();
+        const size_t layer_stride = size_t(kGdnSideRows) * kGdnQkvWidth;
+        EnsureGdnSide(slot + 1);
+        ga.hist_side = gdn_side_ + slot * layer_stride;
+        side_gdn_sli_.push_back(StateLayer(li));
+      }
+#ifdef QWEN4_MODEL_TARGET
+      // Gate GdnVerifySplit to R >= 2: at R == 1 (Solo AR), 32-block GdnVerifyKernel leaves 8 CUs
+      // open for concurrent Lookahead MALL prefetching; at R >= 2, 128-block split cuts GDN ~31%.
+      if (!NumericsExact() && !ga.ab_delta && ga.R >= 2 && ga.R <= kSpecSpanMax && (ga.replay + ga.R) <= 31) {
+        GdnSplitScratch sc = gdn_split_;
+        sc.xh_base = ga.xh_out;
+        if (WidePend(ga.R, ga.replay))
+          LaunchGdnVerifySplit(GdnSpanArgs{ga}, 1, ga.R, ga.replay + ga.R, G.state_cache, sc, 0, gdn_state_bf16_);
+        else
+          LaunchGdnVerifySplit(ga, 1, ga.R, ga.replay + ga.R, G.state_cache, sc, 0, gdn_state_bf16_);
+        return;
+      }
+#endif
+      LaunchGdnCore(ga, G.state_cache, 0, gdn_state_bf16_);
     }
   }

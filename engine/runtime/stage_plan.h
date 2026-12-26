@@ -33,6 +33,7 @@
 #include "stage_arena.h"
 #include "../model/flashnext/geometry.h"
 #include "../layers/prefill_moe_kset.h"
+#include "phase_routing.h"
 
 namespace crucible {
 // Widths of every prefill linear group output (columns). PrefillLinear::Build fuses a packed group when each
@@ -61,7 +62,9 @@ struct StageInputs {
   size_t wcopy_halves = 0;     // the half path's decode copy, 0 when there is none
   size_t decode_partial = 0;   // the floor of the split-K workspace (decode plans)
   bool unfused = false;        // an unfused prefill group is possible (CRUCIBLE_PF_TILES): keep the full workspace
-  bool moe_all_tile = false;   // every layer takes the MoE tile path on launches of kPrefillMoeTileRows rows or more
+  bool moe_all_tile = false;   // every layer can use tiles for large native-width launches
+  size_t phase_capacity = 0;  // batch-v1: alternate routes use short, unmerged launches
+  size_t moe_slots = kSlots;   // routed top_k + shared expert (overrideable by CRUCIBLE_MOE_TOP_K)
 };
 // The floats of the split-K workspace: the old size was c * 16384; the fused prefill groups need none, the vision
 // encoder needs at most kStageVisionRows rows of it.
@@ -113,14 +116,38 @@ inline AttentionPlan PlanAttention(const StageInputs& in) {
 inline MoePlan PlanMoe(const StageInputs& in) {
   MoePlan p;
   if (!in.bulk) return p;
-  const size_t s = in.launch * kSlots;
+  const size_t stock = in.moe_slots ? in.moe_slots : size_t(kSlots);
+  const size_t slots_per_row = in.phase_capacity ? std::max(stock, size_t(kSlots)) : stock;
+  const size_t phase_wide =
+      in.phase_capacity ? std::min(in.launch, size_t(kPhaseMoePrefillRows)) * (in.phase_capacity + 1) : 0;
+  const size_t phase_prime =
+      in.phase_capacity ? std::min(in.launch, size_t(kPhasePrimePrefillRows)) *
+                              (std::min(in.phase_capacity, size_t(kPhasePrimeMaxTopK)) + 1)
+                        : 0;
+  const size_t phase = std::max(phase_wide, phase_prime);
+  const size_t s = std::max(phase, in.launch * slots_per_row);
   p.slots = s;
   p.xd = 0;
   p.xg = StageAlignUp(s * kMoeInter * kStageHalfBytes);
   p.xu = p.xg + StageAlignUp(s * kHidden * kStageHalfBytes);
   p.pd = p.xg;  // s * kHidden floats = the bytes of xg and xu together
   const size_t end = p.xu + StageAlignUp(s * kHidden * kStageHalfBytes);
-  p.plain_slots = in.moe_all_tile ? std::min(s, kStagePlainRows * kSlots) : s;
+  const size_t plain_rows = in.moe_all_tile ? std::min(in.launch, kStagePlainRows) : in.launch;
+  // Tile/PC kernels support dynamic top_k, so plain pg/pu buffers only cover launches below kPrefillMoeTileRows
+  // whenever moe_all_tile is true. Reserve plain_slots up to kPhaseTileMaxTopK so width 13..16 stay on tile/PC.
+  const size_t native_plain = in.phase_capacity ? plain_rows * kSlots : 0;
+  const size_t prime_plain =
+      in.phase_capacity ? std::min(plain_rows, size_t(kPhasePrimePrefillRows)) *
+                              (std::min(in.phase_capacity, size_t(kPhasePrimeMaxTopK)) + 1)
+                        : 0;
+  const size_t tile_plain =
+      (in.phase_capacity && in.moe_all_tile)
+          ? plain_rows * (std::min(in.phase_capacity, size_t(kPhaseTileMaxTopK)) + 1)
+          : 0;
+  const size_t wide_plain =
+      in.phase_capacity ? std::min(plain_rows, size_t(kPhaseMoePrefillRows)) * (in.phase_capacity + 1) : 0;
+  const size_t stock_plain = plain_rows * stock;
+  p.plain_slots = std::min(s, std::max({wide_plain, tile_plain, prime_plain, native_plain, stock_plain}));
   p.pg = p.xu + StageAlignUp(p.plain_slots * kHidden * kStageHalfBytes);
   p.pu = p.pg + StageAlignUp(p.plain_slots * kMoeInter * sizeof(float));
   p.bytes = std::max(end, p.pu + StageAlignUp(p.plain_slots * kMoeInter * sizeof(float)));

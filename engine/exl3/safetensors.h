@@ -29,6 +29,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "../runtime/fatal.h"
+
 namespace st {
 
 // The file name without its folder. A message never prints a folder: the file may be a draft sidecar in a
@@ -37,9 +39,9 @@ inline std::string BaseName(const std::string& path) { return path.substr(path.f
 
 [[noreturn]] inline void Fail(const std::string& file, const std::string& tensor,
                              const std::string& reason) {
-  std::fprintf(stderr, "checkpoint error: %s, tensor %s: %s; check or replace the checkpoint\n",
-               BaseName(file).c_str(), tensor.empty() ? "<header>" : tensor.c_str(), reason.c_str());
-  std::exit(1);
+  // Exit 1 in the CLI, CRUCIBLE_E_ENGINE in a C ABI load (runtime/fatal.h).
+  crucible::LoadFatal("checkpoint error: " + BaseName(file) + ", tensor " + (tensor.empty() ? "<header>" : tensor) +
+                      ": " + reason + "; check or replace the checkpoint");
 }
 
 struct TensorInfo {
@@ -215,6 +217,10 @@ inline size_t DtypeBytes(const std::string& dtype) {
 
 class Checkpoint {
  public:
+  // Standalone sidecars can live outside an indexed pack. AddFile validates each plain shard name.
+  struct Unindexed {};
+  Checkpoint(const std::string& dir, Unindexed) : dir_(dir) {}
+
   // index: the index file name in dir (a plain name; a K4-MC view names its own, model.k8.safetensors.index.json).
   explicit Checkpoint(const std::string& dir, const std::string& index = "model.safetensors.index.json")
       : dir_(dir), index_(index) {
@@ -276,7 +282,25 @@ class Checkpoint {
     if (wins) wins_.insert(file);
     for (const auto& [n, t] : tensors_) if (t.file == file) shard_of_[n] = file;
   }
+  // Replaces every index entry under `prefix` with the tensors of `file` (for example, mtp4.safetensors
+  // replacing stale EXL3 or BF16 mtp.* index entries). Call before any indexed shard header loads.
+  void ReplacePrefixWithFile(const std::string& file, std::string_view prefix) {
+    CheckFile(file);
+    LoadHeader(file, /*index_shard=*/false);
+    wins_.insert(file);
+    replaced_prefixes_.emplace_back(prefix);
+    for (auto it = shard_of_.begin(); it != shard_of_.end();) {
+      if (it->first.starts_with(prefix)) it = shard_of_.erase(it);
+      else ++it;
+    }
+    for (auto it = tensors_.begin(); it != tensors_.end();) {
+      if (it->second.file != file && it->first.starts_with(prefix)) it = tensors_.erase(it);
+      else ++it;
+    }
+    for (const auto& [n, t] : tensors_) if (t.file == file) shard_of_[n] = file;
+  }
   bool Has(const std::string& name) const { return shard_of_.count(name) != 0; }
+  const std::unordered_map<std::string, std::string>& IndexMap() const { return shard_of_; }
   // The index holds "crucible_mixed_pack": an index shard may hold copies of names that the index puts in another
   // file or does not list. LoadHeader skips them and counts them here (complete once every shard header has loaded).
   bool mixed() const { return mixed_; }
@@ -325,10 +349,24 @@ class Checkpoint {
   const TensorInfo& Info(const std::string& name) {
     const auto it = shard_of_.find(name);
     if (it == shard_of_.end()) Error(name, "required tensor is missing from index");
+    if (const auto t = tensors_.find(name); t != tensors_.end() && t->second.file == it->second) return t->second;
     LoadHeader(it->second);
     const auto t = tensors_.find(name);
     if (t == tensors_.end() || t->second.file != it->second) Error(name, "tensor is missing from its shard");
     return t->second;
+  }
+  size_t MappedShardCount() const noexcept { return maps_.size(); }
+  // Evicts page cache, unmaps every shard mapping, and closes every shard read_fd while retaining parsed
+  // TensorInfo metadata. Lets streaming loaders (e.g. glm5_next) release all shard fds/mmaps before GPU pin.
+  void EvictAndReleaseAll() noexcept {
+    for (const auto& [file, m] : maps_) {
+      (void)madvise(const_cast<uint8_t*>(m.base), m.size, MADV_DONTNEED);
+      munmap(const_cast<uint8_t*>(m.base), m.size);
+      (void)posix_fadvise(m.read_fd, 0, 0, POSIX_FADV_DONTNEED);
+      close(m.read_fd);
+    }
+    maps_.clear();
+    small_.clear();
   }
   const TensorInfo& Require(const std::string& name, std::initializer_list<std::string_view> dtypes,
                             const std::vector<int64_t>& shape) {
@@ -346,18 +384,23 @@ class Checkpoint {
     if (no_mapped_reads_) Error(name, "mapped payload read during validation; use ReadBytes");
     const auto& t = Info(name);
     if (bytes) *bytes = t.end - t.begin;
-    return maps_.at(t.file).base + t.begin;
+    const auto mit = maps_.find(t.file);
+    if (mit == maps_.end()) Error(name, "shard mapping was released");
+    return mit->second.base + t.begin;
   }
   // Reads the first n bytes of a tensor with pread on a descriptor without readahead,
   // or from the values that Prefetch already read.
-  void ReadBytes(const std::string& name, void* dst, size_t n) {
+  void ReadBytes(const std::string& name, void* dst, size_t n) { ReadRange(name, 0, dst, n); }
+  void ReadRange(const std::string& name, uint64_t offset, void* dst, size_t n) {
     const auto& t = Info(name);
-    if (n > t.end - t.begin) Error(name, "read past the end of the tensor");
+    if (offset > t.end - t.begin || n > t.end - t.begin - offset) Error(name, "read past the end of the tensor");
     if (const auto held = small_.find(name); held != small_.end()) {
-      if (n) std::memcpy(dst, held->second.data(), n);  // a 0-byte value has no data pointer
+      if (n) std::memcpy(dst, held->second.data() + offset, n);  // a 0-byte value has no data pointer
       return;
     }
-    if (const int error = PreadAll(maps_.at(t.file).read_fd, dst, n, t.begin)) Error(name, ReadFailure(error));
+    const auto mit = maps_.find(t.file);
+    if (mit == maps_.end()) Error(name, "shard mapping was released");
+    if (const int error = PreadAll(mit->second.read_fd, dst, n, t.begin + offset)) Error(name, ReadFailure(error));
   }
   std::vector<std::string> NamesEndingWith(std::string_view suffix) const {
     std::vector<std::string> names;
@@ -452,6 +495,13 @@ class Checkpoint {
   void LoadHeader(const std::string& file, bool index_shard = true) {
     if (maps_.count(file)) return;
     for (auto& [name, ti] : ParseHeader(file, dir_ + "/" + file)) {
+      if (index_shard) {
+        bool replaced = false;
+        for (const auto& prefix : replaced_prefixes_) {
+          if (name.starts_with(prefix)) { replaced = true; break; }
+        }
+        if (replaced) continue;
+      }
       // A mixed index is the only source of names: a shard gives only the names that the index maps to it. A name
       // that the index does not list could not be read anyway (Info needs the index), so its copies are skipped too
       // (two source packs both hold the vision tower in their shards).
@@ -540,6 +590,7 @@ class Checkpoint {
   std::unordered_map<std::string, TensorInfo> tensors_;
   std::map<std::string, Map> maps_;
   std::unordered_set<std::string> wins_;
+  std::vector<std::string> replaced_prefixes_;
   bool mixed_ = false;
   size_t shadowed_ = 0;
   bool no_mapped_reads_ = false;

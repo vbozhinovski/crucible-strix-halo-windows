@@ -1,7 +1,7 @@
 # Architecture
 
 This page gives an overview of the Crucible source tree.
-Each module has a charter: `engine/*/README.md`, `engine/*/kernels/README.md`, `server/README.md`
+Each module has a charter: `engine/*/README.md`, `engine/*/kernels/README.md`, `rust/README.md`, `docs/SERVER.md`
 and `tools/README.md`. When a charter and this page do not agree, the charter is correct.
 The [forward specification](FLASHNEXT_FORWARD.md) gives the equations and the shapes.
 The [EXL3 specification](EXL3_FORMAT.md) gives the storage and rounding rules.
@@ -13,22 +13,30 @@ Commit hashes in the comments and in `docs/BENCHMARKS.md` name that history. The
 ## Overview
 
 Crucible is an inference engine for AMD Strix Halo (gfx1151).
-It runs two model families: Qwen3.8-Flash-Next (EXL3 weight packs, exact speculative and batched decode) and
-Qwen4-35B-A3B (EXL3 and FP8 checkpoints; see [Qwen4 batch exactness](QWEN4.md#batch-exactness)).
+It runs seven bundled model families: Qwen3.8-Flash-Next (EXL3 weight packs, exact speculative and batched decode),
+Qwen4-35B-A3B (EXL3 and FP8 checkpoints; see [Qwen4 batch exactness](QWEN4.md#batch-exactness)),
+GLM-5.3-Flash ([GLM-5.3-Flash](GLM5.md)), Inkling 2 Mini,
+DeepSeek-V4.1-Flash ([DeepSeek-V4.1-Flash design](DEEPSEEK_V41_DESIGN.md)),
+NemoChonk-Nano-95B-A7B ([NemoChonk Nano design](NEMOCHONK_DESIGN.md)), and
+Muse-Glimmer-1.5-30B ([Muse-Glimmer-1.5-30B](models/muse-glimmer.md)).
 It has two parts:
 
-- The engine: two C++20 and HIP programs, `build/engine/crucible` (Flash-Next) and `build/engine/crucible-qwen4` (Qwen4-35B-A3B).
-- The server: a Python HTTP frontend in `server/`. It speaks the OpenAI Chat Completions API on `127.0.0.1`.
+- The engine plugins: C++20 and HIP shared libraries (`libcrucible_flashnext.so`, `libcrucible_qwen4.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`, `libcrucible_nemochonk.so`, and `libcrucible_muse_glimmer.so`) loaded in-process through `crucible_plugin_v1`.
+- The unified binary: a zero-Python Rust binary (`rust/crucible-server`, `crucible serve`) speaking the OpenAI Chat Completions, Responses, and Anthropic Messages APIs on `127.0.0.1`.
 
 The request path, from HTTP to the kernels and back:
 
-1. A client sends a chat request to `server/` on `127.0.0.1`.
-   A reverse proxy in front of the server is optional. The server itself has no authentication.
-2. `server/api.py` checks the request. `template.py` renders the chat template.
-   `tokenization.py`, `tool_requests.py` and `vision.py` make the prompt IDs.
-3. A backend puts the request in a queue: `BatchedEngineBackend` (the default, `--streams N`)
-   or `EngineBackend` (`--serial`).
-4. The backend writes JSON lines to the engine process `crucible serve CKPT`.
+1. A client sends a chat request to `build/crucible serve` (`rust/crucible-server`) on `127.0.0.1`.
+   A reverse proxy in front of the server is optional.
+   API key authentication (`--api-key-file`, created with `./crucible api-key`) is optional on loopback and private binds.
+   Public and wildcard binds require a key via `Authorization: Bearer` or `x-api-key`.
+   When active, authentication applies to all routes except `GET /health`.
+2. `rust/crucible-server/src/` (`api.rs`, `messages_api.rs`, `responses_api.rs`) checks the request. `rust/crucible-chat` renders the chat template,
+   tokenizes the prompt, and prepares tool requests. `rust/crucible-server/src/vision/` encodes image inputs.
+3. The Rust scheduler (`rust/crucible-server/src/sched/`) queues the request on the batched backend (the default,
+   `--streams N`) or serial backend (`--serial`).
+4. The backend writes JSON lines into the in-process engine plugin (`libcrucible_<family>.so`
+   via `crucible_plugin_v1`) or an explicit `--engine` subprocess (`crucible serve CKPT`).
 5. `main` (`engine/cli/gen_cli.h`) starts `BatchedServe` or `Serve` (`engine/serve/`).
 6. The serve loop calls the runtime: prefill, decode, MTP drafts, verification and sampling.
 7. The runtime calls the layer operators and the EXL3 linear operation. They start the HIP kernels.
@@ -66,11 +74,11 @@ kernels (layers/kernels, exl3/kernels): include only kernel headers,
 gfx1151 and the leaves. Never host engine code.
 ```
 
-The Python side is outside the ranks:
+The Rust server and Python tooling are outside the engine ranks:
 
 ```text
-client -> server/ (api, template, tokenization, tool_*, backend, batch_backend)
-       -> JSON lines -> engine binary (serve) -> the ranked modules above
+client -> rust/crucible-server (api, crucible-chat, vision, sched)
+       -> crucible_plugin_v1 / JSON lines -> engine plugin or binary (serve) -> the ranked modules above
 tools/ (gates, layout rules, measurement tools)
 ```
 
@@ -86,13 +94,22 @@ Each module has one row in the table.
 | `engine/gfx1151/` | gfx1151 | 0 | `engine/gfx1151/README.md` | Device helpers, WMMA, sync, pinned memory |
 | `engine/exl3/` | exl3 | 1 | `engine/exl3/README.md` | EXL3 linear op, plans, load support |
 | `engine/exl3/kernels/` | exl3/kernels | 1 | `engine/exl3/kernels/README.md` | EXL3 GEMV and GEMM device code |
+| `engine/runtime/` | runtime/device | 1 | `engine/runtime/README.md` | Shared HIP confidence reduction and row format |
 | `engine/layers/` | layers | 2 | `engine/layers/README.md` | GDN, QSA, HC, MoE route, PLE operators |
 | `engine/layers/kernels/` | layers/kernels | 2 | `engine/layers/kernels/README.md` | Prefill GDN, QSA, HC, MoE, vision device code |
 | `engine/model/flashnext/` | model/flashnext | 3 | `engine/model/flashnext/README.md` | Config, weights, tensor names, state layout |
+| `engine/model/hy4flash/` | model/hy4flash | 3 | `engine/model/hy4flash/README.md` | [Hy4.1 Flash](HY4_FLASH_DESIGN.md) pack inspection, streamed Engram, CPU oracle and HIP parity kernels |
+| `engine/model/inkling2/` | model/inkling2 | 3 | `engine/model/inkling2/README.md` | Inkling 2 Mini geometry, pack validation, CPU oracle, state layout |
+| `engine/model/muse_glimmer/` | model/muse_glimmer | 3 | `engine/model/muse_glimmer/README.md` | Meta Muse-Glimmer-1.5-30B geometry, EXL3/dense CPU oracle, Wave32 HIP kernels, and DFlash 2 drafter |
+| `engine/model/glm5next/` | model/glm5next | 3 | `engine/model/glm5next/README.md` | GLM-5.3-Flash geometry, config validation, 128 GB UMA planner, CPU text and vision reference |
+| `engine/model/deepseekv41/` | model/deepseekv41 | 3 | `engine/model/deepseekv41/README.md` | DeepSeek-V4.1-Flash geometry, config validation, 128 GiB UMA planner, SSD Engram reader, CPU reference, and Wave32 HIP kernels |
+| `engine/model/nemochonk/` | model/nemochonk | 3 | `engine/model/nemochonk/README.md` | Nano Preview checkpoint, text model, MTP, CPU reference and HIP kernels |
+| `engine/model/nemochonk/kernels/` | model/nemochonk/kernels | 3 | `engine/model/nemochonk/kernels/README.md` | Wave32 gfx1151 MXFP4, MXFP8, Huffman-in-LDS, WMMA prefill, GDP, and DSA kernels |
 | `engine/runtime/` | runtime | 4 | `engine/runtime/README.md` | `Engine` parts, decode, sampling, drafts, caches |
 | `engine/serve/` | serve | 5 | `engine/serve/README.md` | Serve protocols and batched sessions |
 | `engine/cli/` | cli | 6 | `engine/cli/README.md` | `gen` and bench modes |
 | `engine/` | engine | 7 | `engine/README.md` | `engine.hip`, the one translation unit |
+| `engine/ffi/` | ffi | 7 | `engine/ffi/README.md` | Engine C ABI for in-process hosts, real and CPU fake backends |
 | `bench/kernels/` | bench | 8 | `bench/README.md` | Bench-only kernel headers; engine code never includes them |
 
 The include check has a baseline of known violations (`BASELINE` in `tests/test_layering.py`).
@@ -149,7 +166,7 @@ batch contracts and state caches.
 
 ### serve (rank 5)
 
-The JSON-line protocol between the Python server and the engine process.
+The JSON-line protocol between the Rust server (`crucible serve`) and the engine (`crucible_plugin_v1` in-process or `--engine` subprocess).
 `BatchedServe` (`batched_serve.h`) is the default. `Serve` (`serve.h`) is the serial stack.
 All request checks run before a state reset or device work. Stdout carries protocol messages only.
 
@@ -167,20 +184,20 @@ A CLI mode adds no forward path. It calls the runtime.
 
 Bench-only kernel variants in `bench/kernels/`. Engine code never includes them.
 
-### server (Python)
+### crucible-server (Rust)
 
-The local HTTP API, the chat template, tokenization and the tool-call checks.
+The zero-Python local HTTP API (`rust/crucible-server`), chat templates and tokenization (`rust/crucible-chat`), and engine FFI/plugin loader (`rust/crucible-ffi`).
 The server binds to `127.0.0.1` by default (`--host` selects another address and prints a warning). It passes only the allowed switches to the engine
-(`ENGINE_KEEP_SWITCHES` in `server/backend.py`). See the [server guide](../server/README.md).
+(`ENGINE_KEEP_SWITCHES` in `rust/crucible-server/src/sched/backend.rs`). See the [server guide](SERVER.md).
 
 ## Serving
 
 Both stacks use the same HTTP frontend, the same template and the same JSON-line protocol.
 
-| Stack | Select | Python | Engine | State |
+| Stack | Select | Rust server | Engine | State |
 |---|---|---|---|---|
-| Batched (default) | no flag, or `--streams N` (1 to 8) | `BatchedEngineBackend`, `batch_scheduler.py` | `BatchedServe` | Up to N sessions in one engine |
-| Serial | `--serial` | `EngineBackend` | `Serve` | One request at a time |
+| Batched (default) | no flag, or `--streams N` (1 to 8) | `rust/crucible-server/src/sched/` | `BatchedServe` | Up to N sessions in one engine |
+| Serial | `--serial` | `rust/crucible-server/src/sched/backend.rs` | `Serve` | One request at a time |
 
 In the batched stack:
 
@@ -205,6 +222,20 @@ same tokens. A request that repeats a whole prompt at a saved end point runs no 
 that saved the checkpoint, not the bits of a cold prefill. `CRUCIBLE_EXACT` and `CRUCIBLE_EXACT_RESUME` do not change
 this. A request with `cache_control: "bypass"` always runs a cold prefill.
 
+An append to a held slot (`batch-v1`, see [the server guide](SERVER.md#held-requests-and-append)) also continues from the
+rows that the decode path wrote. It gives the bits that a slot resume at the same token gives.
+After a thought with an expert route (`think_moe_top_k`), the held rows keep that route and the answer runs with the native one.
+Flash-Next and Qwen4 then keep the later pages of the slot private, because the KV pool files them under the thought's tenant.
+With `CRUCIBLE_EXACT=1`, Flash-Next and Qwen4 do not report `append`, so the server starts a new job there and keeps the
+bits of a cold prefill. Mistral 5 Nano reports it in both modes, because its exact decode rows have the bits of its prefill.
+
+A fork (`batch-v1`, see [the server guide](SERVER.md#forks)) copies a slot at the end of its prompt, before its first decode step.
+The copy shares the full KV pages by reference (`KvPagePool::ForkSequence`) and gets its own partial page (`MakeTailPrivate`), so neither slot
+writes a page that the other one reads. The engine copies the recurrent state and the last prompt logits between the slots on the device.
+All rows come from the prefill of the source, so a copy gives the bits of a cold request with the same seed. The scheduler
+(`rust/crucible-server/src/sched/fork.rs`) keeps the other choices beside the queue until the first one has its first token. They hold no slot
+and no pages there, so requests with several choices cannot block each other.
+
 ## Speculative decoding
 
 The draft source is the MTP head of the checkpoint. An n-gram lookup can add drafts.
@@ -217,8 +248,8 @@ The draft source is the MTP head of the checkpoint. An n-gram lookup can add dra
 On Flash-Next, the acceptance rate changes the speed and does not change the output. On Qwen4-35B-A3B (`v0.42.9`
 release binary), greedy batched serving matched 32 of 32 requests at 1, 4, and 8 sessions (`--spec 0` and default
 speculation) on FP8, `4.08 bpw`, and `5.05 bpw`, and seeded sampled requests with default speculation matched at 4 vs 1
-sessions on FP8 and `4.08 bpw` (32 of 32). Known limit: `CRUCIBLE_SPEC_SPAN=13` on EXL3 `4.08 bpw` matched span 8 on 1
-of 32 requests (4 sessions still matched 1 session; see [Qwen4 batch exactness](QWEN4.md#batch-exactness)).
+sessions on FP8 and `4.08 bpw` (32 of 32). Verify spans of 9 to 16 rows give the bits of an 8-row span on EXL3
+`4.08 bpw` (see [Qwen4 batch exactness](QWEN4.md#batch-exactness)).
 
 ## Exactness rules
 
@@ -233,8 +264,7 @@ The default build keeps these rules:
   sessions (`--spec 0` and default speculation) on FP8, `4.08 bpw`, and `5.05 bpw`, `gen --batch-list` B = 1..8 layer
   dumps matched single-stream `gen --chunk 8 --prefill 0` bit for bit (39 of 39 streams) on FP8, `5.05 bpw`, and
   `4.08 bpw`, and abliterated `5.05 bpw` (`B = 1..8`, 39 of 39), seeded sampled speculation (FP8 and `4.08 bpw`, 4 vs 1
-  sessions, 32 of 32), and 16K long-context batching (`5.05 bpw`, 4 streams) also matched. Known limit:
-  `CRUCIBLE_SPEC_SPAN=13` on EXL3 `4.08 bpw` matched span 8 on 1 of 32 requests (4 sessions still matched 1 session).
+  sessions, 32 of 32), and 16K long-context batching (`5.05 bpw`, 4 streams) also matched.
   In `v0.42.10`, the greedy batched server checks (`32/32` at 1, 4, and 8 sessions, `--spec 0` and default) stayed exact
   on `FP8`, `4.08 bpw`, and `5.05 bpw`, Turboderp `3.17 bpw` and `2.17 bpw` matched `32/32` at 1 and 4 sessions, and
   `tools/qwen4_batch_gate.py` (`Q4BATCH PASS`) adds a fail-closed Qwen4 batch exactness gate. See [Qwen4 batch exactness](QWEN4.md#batch-exactness).
@@ -252,11 +282,13 @@ of the gate tool.
 
 `tools/gates.py` is the gate tool. Run `python3 tools/gates.py --help` for the options.
 
-- Gate 1 compares the prompt state with a named baseline binary: all 49 residual files, bitwise.
+- Gate 1 compares all 49 residual files and the first output ID with a named baseline binary.
+  It applies the same checks to cached baselines and repeat captures.
   When bitwise equality cannot apply, it compares with an fp64 oracle (`ref/oracle.py`) and the
   tables in `docs/oracle/`.
-- Gate 2 compares the residual files of one-row and eight-row prompt chunks, byte for byte.
+- Gate 2 compares the residual files and first output IDs for one-row and eight-row prompt chunks.
 - Gate 3 compares the complete greedy serial (`--spec 0`) and speculative (`--spec 2`) outputs.
+  Both runs must match the prompt residuals and first output ID for the same prefill path.
 
 The CPU tests check parsers, state rules, sampling, templates, tool calls, codecs and the measurement
 tools. They do not replace the GPU gates.
@@ -268,7 +300,7 @@ tools. They do not replace the GPU gates.
 - A name that is not in the registry stops the build.
 - Each row gives the name, the kind, the default, the module and a note.
 - `tests/test_switch_registry.py` and `tests/test_switch_lists.py` compare the registry with the engine
-  reads and with the lists in `tools/gates.py`, `tools/batch_gate_report.py` and `server/backend.py`.
+  reads and with the lists in `tools/gates.py`, `tools/batch_gate_report.py` and `rust/crucible-server/src/sched/backend.rs`.
 - `SWITCH_CEILING` in `tests/test_switch_ratchet.py` is the number of switch names. It can only go down.
   A new switch needs the removal of an old one.
 

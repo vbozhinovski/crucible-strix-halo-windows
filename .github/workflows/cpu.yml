@@ -11,8 +11,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: cpu-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # PRs cancel superseded runs; main pushes never cancel each other mid-cache-save.
+  group: cpu-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   SANITIZERS: -fsanitize=address,undefined -fno-omit-frame-pointer
@@ -23,10 +24,15 @@ jobs:
     timeout-minutes: 5
     outputs:
       mode: ${{ steps.select.outputs.mode }}
+      run_cpp: ${{ steps.select.outputs.run_cpp }}
+      run_rust: ${{ steps.select.outputs.run_rust }}
+      run_rust_build: ${{ steps.select.outputs.run_rust_build }}
+      run_pytest: ${{ steps.select.outputs.run_pytest }}
+      run_misc: ${{ steps.select.outputs.run_misc }}
+      run_affected_cxx: ${{ steps.select.outputs.run_affected_cxx }}
       affected_tests: ${{ steps.select.outputs.affected_tests }}
       cpp_matrix: ${{ steps.plan.outputs.cpp_matrix }}
       tests_matrix: ${{ steps.plan.outputs.tests_matrix }}
-      server_matrix: ${{ steps.plan.outputs.server_matrix }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -50,76 +56,51 @@ jobs:
           python -m venv .venv-ci
           .venv-ci/bin/python -m pip install --upgrade pip
           .venv-ci/bin/python -m pip install -r requirements-cpu.txt
-      - name: Restore latest test timings
+      - name: Restore latest pytest timings
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            .ci/timings-tests.json
-            .ci/timings-server.json
-          key: ci-timings-v1-${{ github.sha }}
+          path: .ci/timings-tests.json
+          key: ci-timings-tests-v4-${{ github.sha }}
           restore-keys: |
-            ci-timings-v1-
+            ci-timings-tests-v4-
       - id: select
         env:
           EVENT: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
         run: |
-          if [ "$EVENT" = pull_request ]; then
-            mode=$(node .ci/ci.mjs select --base "origin/$BASE_REF" --triggers .ci/full-run.txt)
-            if [ "$mode" = affected ]; then
-              selected=$(python3 .ci/select_py.py --base "origin/$BASE_REF")
-              if [ "$selected" = FULL ] || [ -z "$selected" ]; then
-                echo "mode=full" >> "$GITHUB_OUTPUT"
-                echo "affected_tests=[]" >> "$GITHUB_OUTPUT"
-              else
-                echo "mode=affected" >> "$GITHUB_OUTPUT"
-                json_list=$(printf '%s\n' "$selected" | python3 -c 'import json,sys; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')
-                echo "affected_tests=$json_list" >> "$GITHUB_OUTPUT"
-              fi
-            else
-              echo "mode=full" >> "$GITHUB_OUTPUT"
-              echo "affected_tests=[]" >> "$GITHUB_OUTPUT"
-            fi
-          else
-            echo "mode=full" >> "$GITHUB_OUTPUT"
-            echo "affected_tests=[]" >> "$GITHUB_OUTPUT"
-          fi
+          python3 .ci/plan_pr.py --event "$EVENT" --base "origin/$BASE_REF" --github-output
       - id: plan
         run: |
           make -s print-cpp-non-constraint-build > cpp-targets.txt
-          cpp_matrix=$(node .ci/ci.mjs shards --timings .ci/timings-cpp.json --files cpp-targets.txt --count 4 --matrix)
+          cpp_matrix=$(node .ci/ci.mjs shards --timings .ci/timings-cpp.json --files cpp-targets.txt --count 8 --matrix)
           echo "cpp_matrix=$cpp_matrix" >> "$GITHUB_OUTPUT"
 
           .venv-ci/bin/python -m pytest --collect-only -q tests | awk -F:: '/^tests\//{print $1}' | sort -u > tests-files.txt
           test -s tests-files.txt
-          tests_matrix=$(node .ci/ci.mjs shards --timings .ci/timings-tests.json --files tests-files.txt --count 3 --matrix)
+          tests_matrix=$(node .ci/ci.mjs shards --timings .ci/timings-tests.json --files tests-files.txt --count 6 --matrix)
           echo "tests_matrix=$tests_matrix" >> "$GITHUB_OUTPUT"
-
-          .venv-ci/bin/python -m pytest --collect-only -q server/tests | awk -F:: '/^server\/tests\//{print $1}' | sort -u > server-files.txt
-          test -s server-files.txt
-          server_matrix=$(node .ci/ci.mjs shards --timings .ci/timings-server.json --files server-files.txt --count 2 --matrix)
-          echo "server_matrix=$server_matrix" >> "$GITHUB_OUTPUT"
 
   cpp-constraint:
     needs: plan
-    if: needs.plan.outputs.mode != 'affected'
+    if: needs.plan.outputs.run_cpp == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - name: Install compiler and ccache
-        run: sudo apt-get install -y g++-14 ccache
+        run: bash .ci/apt_install.sh g++-14 ccache
       - name: Restore ccache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-constraint-v2-g++14-${{ hashFiles('Makefile', 'third_party/xgrammar/**', 'engine/runtime/constraint_*') }}-${{ github.sha }}
+          key: ccache-constraint-v4-g++14-${{ hashFiles('Makefile', 'third_party/xgrammar/**', 'engine/runtime/constraint_*') }}-${{ github.sha }}
           restore-keys: |
-            ccache-constraint-v2-g++14-${{ hashFiles('Makefile', 'third_party/xgrammar/**', 'engine/runtime/constraint_*') }}-
-            ccache-constraint-v2-g++14-
+            ccache-constraint-v4-g++14-${{ hashFiles('Makefile', 'third_party/xgrammar/**', 'engine/runtime/constraint_*') }}-
+            ccache-constraint-v4-g++14-
       - name: Build and run constraint C++ tests
         env:
           CCACHE_DIR: ${{ runner.temp }}/ccache
@@ -127,30 +108,51 @@ jobs:
           CCACHE_NOHASHDIR: 'true'
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_SLOPPINESS: pch_defines,time_macros
-          CCACHE_MAXSIZE: 1G
+          CCACHE_COMPRESS: 'true'
+          CCACHE_COMPRESSLEVEL: '6'
+          CCACHE_MAXSIZE: 500M
         run: |
           mkdir -p "$CCACHE_DIR"
           ccache -z
-          targets=$(make -s print-constraint-build)
-          run_targets=$(make -s print-constraint-run)
-          make -j"$(nproc)" CXX="ccache g++-14" PYTHON=python SANITIZERS="$SANITIZERS" $targets
-          bash .ci/run_cpp_shard.sh "$(nproc)" $run_targets
+          targets_raw=$(make -s print-constraint-build)
+          run_targets_raw=$(make -s print-constraint-run)
+          if [ -n "$targets_raw" ]; then mapfile -t targets <<< "$targets_raw"; else targets=(); fi
+          if [ -n "$run_targets_raw" ]; then mapfile -t run_targets <<< "$run_targets_raw"; else run_targets=(); fi
+          # Compile and launch the heaviest binaries first so they overlap with the rest from t=0.
+          ordered_build_raw=$(python3 -c '
+          import sys
+          prio = {"build/tests/nemochonk/test_session": 0, "build/tests/constraint_test": 1, "build/tests/constraint_hostile_test": 2}
+          items = sorted(sys.argv[1:], key=lambda t: (prio.get(t, 10), t))
+          if items:
+              print("\n".join(items))
+          ' "${targets[@]}")
+          ordered_run_raw=$(python3 -c '
+          import sys
+          prio = {"build/tests/nemochonk/test_session": 0, "build/tests/constraint_test": 1, "build/tests/constraint_hostile_test": 2}
+          items = sorted(sys.argv[1:], key=lambda t: (prio.get(t, 10), t))
+          if items:
+              print("\n".join(items))
+          ' "${run_targets[@]}")
+          if [ -n "$ordered_build_raw" ]; then mapfile -t ordered_build <<< "$ordered_build_raw"; else ordered_build=(); fi
+          if [ -n "$ordered_run_raw" ]; then mapfile -t ordered_run <<< "$ordered_run_raw"; else ordered_run=(); fi
+          test "${#ordered_build[@]}" -gt 0
+          test "${#ordered_run[@]}" -gt 0
+          make -j"$(nproc)" CXX="ccache g++-14" CXXFLAGS="-O2 -g1" PYTHON=python SANITIZERS="$SANITIZERS" "${ordered_build[@]}"
+          bash .ci/run_cpp_shard.sh "$(nproc)" "${ordered_run[@]}"
           ccache -s
-      - name: Upload constraint helper binaries for Python tests
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Save ccache
+        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          name: constraint-bins
-          path: |
-            build/tests/constraint_text_check
-            build/tests/constraint_property_test
-          retention-days: 1
+          path: ${{ runner.temp }}/ccache
+          key: ccache-constraint-v4-g++14-${{ hashFiles('Makefile', 'third_party/xgrammar/**', 'engine/runtime/constraint_*') }}-${{ github.sha }}
 
   cpp:
     needs: plan
-    if: needs.plan.outputs.mode != 'affected'
+    if: needs.plan.outputs.run_cpp == 'true'
     name: cpp ${{ matrix.shard }}/${{ matrix.of }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.cpp_matrix) }}
@@ -160,15 +162,15 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install compiler and ccache
-        run: sudo apt-get install -y g++-14 ccache
+        run: bash .ci/apt_install.sh g++-14 ccache
       - name: Restore ccache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-cpp-s${{ matrix.shard }}-v2-g++14-${{ github.sha }}
+          key: ccache-cpp-s${{ matrix.shard }}-v4-g++14-${{ github.sha }}
           restore-keys: |
-            ccache-cpp-s${{ matrix.shard }}-v2-g++14-
-            ccache-cpp-
+            ccache-cpp-s${{ matrix.shard }}-v4-g++14-
       - name: Build and run C++ shard ${{ matrix.shard }}/${{ matrix.of }}
         env:
           CCACHE_DIR: ${{ runner.temp }}/ccache
@@ -176,33 +178,324 @@ jobs:
           CCACHE_NOHASHDIR: 'true'
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_SLOPPINESS: pch_defines,time_macros
-          CCACHE_MAXSIZE: 1G
+          CCACHE_COMPRESS: 'true'
+          CCACHE_COMPRESSLEVEL: '6'
+          CCACHE_MAXSIZE: 250M
           SHARD_FILES: ${{ toJSON(matrix.files) }}
+          SHARD_ID: ${{ matrix.shard }}
         run: |
           mkdir -p "$CCACHE_DIR"
           ccache -z
-          build_targets=$(python3 -c 'import json,os; print(" ".join(json.loads(os.environ["SHARD_FILES"])))')
-          make -j"$(nproc)" CXX="ccache g++-14" PYTHON=python SANITIZERS="$SANITIZERS" $build_targets
-          all_run=$(make -s print-cpp-non-constraint-run)
-          shard_run=$(python3 -c '
+          # Build heaviest TUs first so long cold compiles start at t=0 across all cores.
+          build_targets_raw=$(python3 -c '
+          import json, os
+          timings = json.load(open(".ci/timings-cpp.json")).get("files", {})
+          files = json.loads(os.environ["SHARD_FILES"])
+          files.sort(key=lambda t: (-float(timings.get(t, 0.0)), t))
+          if files:
+              print("\n".join(files))
+          ')
+          if [ -n "$build_targets_raw" ]; then mapfile -t build_targets <<< "$build_targets_raw"; else build_targets=(); fi
+          test "${#build_targets[@]}" -gt 0
+          make -j"$(nproc)" CXX="ccache g++-14" CXXFLAGS="-O2 -g1" PYTHON=python SANITIZERS="$SANITIZERS" "${build_targets[@]}"
+          all_run_raw=$(make -s print-cpp-non-constraint-run)
+          if [ -n "$all_run_raw" ]; then mapfile -t all_run <<< "$all_run_raw"; else all_run=(); fi
+          test "${#all_run[@]}" -gt 0
+          shard_run_raw=$(python3 -c '
           import json, os, sys
           shard = set(json.loads(os.environ["SHARD_FILES"]))
           timings = json.load(open(".ci/timings-cpp.json")).get("files", {})
           runnable = [t for t in sys.argv[1:] if t in shard]
           runnable.sort(key=lambda t: (-float(timings.get(t, 0.0)), t))
-          print(" ".join(runnable))
-          ' $all_run)
-          if [ -n "$shard_run" ]; then
-            bash .ci/run_cpp_shard.sh "$(nproc)" $shard_run
+          if runnable:
+              print("\n".join(runnable))
+          ' "${all_run[@]}")
+          if [ -n "$shard_run_raw" ]; then mapfile -t shard_run <<< "$shard_run_raw"; else shard_run=(); fi
+          if [ "${#shard_run[@]}" -gt 0 ]; then
+            bash .ci/run_cpp_shard.sh "$(nproc)" "${shard_run[@]}"
           fi
-          if printf '%s\n' $build_targets | grep -qx 'build/tests/draft_vocab_test'; then
+          if printf '%s\n' "${build_targets[@]}" | grep -qx 'build/tests/draft_vocab_test'; then
             build/tests/draft_vocab_test tests/data/draft/blocks65536.txt
           fi
           ccache -s
+      - name: Save ccache
+        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-cpp-s${{ matrix.shard }}-v4-g++14-${{ github.sha }}
+
+  rust-build:
+    needs: plan
+    if: needs.plan.outputs.run_rust_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install image codec dev headers
+        run: bash .ci/apt_install.sh libjpeg-turbo8-dev zlib1g-dev libwebp-dev
+      - name: Restore Cargo registry and build cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target
+          key: cargo-build-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            cargo-build-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-
+      - name: Build unified crucible binary
+        run: |
+          cargo fetch --manifest-path rust/Cargo.toml --locked
+          cargo build --manifest-path rust/Cargo.toml --locked -p crucible-server --bin crucible
+          mkdir -p build
+          cp rust/target/debug/crucible build/crucible
+      - name: Upload unified crucible binary for Python CLI tests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crucible-bin
+          path: build/crucible
+          retention-days: 1
+      - name: Prune workspace artifacts before cache save
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        run: cargo clean --manifest-path rust/Cargo.toml -p crucible-ffi -p crucible-chat -p crucible-server
+      - name: Save Cargo registry and build cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target
+          key: cargo-build-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
+
+  rust-clippy:
+    needs: plan
+    if: needs.plan.outputs.run_rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Install C++ compiler, ccache, and image codec dev headers
+        run: bash .ci/apt_install.sh g++-14 ccache libjpeg-turbo8-dev zlib1g-dev libwebp-dev
+      - name: Restore Cargo registry and clippy cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target
+          key: cargo-clippy-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            cargo-clippy-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-
+      - name: Restore ccache
+        id: ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-rust-v2-g++14-${{ github.sha }}
+          restore-keys: |
+            ccache-rust-v2-g++14-
+      - name: Run Rust clippy
+        env:
+          CXX: g++-14
+          CC: gcc
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CCACHE_COMPILERCHECK: content
+          CCACHE_NOHASHDIR: 'true'
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_SLOPPINESS: pch_defines,time_macros
+          CCACHE_COMPRESS: 'true'
+          CCACHE_COMPRESSLEVEL: '6'
+          CCACHE_MAXSIZE: 500M
+        run: |
+          mkdir -p "$CCACHE_DIR" "$RUNNER_TEMP/ccache-bin"
+          ln -sf "$(command -v ccache)" "$RUNNER_TEMP/ccache-bin/g++-14"
+          ln -sf "$(command -v ccache)" "$RUNNER_TEMP/ccache-bin/gcc"
+          ln -sf "$(command -v ccache)" "$RUNNER_TEMP/ccache-bin/cc"
+          export PATH="$RUNNER_TEMP/ccache-bin:$PATH"
+          ccache -z
+          rustup component add clippy || true
+          cargo fetch --manifest-path rust/Cargo.toml --locked
+          cargo clippy --manifest-path rust/Cargo.toml --locked --all-targets -- -D warnings
+          ccache -s
+      - name: Prune workspace artifacts before cache save
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        run: cargo clean --manifest-path rust/Cargo.toml -p crucible-ffi -p crucible-chat -p crucible-server
+      - name: Save Cargo registry and clippy cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target
+          key: cargo-clippy-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
+
+  rust-test:
+    needs: plan
+    if: needs.plan.outputs.run_rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Install C++ compiler, ccache, and image codec dev headers
+        run: bash .ci/apt_install.sh g++-14 ccache libjpeg-turbo8-dev zlib1g-dev libwebp-dev
+      - name: Restore Cargo registry and test cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target
+          key: cargo-test-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            cargo-test-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-
+      - name: Restore ccache
+        id: ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-rust-v2-g++14-${{ github.sha }}
+          restore-keys: |
+            ccache-rust-v2-g++14-
+      - name: Run Rust unit and integration tests
+        env:
+          CXX: g++-14
+          CC: gcc
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CCACHE_COMPILERCHECK: content
+          CCACHE_NOHASHDIR: 'true'
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_SLOPPINESS: pch_defines,time_macros
+          CCACHE_COMPRESS: 'true'
+          CCACHE_COMPRESSLEVEL: '6'
+          CCACHE_MAXSIZE: 500M
+        run: |
+          mkdir -p "$CCACHE_DIR" "$RUNNER_TEMP/ccache-bin"
+          ln -sf "$(command -v ccache)" "$RUNNER_TEMP/ccache-bin/g++-14"
+          ln -sf "$(command -v ccache)" "$RUNNER_TEMP/ccache-bin/gcc"
+          ln -sf "$(command -v ccache)" "$RUNNER_TEMP/ccache-bin/cc"
+          export PATH="$RUNNER_TEMP/ccache-bin:$PATH"
+          ccache -z
+          cargo fetch --manifest-path rust/Cargo.toml --locked
+          cargo test --manifest-path rust/Cargo.toml --locked
+          ccache -s
+      - name: Prune workspace artifacts before cache save
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        run: cargo clean --manifest-path rust/Cargo.toml -p crucible-ffi -p crucible-chat -p crucible-server
+      - name: Save Cargo registry and test cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target
+          key: cargo-test-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
+      - name: Save ccache
+        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-rust-v2-g++14-${{ github.sha }}
+
+  rust-asan:
+    needs: plan
+    if: needs.plan.outputs.run_rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Install C++ compiler, ccache, and image codec dev headers
+        run: bash .ci/apt_install.sh g++-14 ccache libjpeg-turbo8-dev zlib1g-dev libwebp-dev
+      - name: Restore Cargo registry and ASan cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target-asan
+          key: cargo-asan-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            cargo-asan-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-
+      - name: Restore ccache
+        id: ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-rust-asan-v2-g++14-${{ github.sha }}
+          restore-keys: |
+            ccache-rust-asan-v2-g++14-
+      - name: Run Rust ASan/UBSan suite
+        env:
+          CXX: g++-14
+          CC: gcc
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CCACHE_COMPILERCHECK: content
+          CCACHE_NOHASHDIR: 'true'
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_SLOPPINESS: pch_defines,time_macros
+          CCACHE_COMPRESS: 'true'
+          CCACHE_COMPRESSLEVEL: '6'
+          CCACHE_MAXSIZE: 500M
+        run: |
+          mkdir -p "$CCACHE_DIR" "$RUNNER_TEMP/ccache-bin"
+          ln -sf "$(command -v ccache)" "$RUNNER_TEMP/ccache-bin/g++-14"
+          ln -sf "$(command -v ccache)" "$RUNNER_TEMP/ccache-bin/gcc"
+          ln -sf "$(command -v ccache)" "$RUNNER_TEMP/ccache-bin/cc"
+          export PATH="$RUNNER_TEMP/ccache-bin:$PATH"
+          ccache -z
+          cargo fetch --manifest-path rust/Cargo.toml --locked
+          CARGO_TARGET_DIR="$PWD/rust/target-asan" bash rust/test_sanitized.sh
+          ccache -s
+      - name: Prune workspace artifacts before cache save
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        run: CARGO_TARGET_DIR="$PWD/rust/target-asan" cargo clean --manifest-path rust/Cargo.toml -p crucible-ffi -p crucible-chat -p crucible-server
+      - name: Save Cargo registry and ASan cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target-asan
+          key: cargo-asan-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
+      - name: Save ccache
+        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-rust-asan-v2-g++14-${{ github.sha }}
 
   pytest-tests:
-    needs: [plan, cpp-constraint]
-    if: needs.plan.outputs.mode != 'affected'
+    needs: [plan, rust-build]
+    if: |
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.run_pytest == 'full' &&
+      (needs.plan.outputs.run_rust_build != 'true' || needs.rust-build.result == 'success')
     name: tests ${{ matrix.shard }}/${{ matrix.of }}
     runs-on: ubuntu-24.04
     timeout-minutes: 8
@@ -215,7 +508,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install tested C++ compiler
-        run: sudo apt-get install -y g++-14
+        run: bash .ci/apt_install.sh g++-14
       - name: Cache Python CPU venv
         id: venv
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -228,19 +521,22 @@ jobs:
           python -m venv .venv-ci
           .venv-ci/bin/python -m pip install --upgrade pip
           .venv-ci/bin/python -m pip install -r requirements-cpu.txt
-      - name: Download constraint helper binaries
+      - name: Download unified crucible binary
+        if: needs.plan.outputs.run_rust_build == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: constraint-bins
-          path: build/tests
+          name: crucible-bin
+          path: build
       - name: Run tests/ shard ${{ matrix.shard }}/${{ matrix.of }}
         env:
           CXX: g++-14
           SHARD_FILES: ${{ toJSON(matrix.files) }}
           SHARD_ID: ${{ matrix.shard }}
         run: |
-          chmod +x build/tests/constraint_text_check build/tests/constraint_property_test
-          mapfile -t files < <(python3 -c 'import json,os; print("\n".join(json.loads(os.environ["SHARD_FILES"])))')
+          [ -f build/crucible ] && chmod +x build/crucible
+          files_raw=$(python3 -c 'import json,os; files=json.loads(os.environ["SHARD_FILES"]); print("\n".join(files)) if files else None')
+          if [ -n "$files_raw" ]; then mapfile -t files <<< "$files_raw"; else files=(); fi
+          test "${#files[@]}" -gt 0
           .venv-ci/bin/python -m pytest -q -p no:cacheprovider -n auto -o junit_family=xunit1 --junitxml="report-tests-${SHARD_ID}.xml" "${files[@]}"
       - if: github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -249,55 +545,9 @@ jobs:
           path: report-tests-${{ matrix.shard }}.xml
           retention-days: 1
 
-  pytest-server:
-    needs: [plan, cpp-constraint]
-    if: needs.plan.outputs.mode != 'affected'
-    name: server ${{ matrix.shard }}/${{ matrix.of }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 8
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.server_matrix) }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: '3.12'
-      - name: Cache Python CPU venv
-        id: venv
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .venv-ci
-          key: venv-cpu-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('requirements-cpu.txt') }}
-      - name: Install CPU dependencies
-        if: steps.venv.outputs.cache-hit != 'true'
-        run: |
-          python -m venv .venv-ci
-          .venv-ci/bin/python -m pip install --upgrade pip
-          .venv-ci/bin/python -m pip install -r requirements-cpu.txt
-      - name: Download constraint helper binaries
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: constraint-bins
-          path: build/tests
-      - name: Run server/tests/ shard ${{ matrix.shard }}/${{ matrix.of }}
-        env:
-          SHARD_FILES: ${{ toJSON(matrix.files) }}
-          SHARD_ID: ${{ matrix.shard }}
-        run: |
-          chmod +x build/tests/constraint_text_check build/tests/constraint_property_test
-          mapfile -t files < <(python3 -c 'import json,os; print("\n".join(json.loads(os.environ["SHARD_FILES"])))')
-          .venv-ci/bin/python -m pytest -q -p no:cacheprovider -n auto -o junit_family=xunit1 --junitxml="report-server-${SHARD_ID}.xml" "${files[@]}"
-      - if: github.ref == 'refs/heads/main'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: report-server-${{ matrix.shard }}
-          path: report-server-${{ matrix.shard }}.xml
-          retention-days: 1
-
   misc-and-reference:
     needs: plan
-    if: needs.plan.outputs.mode != 'affected'
+    if: needs.plan.outputs.run_misc == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
@@ -321,15 +571,21 @@ jobs:
           .venv-ref/bin/python -m pip install 'safetensors>=0.4,<1'
       - name: Run tools, bench, and reference tests
         run: |
-          .venv-ref/bin/python -m pytest -q -p no:cacheprovider tools/tests/test_isa_diff.py
+          .venv-ref/bin/python -m pytest -q -p no:cacheprovider tools/tests
+          .venv-ref/bin/python -m pytest -q -p no:cacheprovider tools/bf16
           .venv-ref/bin/python -m pytest -q -p no:cacheprovider tools/ngram16
           .venv-ref/bin/python -m unittest discover -s bench/suite -p 'test_*.py'
-          .venv-ref/bin/python -m pytest -q ref/test_exl3_ref.py ref/test_prefill.py ref/test_vision_ref.py
+          .venv-ref/bin/python -m pytest -q -p no:cacheprovider ref --ignore=ref/test_quality_formats.py --ignore=ref/test_vision_hf.py
           make test-reference PYTHON=.venv-ref/bin/python
 
   affected:
-    needs: plan
-    if: github.event_name == 'pull_request' && needs.plan.outputs.mode == 'affected'
+    needs: [plan, rust-build]
+    if: |
+      !cancelled() &&
+      github.event_name == 'pull_request' &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.run_pytest == 'affected' &&
+      (needs.plan.outputs.run_rust_build != 'true' || needs.rust-build.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
@@ -349,17 +605,32 @@ jobs:
           python -m venv .venv-ci
           .venv-ci/bin/python -m pip install --upgrade pip
           .venv-ci/bin/python -m pip install -r requirements-cpu.txt
+      - name: Install tested C++ compiler
+        if: needs.plan.outputs.run_affected_cxx == 'true'
+        run: bash .ci/apt_install.sh g++-14
+      - name: Download unified crucible binary
+        if: needs.plan.outputs.run_rust_build == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: crucible-bin
+          path: build
       - name: Run affected Python tests
         env:
           AFFECTED_FILES: ${{ needs.plan.outputs.affected_tests }}
+          RUN_AFFECTED_CXX: ${{ needs.plan.outputs.run_affected_cxx }}
         run: |
-          mapfile -t files < <(python3 -c 'import json,os; print("\n".join(json.loads(os.environ["AFFECTED_FILES"])))')
+          [ -f build/crucible ] && chmod +x build/crucible
+          if [ "$RUN_AFFECTED_CXX" = true ]; then
+            export CXX=g++-14
+          fi
+          files_raw=$(python3 -c 'import json,os; files=json.loads(os.environ["AFFECTED_FILES"]); print("\n".join(files)) if files else None')
+          if [ -n "$files_raw" ]; then mapfile -t files <<< "$files_raw"; else files=(); fi
           test "${#files[@]}" -gt 0
           .venv-ci/bin/python -m pytest -q -p no:cacheprovider -n auto "${files[@]}"
 
   timings:
     if: github.ref == 'refs/heads/main'
-    needs: [pytest-tests, pytest-server]
+    needs: [pytest-tests]
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
@@ -367,52 +638,96 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
+      - name: Check existing timings cache
+        id: timings-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci/timings-tests.json
+          key: ci-timings-tests-v4-${{ github.sha }}
+          lookup-only: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: report-tests-*
           path: reports/tests
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: report-server-*
-          path: reports/server
-      - name: Record per-file timings
+      - name: Record per-file pytest timings
         run: |
           node .ci/ci.mjs timings reports/tests/*/report-tests-*.xml --out .ci/timings-tests.json
-          node .ci/ci.mjs timings reports/server/*/report-server-*.xml --out .ci/timings-server.json
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Save latest pytest timings
+        if: github.ref == 'refs/heads/main' && steps.timings-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            .ci/timings-tests.json
-            .ci/timings-server.json
-          key: ci-timings-v1-${{ github.sha }}
+          path: .ci/timings-tests.json
+          key: ci-timings-tests-v4-${{ github.sha }}
 
   tests-ok:
-    needs: [plan, cpp-constraint, cpp, pytest-tests, pytest-server, misc-and-reference, affected]
+    needs: [plan, cpp-constraint, cpp, rust-build, rust-clippy, rust-test, rust-asan, pytest-tests, misc-and-reference, affected]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
       - name: Enforce required test results
         env:
-          MODE: ${{ needs.plan.outputs.mode }}
+          EVENT: ${{ github.event_name }}
+          RUN_CPP: ${{ needs.plan.outputs.run_cpp }}
+          RUN_RUST: ${{ needs.plan.outputs.run_rust }}
+          RUN_RUST_BUILD: ${{ needs.plan.outputs.run_rust_build }}
+          RUN_PYTEST: ${{ needs.plan.outputs.run_pytest }}
+          RUN_MISC: ${{ needs.plan.outputs.run_misc }}
           PLAN: ${{ needs.plan.result }}
           CPP_CONSTRAINT: ${{ needs.cpp-constraint.result }}
           CPP: ${{ needs.cpp.result }}
+          RUST_BUILD: ${{ needs.rust-build.result }}
+          RUST_CLIPPY: ${{ needs.rust-clippy.result }}
+          RUST_TEST: ${{ needs.rust-test.result }}
+          RUST_ASAN: ${{ needs.rust-asan.result }}
           TESTS: ${{ needs.pytest-tests.result }}
-          SERVER: ${{ needs.pytest-server.result }}
           MISC: ${{ needs.misc-and-reference.result }}
           AFFECTED: ${{ needs.affected.result }}
         run: |
           test "$PLAN" = success
-          if [ "$MODE" = affected ]; then
-            test "$AFFECTED" = success
-          else
+          if [ "$EVENT" != pull_request ]; then
+            test "$RUN_CPP" = true
+            test "$RUN_RUST" = true
+            test "$RUN_RUST_BUILD" = true
+            test "$RUN_PYTEST" = full
+            test "$RUN_MISC" = true
+          fi
+          ran=0
+          if [ "$RUN_CPP" = true ]; then
             test "$CPP_CONSTRAINT" = success
             test "$CPP" = success
-            test "$TESTS" = success
-            test "$SERVER" = success
-            test "$MISC" = success
+            ran=1
           fi
+          if [ "$RUN_RUST_BUILD" = true ]; then
+            test "$RUST_BUILD" = success
+            ran=1
+          fi
+          if [ "$RUN_RUST" = true ]; then
+            test "$RUST_CLIPPY" = success
+            test "$RUST_TEST" = success
+            test "$RUST_ASAN" = success
+            ran=1
+          fi
+          case "$RUN_PYTEST" in
+            full)
+              test "$TESTS" = success
+              ran=1
+              ;;
+            affected)
+              test "$AFFECTED" = success
+              ran=1
+              ;;
+            none) ;;
+            *)
+              echo "error: invalid run_pytest=$RUN_PYTEST" >&2
+              exit 1
+              ;;
+          esac
+          if [ "$RUN_MISC" = true ]; then
+            test "$MISC" = success
+            ran=1
+          fi
+          test "$ran" = 1
 
 # GPU gates need the dedicated machine, checkpoints, and the shared queue.
 # Never run untrusted pull-request code on that machine through this workflow.

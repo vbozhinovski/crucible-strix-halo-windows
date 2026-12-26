@@ -15,13 +15,13 @@
 namespace crucible {
 constexpr int kTileRm = 12;                         // row tiles per item: tile_rows 192
 constexpr int kTileRows = 16 * kTileRm;
+constexpr int kPcRingUnits = 16;
 constexpr int kTileFxLead = 32;
 inline int PrefillTileFxLead() { return kTileFxLead; }
 inline bool PrefillMoeTileShape(PrefillGemmShape g, bool half_pd, int kmax) {
   return g.packed && g.rm == 6 && half_pd && PrefillMoeTileKmax(kmax);
 }
 constexpr bool kPrefillMoePc = true;
-constexpr bool PrefillMoePcKmax(int kmax) { return kmax == 5 || kmax == 6; }
 constexpr bool PrefillMoePcOn(int kmax) { return kPrefillMoePc && PrefillMoePcKmax(kmax); }
 
 #if defined(MODULAR_BUILD) && !defined(MODULAR_MOE_TILE_TU) && !defined(MODULAR_MOE_TILE_PAIR_LO_TU) && !defined(MODULAR_MOE_TILE_PAIR_HI_TU) && !defined(MODULAR_MOE_TILE_PAIR_K75_TU)
@@ -97,9 +97,9 @@ constexpr bool TileAStoresBankFree(int p) {
 // Switch (compile time): true puts plane 1 16 words past a whole plane (the A stores have no bank conflict);
 // false gives the old 32-word skew. Only LDS addresses change: the same bytes go to the same WMMA operands in the same
 // order, so the outputs are bitwise equal. MUT kTileMutPlane32 (bench only) is the old skew with the switch on.
-// OFF: the LDS bank bench of Nov 24 (layer 24, 16,512 rows) gave a MoE save of -0.56%, below the kill line of
-// 1.25%, so the engine keeps the 32-word skew (the trunk device code).
-constexpr bool kTileAPlaneSkew16 = false;
+// OFF (Flash-Next; enabled on Qwen4): the LDS bank bench of Nov 24 (layer 24, 16,512 rows) gave a MoE save of -0.56%,
+// below the kill line of 1.25%, so Flash-Next keeps the 32-word skew (the trunk device code).
+constexpr bool kTileAPlaneSkew16 = true;
 constexpr int kTileMutPlane32 = 35;
 template <int MUT> constexpr int TileAPlane() {
   return 16 * kTileRm * 4 + (kTileAPlaneSkew16 && MUT != kTileMutPlane32 ? 16 : 32);
@@ -384,6 +384,7 @@ template <int KMAX, class F> __device__ __forceinline__ void TileDispatchK(int K
     if (K == 2) f(integral_constant<int, 2>{});
     else if (K == 25) f(integral_constant<int, 25>{});
     else if (K == 3) f(integral_constant<int, 3>{});
+    else if (K == 5) f(integral_constant<int, 5>{});
     else if (K == 6) f(integral_constant<int, 6>{});
     else __builtin_trap();
   } else {
@@ -393,6 +394,11 @@ template <int KMAX, class F> __device__ __forceinline__ void TileDispatchK(int K
     else if constexpr (KMAX == 6) { if (K == 6) f(integral_constant<int, 6>{}); else __builtin_trap(); }
     else if constexpr (KMAX == kPrefillMoeK7Half) {
       if (K == 7) f(integral_constant<int, 7>{});
+      else if (K == 35) f(integral_constant<int, 35>{});
+      else __builtin_trap();
+    }
+    else if constexpr (KMAX == kPrefillMoeK8Half) {
+      if (K == 8) f(integral_constant<int, 8>{});
       else if (K == 35) f(integral_constant<int, 35>{});
       else __builtin_trap();
     }
@@ -720,6 +726,161 @@ __device__ __forceinline__ void TileBodyPipe(const Exl3GemmJob& j, int m0, int b
 __device__ __forceinline__ int TileLive(int L, int g) { return L > g ? min(kTileSlots, (L - g + 3) / 4) : 0; }
 
 // ---- down projection (fp16 pd, the RM6 HALF kernels' store) ----
+//
+// Cleaned 20,736 B LDS zero-spill down body (MUT == 0):
+//   - Conflict-free 128-word XOR-swizzled B tiles: 8 * 128 = 1,024 words/buf (saves 33% vs kGemmBStride=12)
+//   - Conflict-free 16-word-skewed A planes: 2 * (192 * 4 + 16) = 1,568 words/buf
+//   - Total LDS: 2 * (1,024 + 1,568) * 4 = 20,736 B (down from 25,088 B, guaranteeing 3+ WGs/SIMD)
+//   - Unified single body eliminates 4-way NLive code duplication and outer v_mov bloat; aux=0 weights preserved.
+constexpr int kTileCleanBWords = 8 * 128;              // 1,024 words = 4,096 B
+constexpr int kTileCleanAPlane = 16 * kTileRm * 4 + 16;  // 784 words (16-word bank-free skew)
+constexpr int kTileCleanAWords = 2 * kTileCleanAPlane;   // 1,568 words = 6,272 B
+constexpr int kTileCleanTotalWords = 2 * (kTileCleanBWords + kTileCleanAWords);  // 5,184 words = 20,736 B
+
+__device__ __forceinline__ void TileStoreBSwizzled(const __half2 p[4], uint32_t* w, int lane) {
+  const int q = lane & 3;
+  const int c = lane >> 2;
+  const int sw0 = ((c >> 2) & 1) << 2;
+  const int sw1 = (((c + 8) >> 2) & 1) << 2;
+  w[c * 8 + (q ^ sw0)] = *reinterpret_cast<const uint32_t*>(&p[0]);
+  w[c * 8 + ((q + 4) ^ sw0)] = *reinterpret_cast<const uint32_t*>(&p[1]);
+  w[(c + 8) * 8 + (q ^ sw1)] = *reinterpret_cast<const uint32_t*>(&p[2]);
+  w[(c + 8) * 8 + ((q + 4) ^ sw1)] = *reinterpret_cast<const uint32_t*>(&p[3]);
+}
+
+__device__ __forceinline__ GemmH16 TileLoadBSwizzled(const uint32_t* w, int lane) {
+  using U4 = uint32_t __attribute__((ext_vector_type(4)));
+  GemmH16 bf;
+  auto* bp = reinterpret_cast<U4*>(&bf);
+  const int c = lane & 15;
+  const int sw = (c >> 2) & 1;
+  const auto* sp = reinterpret_cast<const U4*>(w + c * 8);
+  bp[0] = sp[sw];
+  bp[1] = sp[1 ^ sw];
+  return bf;
+}
+
+template <int K>
+__device__ __forceinline__ void TileDownCleanItem(const Exl3GemmJob& j, const Exl3GemmItem& it, int live,
+                                                  uint32_t* lds) {
+  constexpr int T = TileDwords(K);
+  using U2 = uint32_t __attribute__((ext_vector_type(2)));
+  using U4 = uint32_t __attribute__((ext_vector_type(4)));
+  const int lane = threadIdx.x & 31, w = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int cg = (w >> 2) & 1, g = TileGroup(w), A = j.I / 16;
+
+  // Keep LaneWindow<K> inside the active K branch to avoid hoisting all K offsets across the outer loop.
+  int win_lane = lane;
+  asm volatile("" : "+v"(win_lane));
+  const LaneWindow<K> win(win_lane);
+  const auto rs = StreamRsrc(j.tiles + static_cast<size_t>(it.b0 + w) * A * T, static_cast<uint32_t>(A * T * 4));
+  const uint32_t o0 = static_cast<uint32_t>(win.d0 * 4);
+  const uint32_t o1 = static_cast<uint32_t>(((win.d0 + 1) % T) * 4);
+  const uint32_t o2 = static_cast<uint32_t>(((win.d0 + 2) % T) * 4);
+  const uint32_t xbytes = static_cast<uint32_t>(j.Xrows) * static_cast<uint32_t>(j.I) * 2u;
+  const auto xrs = StreamRsrc(reinterpret_cast<const uint32_t*>(j.x), xbytes);
+  const uint32_t astep = static_cast<uint32_t>(j.Xrows) * 32u;
+
+  constexpr int kChunks = 3;
+  uint32_t xo[kChunks], so[kChunks];
+#pragma unroll
+  for (int q = 0; q < kChunks; ++q) {
+    const int c = threadIdx.x + 256 * q, row = it.m0 + (c >> 2);
+    xo[q] = (row < j.M ? static_cast<uint32_t>(row) * 32u : xbytes) + static_cast<uint32_t>((c & 3) * 8);
+    so[q] = static_cast<uint32_t>(((c & 3) >> 1) * kTileCleanAPlane + (c >> 2) * 4 + (c & 1) * 2);
+  }
+
+  uint32_t* mine = lds + w * 128;
+  const uint32_t* bsrc = lds + (cg * kTileCols) * 128;
+  uint32_t* abase = lds + 2 * kTileCleanBWords;
+  const uint32_t* aread = abase + (g * 16 + (lane & 15)) * 4;
+
+  GemmF8 acc[kTileSlots][kTileCols] = {};
+  U2 st[kChunks];
+  uint32_t raw[3];
+
+  auto aload = [&](int a) {
+    const uint32_t at = static_cast<uint32_t>(a) * astep;
+#pragma unroll
+    for (int q = 0; q < kChunks; ++q) st[q] = __builtin_amdgcn_raw_buffer_load_b64(xrs, xo[q], at, kCacheDefault);
+  };
+  auto astore = [&](int P) {
+    uint32_t* d = abase + P * kTileCleanAWords;
+#pragma unroll
+    for (int q = 0; q < kChunks; ++q) *reinterpret_cast<U2*>(d + so[q]) = st[q];
+  };
+  auto wload = [&](int a) {
+    const uint32_t at = static_cast<uint32_t>(a * T * 4);
+    raw[0] = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, at, kCacheDefault);
+    raw[1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, at, kCacheDefault);
+    raw[2] = K >= 5 ? __builtin_amdgcn_raw_buffer_load_b32(rs, o2, at, kCacheDefault) : 0u;
+  };
+
+  wload(0);
+  aload(0);
+  {
+    __half2 p[4];
+    TileDecodeBody<K, 0>(raw[0], raw[1], raw[2], win.shift, p);
+    TileStoreBSwizzled(p, mine, lane);
+  }
+  wload(1);
+  astore(0);
+  aload(1);
+  GemmGroupSync();
+
+  for (int a = 0; a < A; ++a) {
+    const int P = a & 1;
+    const int NP = P ^ 1;
+    astore(NP);
+    __builtin_amdgcn_sched_barrier(0);
+    aload(a + 2);
+    __builtin_amdgcn_sched_barrier(0);
+    {
+      __half2 p[4];
+      TileDecodeBody<K, 0>(raw[0], raw[1], raw[2], win.shift, p);
+      TileStoreBSwizzled(p, mine + NP * kTileCleanBWords, lane);
+    }
+    __builtin_amdgcn_sched_barrier(0);
+    wload(a + 2);
+    __builtin_amdgcn_sched_barrier(0);
+
+    GemmH16 afr[kTileSlots];
+#pragma unroll
+    for (int i = 0; i < kTileSlots; ++i) {
+      auto* ap = reinterpret_cast<U4*>(&afr[i]);
+      const uint32_t* sp = aread + P * kTileCleanAWords + i * 64 * 4;
+      ap[0] = *reinterpret_cast<const U4*>(sp);
+      ap[1] = *reinterpret_cast<const U4*>(sp + kTileCleanAPlane);
+    }
+    const uint32_t* bp = bsrc + P * kTileCleanBWords;
+#pragma unroll
+    for (int c = 0; c < kTileCols; ++c) {
+      const GemmH16 bf = TileLoadBSwizzled(bp + c * 128, lane);
+#pragma unroll
+      for (int i = 0; i < kTileSlots; ++i) {
+        acc[i][c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afr[i], bf, acc[i][c]);
+      }
+    }
+    GemmGroupSync();
+  }
+
+  const auto ps = StreamRsrc(reinterpret_cast<const uint32_t*>(j.partial), static_cast<uint32_t>(j.M) * j.O * 2u);
+#pragma unroll
+  for (int i = 0; i < kTileSlots; ++i) {
+    if (i >= live) break;
+#pragma unroll
+    for (int c = 0; c < kTileCols; ++c) {
+      const uint32_t po = ((uint32_t)(it.m0 + (g + 4 * i) * 16 + lane / 16) * j.O + (it.b0 + cg * kTileCols + c) * 16 +
+                           (lane & 15)) * 2;
+#pragma unroll
+      for (int z = 0; z < 8; ++z) {
+        const float v = acc[i][c][z];
+        const __half h = __float2half(fabsf(v) > 65504.f ? copysignf(65504.f, v) : v);
+        __builtin_amdgcn_raw_buffer_store_b16(__half_as_ushort(h), ps, po + (uint32_t)(2 * z) * j.O * 2, 0, 0);
+      }
+    }
+  }
+}
 
 template <int K, int N, int MUT>
 __device__ __forceinline__ void TileDownItem(const Exl3GemmJob& j, const Exl3GemmItem& it, uint32_t* lds) {
@@ -755,9 +916,10 @@ __device__ __forceinline__ void TileDownItem(const Exl3GemmJob& j, const Exl3Gem
 
 // Down items of 192 rows x 128 columns (PrefillDownItems with tile_rows 192), 8 waves. MUT: bench only.
 template <int KMAX, int MUT = 0>
-__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8)))
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(PrefillMinWaves(8))))
 PrefillMoeTileDownKernel(const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count) {
-  __shared__ __attribute__((aligned(16))) uint32_t lds[TileLoopWords(1)];
+  constexpr int kDownLdsWords = (MUT == 0) ? kTileCleanTotalWords : TileLoopWords(1);
+  __shared__ __attribute__((aligned(16))) uint32_t lds[kDownLdsWords];
   const int n = PrefillUniform(*count);
   const int g = TileGroup(__builtin_amdgcn_readfirstlane(threadIdx.x >> 5));
   for (int i = blockIdx.x; i < n; i += gridDim.x) {
@@ -766,17 +928,31 @@ PrefillMoeTileDownKernel(const Exl3GemmJob* jobs, const Exl3GemmItem* items, con
     const int live = TileLive((min(16 * kTileRm, j.M - it.m0) + 15) / 16, g);
     TileDispatchK<KMAX>(j.K, [&](auto kc) {
       constexpr int K = decltype(kc)::value;
-      switch (live) {
-        case 0: TileDownItem<K, 0, MUT>(j, it, lds); break;
-        case 1: TileDownItem<K, 1, MUT>(j, it, lds); break;
-        case 2: TileDownItem<K, 2, MUT>(j, it, lds); break;
-        default: TileDownItem<K, 3, MUT>(j, it, lds); break;
+      if constexpr (MUT == 0) {
+        TileDownCleanItem<K>(j, it, live, lds);
+      } else {
+        switch (live) {
+          case 0: TileDownItem<K, 0, MUT>(j, it, lds); break;
+          case 1: TileDownItem<K, 1, MUT>(j, it, lds); break;
+          case 2: TileDownItem<K, 2, MUT>(j, it, lds); break;
+          default: TileDownItem<K, 3, MUT>(j, it, lds); break;
+        }
       }
     });
   }
 }
 
 // ---- gate/up with the mid step (the M1 epilogue arithmetic) ----
+
+// threadIdx.x through an empty volatile asm. The queue loop's lane values (X claims, epilogue) then depend on a value
+// that LICM cannot hoist out of the loop, so none of them stays live through the k loop next to the 96 accumulators.
+// With plain threadIdx.x the compiler hoisted them to the kernel entry, and the consumer k loop spilled every
+// accumulator to scratch (492 bytes per lane at the 144-VGPR budget; the k loop alone needs 140).
+__device__ __forceinline__ int PcTid() {
+  int t = threadIdx.x;
+  asm volatile("" : "+v"(t));
+  return t;
+}
 
 // After the k loop: per round q, row tiles 2q and 2q + 1 (row groups 2 (q & 1) and 2 (q & 1) + 1, slot q / 2)
 // go to the stage (gate 128 | up 128 | pad per row), then each of the 16 waves runs the mid step on 2 of the
@@ -785,7 +961,7 @@ PrefillMoeTileDownKernel(const Exl3GemmJob* jobs, const Exl3GemmItem* items, con
 template <int N, int MUT>
 __device__ __forceinline__ void TilePairEpilogue(const PrefillMoe& a, int e, int M, int m0, int b0,
                                                  const GemmF8 (&acc)[kTileSlots][kTileCols], float* stage) {
-  const int lane = threadIdx.x & 31, w = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int t = PcTid(), lane = t & 31, w = __builtin_amdgcn_readfirstlane(t >> 5);
   const int side = w >> 3, cg = (w >> 2) & 1, g = TileGroup(w), c = b0 * 16 + lane * 4;
   __half gs[4], us[4], ds[4];
   LinScaleLane(PrefillUniform(a.gu[e * 2].svh), c, gs);
@@ -818,13 +994,13 @@ __device__ __forceinline__ void TilePairEpilogue(const PrefillMoe& a, int e, int
       const float* up = stage + lr * kPairPad + (MUT == 2 ? 0 : 128) + lane * 4;
       float gv[4], uv[4];
       // Wht128, not the DPP form: on ROCm 10.1 the DPP form raises the scratch of this kernel (KMAX 5: 68 -> 228 B).
-      LinOutLane(gp, gs, gv);
-      LinOutLane(up, us, uv);
+      LinOutLaneAt(gp, gs, gv, lane);
+      LinOutLaneAt(up, us, uv, lane);
       // PrefillMoeMidKernel's expression: RoundH(RoundH(Silu(g) * u) * suh).
       float s[4], v[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i) s[i] = Silu(gv[i]) * uv[i];
-      LinInLane<MUT == 1>(s, ds, v);
+      LinInLaneAt<MUT == 1>(s, ds, v, lane);
       __half* dst = xd + PackedIndex(row, c, M);
 #pragma unroll
       for (int i = 0; i < 4; ++i) dst[i] = __float2half(v[i] * kHadNorm);
@@ -859,7 +1035,7 @@ __device__ __forceinline__ void PrefillFxIdle() {
 // i_gu[2g + 1] (waves 8-15) of the same 192 rows x 128 columns; an X claim takes 4 X items (one per 128-thread
 // group). waves_per_eu(8): at most 192 VGPRs, so 2 blocks of 16 waves fit a WGP.
 template <int KMAX, int MUT = 0>
-__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8)))
+__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(PrefillMinWaves(8))))
 PrefillMoeTilePairKernel(PrefillMoe a, int lead) {
   constexpr int per = kMoeGuGroups / kMoeNb;  // pairs per unit
   __shared__ __attribute__((aligned(16))) uint32_t lds[kTilePairWords];
@@ -925,6 +1101,7 @@ template <int MUT = 0> inline void LaunchPrefillMoeTilePair(int kmax, const Pref
     case 7: PrefillMoeTilePairKernel<7, MUT><<<512, 512>>>(a, lead); break;
     case 8: PrefillMoeTilePairKernel<8, MUT><<<512, 512>>>(a, lead); break;
     case kPrefillMoeK7Half: PrefillMoeTilePairKernel<kPrefillMoeK7Half, MUT><<<512, 512>>>(a, lead); break;
+    case kPrefillMoeK8Half: PrefillMoeTilePairKernel<kPrefillMoeK8Half, MUT><<<512, 512>>>(a, lead); break;
     case kPrefillMoeK6Low: PrefillMoeTilePairKernel<kPrefillMoeK6Low, MUT><<<512, 512>>>(a, lead); break;
     default: std::fprintf(stderr, "MoE tile path: no kernel set for KMAX %d\n", kmax); std::abort();
   }
@@ -937,6 +1114,7 @@ inline void LaunchPrefillMoeTileDown(int kmax, const Exl3GemmJob* jobs, const Ex
     case 7: PrefillMoeTileDownKernel<7, MUT><<<1024, 256>>>(jobs, items, count); break;
     case 8: PrefillMoeTileDownKernel<8, MUT><<<1024, 256>>>(jobs, items, count); break;
     case kPrefillMoeK7Half: PrefillMoeTileDownKernel<kPrefillMoeK7Half, MUT><<<1024, 256>>>(jobs, items, count); break;
+    case kPrefillMoeK8Half: PrefillMoeTileDownKernel<kPrefillMoeK8Half, MUT><<<1024, 256>>>(jobs, items, count); break;
     case kPrefillMoeK6Low: PrefillMoeTileDownKernel<kPrefillMoeK6Low, MUT><<<1024, 256>>>(jobs, items, count); break;
     default: std::fprintf(stderr, "MoE tile path: no kernel set for KMAX %d\n", kmax); std::abort();
   }
@@ -978,15 +1156,6 @@ constexpr int kPcDepth = 2, kPcPrio = 1, kPcXDist = 10;
 struct PcNoXProd {
   template <int Q> __device__ __forceinline__ void Step(int) {}
 };
-// threadIdx.x through an empty volatile asm. The queue loop's lane values (X claims, epilogue) then depend on a value
-// that LICM cannot hoist out of the loop, so none of them stays live through the k loop next to the 96 accumulators.
-// With plain threadIdx.x the compiler hoisted them to the kernel entry, and the consumer k loop spilled every
-// accumulator to scratch (492 bytes per lane at the 144-VGPR budget; the k loop alone needs 140).
-__device__ __forceinline__ int PcTid() {
-  int t = threadIdx.x;
-  asm volatile("" : "+v"(t));
-  return t;
-}
 // The X items x (gate, which 0) and x + 1 (up, which 1) of one 16-row group in one pass (PrefillFxUnits writes the
 // two sides of a group next to each other). Each x value is loaded once and goes through LinInHalfLane for both
 // sides (PrefillFxTransform's arithmetic, Wht128Lane for Wht128Dpp), and each lane stores its 4 values of a row
@@ -994,22 +1163,43 @@ __device__ __forceinline__ int PcTid() {
 // block. The same values at the same addresses as two PrefillFxTransform items, and the same fx_ready count (2).
 // No branch per row (as PcXProd): a row past M loads from an empty buffer (0) and stores past the output range
 // (dropped), so the waits count only the loads of the column block that the arithmetic reads.
+// 16-unit MALL-resident ring buffer for xg/xu on Qwen4 (16 * 2 * 192 * 2048 * 2 B = 24 MiB <= 32 MiB MALL).
+// Eliminates ~128 GB of dead dirty xg/xu DRAM writebacks across 40 layers at 43K while staying 100% bit-exact.
+// Low 16 bits of fx_ready[u] count completed X items (<= 24); high 16 bits count completed G pairs (<= per = 4).
+constexpr int kPcRingLead = 48;  // up to 2 full 192-row units ahead; clamped per-unit by ring_xcap at u + 3 (< 16)
+static_assert((size_t)kPrefillMoeTileRows * kSlots * kHidden >= (size_t)kPcRingUnits * 2 * kTileRows * kHidden,
+              "xg buffer must fit the 16-unit ring for every tile-path launch");
+
+template <bool RING>
 __device__ __forceinline__ void PcFxPairTransform(const PrefillMoe& a, int x, int t) {
   using U2 = uint32_t __attribute__((ext_vector_type(2)));
   const int code = PrefillUniform(a.fx_items[x]), e = code >> 16, rg = (code >> 1) & 0x7fff;
   const int M = PrefillUniform(a.gu[e * 2].R);
   if ((code & 1) || PrefillUniform(a.fx_items[x + 1]) != (code | 1) || PrefillUniform(a.gu[e * 2 + 1].R) != M)
     __builtin_trap();
+  const int unit_local = (rg * 16) / a.tile_rows;
+  const int u = PrefillUniform(a.fx_uoff[e]) + unit_local;
+  if constexpr (RING) {
+    constexpr int per = kMoeGuGroups / kMoeNb;
+    if (t == 0 && u >= kPcRingUnits)
+      while ((__hip_atomic_load(a.fx_ready + (u - kPcRingUnits), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) >> 16) < per)
+        __builtin_amdgcn_s_sleep(1);
+    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+  }
   const int lane = t & 31, wave = __builtin_amdgcn_readfirstlane(t >> 5);
-  const uint32_t out = (uint32_t)M * kHidden * 2;
+  const int xrows = RING ? kTileRows : M;
+  const int m0 = RING ? unit_local * kTileRows : 0;
+  const uint32_t out = (uint32_t)xrows * kHidden * 2;
   const auto rsg = StreamRsrc(reinterpret_cast<const uint32_t*>(PrefillUniform(a.gu[e * 2].suh)), kHidden * 2);
   const auto rsu = StreamRsrc(reinterpret_cast<const uint32_t*>(PrefillUniform(a.gu[e * 2 + 1].suh)), kHidden * 2);
-  const auto rdg = StreamRsrc(reinterpret_cast<const uint32_t*>(PrefillUniform(a.gu[e * 2].xh)), out);
-  const auto rdu = StreamRsrc(reinterpret_cast<const uint32_t*>(PrefillUniform(a.gu[e * 2 + 1].xh)), out);
+  __half* dst_g = RING ? (PrefillUniform(a.xg) + (size_t)(u & (kPcRingUnits - 1)) * 2 * kTileRows * kHidden)
+                       : PrefillUniform(a.gu[e * 2].xh);
+  __half* dst_u = RING ? (dst_g + (size_t)kTileRows * kHidden) : PrefillUniform(a.gu[e * 2 + 1].xh);
+  const auto rdg = StreamRsrc(reinterpret_cast<const uint32_t*>(dst_g), out);
+  const auto rdu = StreamRsrc(reinterpret_cast<const uint32_t*>(dst_u), out);
   const bool shared = e == kExperts;
   const int off = shared ? 0 : a.dispatch.offsets[e];
-  // One resource for the R rows of xh. Row i of the wave: the byte offset of its x row (xo) and of row l in a packed
-  // output (ro); a row past M gets offsets past both ranges, so its loads give 0 and its stores are dropped.
   const auto rx =
       StreamRsrc(reinterpret_cast<const uint32_t*>(PrefillUniform(a.xh)), (uint32_t)a.dispatch.rows * kHidden * 2);
   uint32_t xo[4], ro[4];
@@ -1017,16 +1207,11 @@ __device__ __forceinline__ void PcFxPairTransform(const PrefillMoe& a, int x, in
   for (int i = 0; i < 4; ++i) {
     const int l = rg * 16 + wave * 4 + i;
     const bool live = l < M;
-    const int r = PrefillUniform(live ? (shared ? l : a.dispatch.pairs[off + l] / kTopK) : 0);
+    const int r = PrefillUniform(live ? (shared ? l : a.dispatch.row_ids[off + l]) : 0);
     xo[i] = live ? (uint32_t)r * kHidden * 2 : 0x80000000u;
-    ro[i] = live ? (uint32_t)l * 32 : 0x80000000u;
+    ro[i] = live ? (uint32_t)(l - m0) * 32 : 0x80000000u;
   }
-  // PackedIndex(l, cb * 128 + lane * 4, M) * 2 = ro + cb * M * 256 + dlane (bytes).
-  const uint32_t dlane = (uint32_t)(((lane >> 2) * M * 16 + (lane & 3) * 4) * 2), xlane = lane * 8;
-  // kHadNorm here is a VGPR that an asm writes in each call, with the same bits as crucible::kHadNorm (the name hides
-  // it for the transform calls below). With the constant, the compiler made the norm (and -kHadNorm of a sign fold)
-  // once at the kernel entry and kept it in a VGPR through the fat consumer's k loop: one VGPR more next to the 232
-  // of the accumulators and fragments, and ROCm 10.1 then spilled the k loop (k101-spill).
+  const uint32_t dlane = (uint32_t)(((lane >> 2) * xrows * 16 + (lane & 3) * 4) * 2), xlane = lane * 8;
   float kHadNorm;
   asm volatile("v_mov_b32 %0, %1" : "=v"(kHadNorm) : "i"(__builtin_bit_cast(int, ::crucible::kHadNorm)));
   U2 xv[kFxDepth][4], gv[kFxDepth], uv[kFxDepth];
@@ -1043,7 +1228,7 @@ __device__ __forceinline__ void PcFxPairTransform(const PrefillMoe& a, int x, in
     for (int k = 0; k < kFxDepth; ++k) {
       const int cb = cb0 + k;
       const uint2 g2 = make_uint2(gv[k].x, gv[k].y), u2 = make_uint2(uv[k].x, uv[k].y);
-      const uint32_t cbo = (uint32_t)cb * M * 256 + dlane;
+      const uint32_t cbo = (uint32_t)cb * xrows * 256 + dlane;
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         const uint2 x2 = make_uint2(xv[k][i].x, xv[k][i].y);
@@ -1056,12 +1241,12 @@ __device__ __forceinline__ void PcFxPairTransform(const PrefillMoe& a, int x, in
   }
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
   __syncthreads();
-  if (t == 0) atomicAdd(a.fx_ready + a.fx_uoff[e] + rg * 16 / a.tile_rows, 2);
+  if (t == 0) atomicAdd(a.fx_ready + u, 2);
   __syncthreads();  // PrefillFxTransform: keeps the count inside the X loop
 }
-// An X pair slot past the queue end: the barriers of PcFxPairTransform, so every group of the block takes the same
-// barrier count.
+template <bool RING>
 __device__ __forceinline__ void PcFxPairIdle() {
+  if constexpr (RING) __syncthreads();
   __syncthreads();
   __syncthreads();
 }
@@ -1147,11 +1332,13 @@ static_assert(kTileRm * 16 / 2 + 3 < kHidden / 16);
 constexpr int kPcRowWords = 16 * kTileRm;  // the X producer's source row table
 
 // The producer part of one item: p is the producer index (0 .. 2 S - 1), j the job of its side.
-template <int K, int S, int D, int MUT, int PRIO, class XP>
+// CH: active 32-row chunks (1..6), skipping dead A global loads & LDS writes on partial units.
+template <int K, int S, int D, int MUT, int PRIO, int CH = kPcChunks, class XP = PcNoXProd>
 __device__ __forceinline__ void PcProduce(const Exl3GemmJob& j, int m0, int b0, uint32_t* lds, int p, XP& xp) {
-  static_assert(D >= 1 && D <= 3);
+  static_assert(D >= 1 && D <= 3 && CH >= 1 && CH <= kPcChunks);
   using U4 = uint32_t __attribute__((ext_vector_type(4)));
   constexpr int T = TileDwords(K), kBuf = S * kTileBufWords, kU = D == 3 ? 6 : 2;  // unroll: lcm(2, D)
+  constexpr int kCh = CH;
   const int lane = threadIdx.x & 31, side = p >> 1, sub = p & 1, A = j.I / 16;
   const LaneWindow<K> win(lane);
   const int o0 = win.d0 * 4, o1 = ((win.d0 + 1) % T) * 4, o2 = ((win.d0 + 2) % T) * 4;
@@ -1160,18 +1347,18 @@ __device__ __forceinline__ void PcProduce(const Exl3GemmJob& j, int m0, int b0, 
   const uint32_t xoff = (uint32_t)((c0 >> 1) * 32 + (c0 & 1) * 16);
   uint32_t* adst = lds + 2 * kBuf + side * kTileAWords + (c0 & 1) * TileAPlane<MUT>() + (c0 >> 1) * 4;
   uint32_t* bdst = lds + (side * 8 + kPcTiles * sub) * kGemmWaveWords;
-  U4 av[D][kPcChunks];
+  U4 av[D][kCh];
   uint32_t wr[D][kPcTiles][3];
   // Data step a (MUT 3 swaps steps 0 and 1). The A descriptor starts at the step's k block and holds its M rows, so
   // a row past M reads 0 (the present kernel: an offset past the X buffer); past the stream both descriptors are
   // empty. The weight descriptor of a tile starts at the step and holds the rest of the stream (TileBodyPipe F).
   const uint32_t abytes = j.M > m0 ? (uint32_t)(j.M - m0) * 32 : 0u;
-  auto load = [&](int a, U4 (&v)[kPcChunks], uint32_t (&r)[kPcTiles][3]) {
+  auto load = [&](int a, U4 (&v)[kCh], uint32_t (&r)[kPcTiles][3]) {
     const int s = TileStep<MUT>(a);
     const auto xr = StreamRsrc(reinterpret_cast<const uint32_t*>(j.x + ((size_t)s * j.Xrows + m0) * 16),
                                s < A ? abytes : 0u);
 #pragma unroll
-    for (int q = 0; q < kPcChunks; ++q) v[q] = __builtin_amdgcn_raw_buffer_load_b128(xr, xoff + 1024 * q, 0, 0);
+    for (int q = 0; q < kCh; ++q) v[q] = __builtin_amdgcn_raw_buffer_load_b128(xr, xoff + 1024 * q, 0, 0);
     const uint32_t rest = s < A ? (uint32_t)(A - s) * T * 4 : 0u;
 #pragma unroll
     for (int n = 0; n < kPcTiles; ++n) {
@@ -1182,10 +1369,10 @@ __device__ __forceinline__ void PcProduce(const Exl3GemmJob& j, int m0, int b0, 
     }
   };
   // Data step -> LDS slot P: the A chunks, then the 4 decoded tiles.
-  auto put = [&](int P, const U4 (&v)[kPcChunks], const uint32_t (&r)[kPcTiles][3]) {
+  auto put = [&](int P, const U4 (&v)[kCh], const uint32_t (&r)[kPcTiles][3]) {
     uint32_t* ad = adst + P * S * kTileAWords;
 #pragma unroll
-    for (int q = 0; q < kPcChunks; ++q) *reinterpret_cast<U4*>(ad + 128 * q) = v[q];
+    for (int q = 0; q < kCh; ++q) *reinterpret_cast<U4*>(ad + 128 * q) = v[q];
 #pragma unroll
     for (int n = 0; n < kPcTiles; ++n) {
       __half2 h[4];
@@ -1460,12 +1647,14 @@ __device__ __forceinline__ void PcPairEpilogue(const PrefillMoe& a, int e, int M
 }
 
 // The barriers of TilePairEpilogue's rounds, for the producer waves (they do no epilogue work).
+template <bool EXTRA_SYNC = false>
 __device__ __forceinline__ void PcEpilogueIdle(int M, int m0) {
 #pragma unroll 1
   for (int q = 0; q < kTileRm / 2; ++q) {
     if (m0 + q * 32 >= M) break;
     __syncthreads();
     __syncthreads();
+    if constexpr (EXTRA_SYNC) __syncthreads();
   }
 }
 
@@ -1486,10 +1675,16 @@ __device__ __forceinline__ void PcFatPairEpilogue(const PrefillMoe& a, int e, in
                                                   const GemmF8 (&acc)[kFatSlots][kTileCols], float* stage, int t) {
   const int lane = t & 31, w = __builtin_amdgcn_readfirstlane(t >> 5);
   const int side = (w >> 1) & 1, cg = w & 1, g = FatGroup<2>(w), c = b0 * 16 + lane * 4;
-  __half gs[4], us[4], ds[4];
-  LinScaleLane(PrefillUniform(a.gu[e * 2].svh), c, gs);
-  LinScaleLane(PrefillUniform(a.gu[e * 2 + 1].svh), c, us);
-  LinScaleLane(PrefillUniform(a.down[e].suh), c, ds);
+  // Vectorized 64-bit scale loads (uint2 = 4 halves) and LDS-transposed coalesced uint4 xd stores.
+  constexpr int kXdLdsStride = 144;  // 72 dwords = +8 banks/row -> 0 bank conflicts on uint4 transpose
+  static_assert((kTilePairWords + kPcRowWords) * 4 >= 32 * kPairPad * 4 + 32 * kXdLdsStride * 2);
+  __half* const xd_lds = reinterpret_cast<__half*>(stage + 32 * kPairPad);
+  const uint2 gsw = *reinterpret_cast<const uint2*>(PrefillUniform(a.gu[e * 2].svh) + c);
+  const uint2 usw = *reinterpret_cast<const uint2*>(PrefillUniform(a.gu[e * 2 + 1].svh) + c);
+  const uint2 dsw = *reinterpret_cast<const uint2*>(PrefillUniform(a.down[e].suh) + c);
+  const __half* gs = reinterpret_cast<const __half*>(&gsw);
+  const __half* us = reinterpret_cast<const __half*>(&usw);
+  const __half* ds = reinterpret_cast<const __half*>(&dsw);
   __half* xd = PrefillUniform(a.down[e].xh);
   bool done = false;
   TileFor<0, kTileRm / 2>([&](auto qc) {
@@ -1537,9 +1732,29 @@ __device__ __forceinline__ void PcFatPairEpilogue(const PrefillMoe& a, int e, in
         for (int i = 0; i < 4; ++i) PcFakeUse(v[i]);
         continue;
       }
-      __half* dst = xd + PackedIndex(row, c, M);
+      const __half2 h01 = __floats2half2_rn(v[0] * kHadNorm, v[1] * kHadNorm);
+      const __half2 h23 = __floats2half2_rn(v[2] * kHadNorm, v[3] * kHadNorm);
+      *reinterpret_cast<uint2*>(xd_lds + lr * kXdLdsStride + lane * 4) =
+          make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
+    }
+    if constexpr (MUT != kPcMutNoOut) {
+      __syncthreads();
+#if defined(__clang_major__) && __clang_major__ >= 24
+      // Fresh PcTid() after PcFatConsume so clang 24 does not keep the epilogue's t live across the K-loop
+      // (eliminates 772 B/lane, 848 VGPR spills in PrefillMoePcFatPairKernel<5..8>).
+      const int te = PcTid();
+#else
+      const int te = t;
+#endif
 #pragma unroll
-      for (int i = 0; i < 4; ++i) dst[i] = __float2half(v[i] * kHadNorm);
+      for (int p = 0; p < 2; ++p) {
+        const int idx = te + p * 256, kb = idx >> 6, lr = (idx >> 1) & 31, half8 = idx & 1;
+        const int row = row0 + lr;
+        if (row < M) {
+          *reinterpret_cast<uint4*>(xd + PackedIndex(row, b0 * 16 + kb * 16 + half8 * 8, M)) =
+              *reinterpret_cast<const uint4*>(xd_lds + lr * kXdLdsStride + kb * 16 + half8 * 8);
+        }
+      }
     }
   });
 }
@@ -1570,7 +1785,7 @@ __device__ __forceinline__ void PcFatPairItem(const PrefillMoe& a, const Exl3Gem
 // Each role runs its own copy of the queue loop (PROD is a template argument), so the consumer loop holds no producer
 // value and its 96 accumulators fit the budget. Both copies take the same barriers in the same order.
 // FAT: the fat consumer map (8 consumers, producers 8 .. 11, 3 X claim groups: 6 X items per claim).
-template <int KMAX, int MUT, int XD, int D, int PRIO, bool PROD, bool FAT = false>
+template <int KMAX, int MUT, int XD, int D, int PRIO, bool PROD, bool FAT = false, bool RING = false>
 __device__ __forceinline__ void PcPairLoop(const PrefillMoe& a, int lead, uint32_t* lds, int& claim) {
   constexpr int per = kMoeGuGroups / kMoeNb, kGroups = (FAT ? kFatPairWaves : kPcPairWaves) / 4, P0 = FAT ? 8 : 16;
   const int w = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5), grp = __builtin_amdgcn_readfirstlane(threadIdx.x >> 7);
@@ -1584,32 +1799,60 @@ __device__ __forceinline__ void PcPairLoop(const PrefillMoe& a, int lead, uint32
       nx = PrefillUniform(a.fx_xoff[first.job >> 1]) + 2 * (first.m0 / 16);
     }
   }
+  const int eff_lead = RING ? kPcRingLead : lead;
   for (;;) {
     if (PcTid() == 0) claim = atomicAdd(a.fx_count + 1, 1);
     __syncthreads();
     const int g = PrefillUniform(claim);
     __syncthreads();
+    if constexpr (RING) {
+      if (g >= ng) return;
+    }
     Exl3GemmItem it{};
     Exl3GemmJob j{};
     int need = nx;
+    int ring_xcap = nx;
     if (g < ng) {
       it = PrefillUniform(a.i_gu[2 * g + side]);
       j = PrefillUniform(a.g_gu[it.job]);
       need = min(nx, a.fx_xoff[it.job >> 1] + 2 * min((j.M + 15) / 16, (it.m0 + T) / 16));
+      if constexpr (RING) {
+        // Bound X claims at most 3 units ahead of this block's unit (u_cap = u + 3):
+        // 1) Deadlock-free for any M >= 1: even the highest group (x + 4) stays <= u + 5 << u + 16.
+        // 2) Stall-free for small experts (e.g. code_5079): with ~10 active units across 40 blocks,
+        //    max claimed X unit is <= u_min + 12 < u_min + 16, avoiding ring-wrap waits while still
+        //    allowing 2 full 192-row units of X lead (48 X-items) on code_43441.
+        const int u_cap = g / per + 3;
+        if (u_cap * per < ng) {
+          const auto cap_it = PrefillUniform(a.i_gu[2 * u_cap * per]);
+          ring_xcap = PrefillUniform(a.fx_xoff[cap_it.job >> 1]) + 2 * (cap_it.m0 / 16);
+        }
+      }
     }
-    const int limit = min(nx, need + lead);
+    const int limit = min(ring_xcap, need + eff_lead);
     for (;;) {
       const int t = PcTid();
-      if (t == 0)
-        claim = __hip_atomic_load(a.fx_count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < limit
-                    ? atomicAdd(a.fx_count, 2 * kGroups) : nx;
+      if (t == 0) {
+        if constexpr (RING) {
+          int cur = __hip_atomic_load(a.fx_count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+          int got = nx;
+          while (cur < limit) {
+            if (atomicCAS(a.fx_count, cur, cur + 2 * kGroups) == cur) { got = cur; break; }
+            cur = __hip_atomic_load(a.fx_count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+          }
+          claim = got;
+        } else {
+          claim = __hip_atomic_load(a.fx_count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < limit
+                      ? atomicAdd(a.fx_count, 2 * kGroups) : nx;
+        }
+      }
       __syncthreads();
       // x and nx are even (2 X items per 16 rows, in unit order), so a pair that starts before nx ends before it.
       const int x = PrefillUniform(claim);
       __syncthreads();
       if (x >= nx) break;
-      if (x + 2 * grp < nx) PcFxPairTransform(a, x + 2 * grp, t & 127);
-      else PcFxPairIdle();
+      if (x + 2 * grp < nx) PcFxPairTransform<RING>(a, x + 2 * grp, t & 127);
+      else PcFxPairIdle<RING>();
     }
     if (g >= ng) return;
     const int target = XD > 0 && g / per >= XD ? per : 2 * ((min(j.M, it.m0 + T) - it.m0 + 15) / 16);
@@ -1634,21 +1877,52 @@ __device__ __forceinline__ void PcPairLoop(const PrefillMoe& a, int lead, uint32
           xp.sg = *reinterpret_cast<const uint2*>(PrefillUniform(a.gu[e * 2].suh) + cb * 128 + lane * 4);
           xp.su = *reinterpret_cast<const uint2*>(PrefillUniform(a.gu[e * 2 + 1].suh) + cb * 128 + lane * 4);
         } else if (t < L) {
-          rows[t] = e == kExperts ? tt.m0 + t : a.dispatch.pairs[PrefillUniform(a.dispatch.offsets[e]) + tt.m0 + t] / kTopK;
+          rows[t] = e == kExperts ? tt.m0 + t : a.dispatch.row_ids[PrefillUniform(a.dispatch.offsets[e]) + tt.m0 + t];
         }
       }
     }
-    if (PcTid() == 0)
-      while (__hip_atomic_load(a.fx_ready + g / per, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target)
+    if (PcTid() == 0) {
+      while ((__hip_atomic_load(a.fx_ready + g / per, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) & 0xffff) < target)
         __builtin_amdgcn_s_sleep(1);
+#if defined(__clang_major__) && __clang_major__ >= 24
+      // Pack unit index (g / per) and epilogue row count into LDS `claim` so g, j.M and it.m0 stay
+      // dead across PcProduce and PcFatPairItem, eliminating clang 24 SGPR/VGPR spills on Qwen4.
+      if constexpr (RING || PROD) {
+        const int rem = j.M > it.m0 ? j.M - it.m0 : 0;
+        const int rounds = min(kTileRm / 2, (rem + 31) >> 5);
+        claim = (g / per) | (rounds << 24);
+      }
+#endif
+    }
     __syncthreads();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     if constexpr (PROD) {
-      TileDispatchK<KMAX>(j.K, [&](auto kc) {
+      Exl3GemmJob jp = j;
+      int m0_prod = it.m0;
+      if constexpr (RING) {
+#if defined(__clang_major__) && __clang_major__ >= 24
+        const int u = PrefillUniform(claim) & 0xffffff;
+#else
+        const int u = g / per;
+#endif
+        jp.x = PrefillUniform(a.xg) + ((size_t)(u & (kPcRingUnits - 1)) * 2 + side) * kTileRows * kHidden;
+        jp.M = min(kTileRows, j.M - it.m0);
+        jp.Xrows = kTileRows;
+        m0_prod = 0;
+      }
+      TileDispatchK<KMAX>(jp.K, [&](auto kc) {
         constexpr int K = decltype(kc)::value;
-        PcProduce<K, 2, D, MUT, PRIO>(j, it.m0, it.b0, lds, w - P0, xp);
+        if constexpr (K == 4 && FAT) {
+          if (jp.M - m0_prod <= 96) PcProduce<K, 2, D, MUT, PRIO, 3>(jp, m0_prod, it.b0, lds, w - P0, xp);
+          else PcProduce<K, 2, D, MUT, PRIO, kPcChunks>(jp, m0_prod, it.b0, lds, w - P0, xp);
+        } else
+        PcProduce<K, 2, D, MUT, PRIO>(jp, m0_prod, it.b0, lds, w - P0, xp);
       });
-      PcEpilogueIdle(j.M, it.m0);
+#if defined(__clang_major__) && __clang_major__ >= 24
+      PcEpilogueIdle<FAT && MUT != kPcMutNoOut>((PrefillUniform(claim) >> 24) * 32, 0);
+#else
+      PcEpilogueIdle<FAT && MUT != kPcMutNoOut>(j.M, it.m0);
+#endif
     } else if constexpr (FAT) {
       switch (FatLive((min(T, j.M - it.m0) + 15) / 16, FatGroup<2>(w))) {
         case 0: PcFatPairItem<0, MUT>(a, j, it, lds); break;
@@ -1676,12 +1950,19 @@ __device__ __forceinline__ void PcPairLoop(const PrefillMoe& a, int lead, uint32
       }
     }
     __syncthreads();
+    if constexpr (RING) {
+#if defined(__clang_major__) && __clang_major__ >= 24
+      if (PcTid() == 0) atomicAdd(a.fx_ready + (claim & 0xffffff), 1 << 16);
+#else
+      if (PcTid() == 0) atomicAdd(a.fx_ready + g / per, 1 << 16);
+#endif
+    }
   }
 }
 
 // waves_per_eu(10): at most 144 VGPRs (the 24-VGPR granule), so 2 blocks of 20 waves fit a WGP.
 template <int KMAX, int MUT = 0, int XD = kPcXDist, int D = kPcDepth, int PRIO = kPcPrio>
-__global__ void __launch_bounds__(32 * kPcPairWaves) __attribute__((amdgpu_waves_per_eu(10)))
+__global__ void __launch_bounds__(32 * kPcPairWaves) __attribute__((amdgpu_waves_per_eu(PrefillMinWaves(10))))
 PrefillMoePcPairKernel(PrefillMoe a, int lead) {
   __shared__ __attribute__((aligned(16))) uint32_t lds[kTilePairWords + kPcRowWords];
   __shared__ int claim;
@@ -1693,14 +1974,15 @@ PrefillMoePcPairKernel(PrefillMoe a, int lead) {
 // (the 24-VGPR granule) for the 192 accumulators. Default X distance 0: the producers run no X transform (the X claims do all X items).
 constexpr int kPcFatXDist = 0;
 template <int KMAX, int MUT = 0, int XD = kPcFatXDist, int D = kPcDepth, int PRIO = kPcPrio>
-__global__ void __launch_bounds__(32 * kFatPairWaves) __attribute__((amdgpu_waves_per_eu(6)))
+__global__ void __launch_bounds__(32 * kFatPairWaves) __attribute__((amdgpu_waves_per_eu(PrefillMinWaves(6))))
 PrefillMoePcFatPairKernel(PrefillMoe a, int lead) {
   __shared__ __attribute__((aligned(16))) uint32_t lds[kTilePairWords + kPcRowWords];
   __shared__ int claim;
   static_assert(16 * kTileRm <= 32 * (kFatPairWaves - 4));  // the X producer's row table: one consumer thread a row
+  constexpr bool kRing = (kPcRingUnits > 0 && XD == 0 && MUT == 0);
   if (__builtin_amdgcn_readfirstlane(threadIdx.x >> 5) >= 8)
-    PcPairLoop<KMAX, MUT, XD, D, PRIO, true, true>(a, lead, lds, claim);
-  else PcPairLoop<KMAX, MUT, XD, D, PRIO, false, true>(a, lead, lds, claim);
+    PcPairLoop<KMAX, MUT, XD, D, PRIO, true, true, kRing>(a, lead, lds, claim);
+  else PcPairLoop<KMAX, MUT, XD, D, PRIO, false, true, kRing>(a, lead, lds, claim);
 }
 
 // ---- down projection (fp16 pd, TileDownItem's store) ----
@@ -1745,7 +2027,7 @@ __device__ __forceinline__ void PcFatDownItem(const Exl3GemmJob& j, const Exl3Ge
 // Between items no block barrier is needed: a consumer's last fragment reads are before the last k-step barrier,
 // which the producers also take before the next item's prologue writes slot 0. The consumer epilogue uses no LDS.
 template <int KMAX, int MUT = 0, int D = kPcDepth, int PRIO = kPcPrio>
-__global__ void __launch_bounds__(32 * kPcDownWaves) __attribute__((amdgpu_waves_per_eu(10)))
+__global__ void __launch_bounds__(32 * kPcDownWaves) __attribute__((amdgpu_waves_per_eu(PrefillMinWaves(10))))
 PrefillMoePcDownKernel(const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count) {
   __shared__ __attribute__((aligned(16))) uint32_t lds[TileLoopWords(1)];
   const int n = PrefillUniform(*count);
@@ -1784,6 +2066,10 @@ __device__ __forceinline__ void PcFatDownLoop(const Exl3GemmJob* jobs, const Exl
     if constexpr (PROD) {
       TileDispatchK<KMAX>(j.K, [&](auto kc) {
         constexpr int K = decltype(kc)::value;
+        if constexpr (K == 4) {
+          if (j.M - it.m0 <= 96) PcProduce<K, 1, D, MUT, PRIO, 3>(j, it.m0, it.b0, lds, w - 4, nox);
+          else PcProduce<K, 1, D, MUT, PRIO, kPcChunks>(j, it.m0, it.b0, lds, w - 4, nox);
+        } else
         PcProduce<K, 1, D, MUT, PRIO>(j, it.m0, it.b0, lds, w - 4, nox);
       });
     } else {
@@ -1800,7 +2086,7 @@ __device__ __forceinline__ void PcFatDownLoop(const Exl3GemmJob* jobs, const Exl
   }
 }
 template <int KMAX, int MUT = 0, int D = kPcDepth, int PRIO = kPcPrio>
-__global__ void __launch_bounds__(32 * kFatDownWaves) __attribute__((amdgpu_waves_per_eu(6)))
+__global__ void __launch_bounds__(32 * kFatDownWaves) __attribute__((amdgpu_waves_per_eu(PrefillMinWaves(6))))
 PrefillMoePcFatDownKernel(const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count) {
   __shared__ __attribute__((aligned(16))) uint32_t lds[TileLoopWords(1)];
   const int n = PrefillUniform(*count);
@@ -1814,6 +2100,10 @@ inline void LaunchPrefillMoePcPair(int kmax, const PrefillMoe& a, int lead) {
   switch (kmax) {
     case 5: PrefillMoePcPairKernel<5, MUT, XD, D, PRIO><<<512, 32 * kPcPairWaves>>>(a, lead); break;
     case 6: PrefillMoePcPairKernel<6, MUT, XD, D, PRIO><<<512, 32 * kPcPairWaves>>>(a, lead); break;
+#ifdef QWEN4_MODEL_TARGET
+    case 7: PrefillMoePcPairKernel<7, MUT, XD, D, PRIO><<<512, 32 * kPcPairWaves>>>(a, lead); break;
+    case 8: PrefillMoePcPairKernel<8, MUT, XD, D, PRIO><<<512, 32 * kPcPairWaves>>>(a, lead); break;
+#endif
     default: std::fprintf(stderr, "MoE pc path: no kernel set for KMAX %d\n", kmax); std::abort();
   }
 }
@@ -1822,6 +2112,10 @@ inline void LaunchPrefillMoePcDown(int kmax, const Exl3GemmJob* jobs, const Exl3
   switch (kmax) {
     case 5: PrefillMoePcDownKernel<5, MUT, D, PRIO><<<1024, 32 * kPcDownWaves>>>(jobs, items, count); break;
     case 6: PrefillMoePcDownKernel<6, MUT, D, PRIO><<<1024, 32 * kPcDownWaves>>>(jobs, items, count); break;
+#ifdef QWEN4_MODEL_TARGET
+    case 7: PrefillMoePcDownKernel<7, MUT, D, PRIO><<<1024, 32 * kPcDownWaves>>>(jobs, items, count); break;
+    case 8: PrefillMoePcDownKernel<8, MUT, D, PRIO><<<1024, 32 * kPcDownWaves>>>(jobs, items, count); break;
+#endif
     default: std::fprintf(stderr, "MoE pc path: no kernel set for KMAX %d\n", kmax); std::abort();
   }
 }
@@ -1831,6 +2125,10 @@ inline void LaunchPrefillMoePcFatPair(int kmax, const PrefillMoe& a, int lead) {
   switch (kmax) {
     case 5: PrefillMoePcFatPairKernel<5, MUT, XD, D, PRIO><<<512, 32 * kFatPairWaves>>>(a, lead); break;
     case 6: PrefillMoePcFatPairKernel<6, MUT, XD, D, PRIO><<<512, 32 * kFatPairWaves>>>(a, lead); break;
+#ifdef QWEN4_MODEL_TARGET
+    case 7: PrefillMoePcFatPairKernel<7, MUT, XD, D, PRIO><<<512, 32 * kFatPairWaves>>>(a, lead); break;
+    case 8: PrefillMoePcFatPairKernel<8, MUT, XD, D, PRIO><<<512, 32 * kFatPairWaves>>>(a, lead); break;
+#endif
     default: std::fprintf(stderr, "MoE pc path: no kernel set for KMAX %d\n", kmax); std::abort();
   }
 }
@@ -1839,13 +2137,21 @@ inline void LaunchPrefillMoePcFatDown(int kmax, const Exl3GemmJob* jobs, const E
   switch (kmax) {
     case 5: PrefillMoePcFatDownKernel<5, MUT, D, PRIO><<<1024, 32 * kFatDownWaves>>>(jobs, items, count); break;
     case 6: PrefillMoePcFatDownKernel<6, MUT, D, PRIO><<<1024, 32 * kFatDownWaves>>>(jobs, items, count); break;
+#ifdef QWEN4_MODEL_TARGET
+    case 7: PrefillMoePcFatDownKernel<7, MUT, D, PRIO><<<1024, 32 * kFatDownWaves>>>(jobs, items, count); break;
+    case 8: PrefillMoePcFatDownKernel<8, MUT, D, PRIO><<<1024, 32 * kFatDownWaves>>>(jobs, items, count); break;
+#endif
     default: std::fprintf(stderr, "MoE pc path: no kernel set for KMAX %d\n", kmax); std::abort();
   }
 }
 // The engine's kernels with kPrefillMoePc on: the fat kernels, or the thin 20- and 10-wave kernels.
-// kPcFatDown false: the fat gate/up kernel with the tile down kernel, the bench arm `fat-gu`. The fat
-// down kernel was not faster than the tile down (3 of 6 pairs at 8,320 rows, 0 of 6 at 16,512).
+// kPcFatDown false (Flash-Next; enabled on Qwen4): the fat gate/up kernel with the tile down kernel, the bench arm
+// `fat-gu`. On Flash-Next the fat down kernel was not faster than the tile down (3 of 6 pairs at 8,320 rows, 0 of 6 at 16,512).
+#ifdef QWEN4_MODEL_TARGET
+constexpr bool kPcFat = true, kPcFatDown = true;
+#else
 constexpr bool kPcFat = true, kPcFatDown = false;
+#endif
 // The engine's launches (prefill_engine.inc). With kPrefillMoePc off they are empty and instantiate no kernel (the
 // calls depend on ON), so the engine's device code is the tile path's.
 template <bool ON = kPrefillMoePc> inline void LaunchPrefillMoePcEngine(int kmax, const PrefillMoe& a, int lead) {
@@ -1878,17 +2184,18 @@ void LaunchPrefillMoeTilePairHiModular(int kmax, const PrefillMoe& a, int lead) 
 }
 #endif
 #ifdef MODULAR_MOE_TILE_PAIR_K75_TU
-void LaunchPrefillMoeTilePairK75Modular(const PrefillMoe& a, int lead) {
-  PrefillMoeTilePairKernel<kPrefillMoeK7Half, 0><<<512, 512>>>(a, lead);
+void LaunchPrefillMoeTilePairK75Modular(int kmax, const PrefillMoe& a, int lead) {
+  if (kmax == kPrefillMoeK8Half) PrefillMoeTilePairKernel<kPrefillMoeK8Half, 0><<<512, 512>>>(a, lead);
+  else PrefillMoeTilePairKernel<kPrefillMoeK7Half, 0><<<512, 512>>>(a, lead);
 }
 #endif
 #ifdef MODULAR_MOE_TILE_TU
 void LaunchPrefillMoeTilePairLoModular(int kmax, const PrefillMoe& a, int lead);
 void LaunchPrefillMoeTilePairHiModular(int kmax, const PrefillMoe& a, int lead);
-void LaunchPrefillMoeTilePairK75Modular(const PrefillMoe& a, int lead);
+void LaunchPrefillMoeTilePairK75Modular(int kmax, const PrefillMoe& a, int lead);
 void LaunchPrefillMoeTilePairModular(int kmax, const PrefillMoe& a, int lead) {
   if (kmax == 5 || kmax == 6 || kmax == 7) LaunchPrefillMoeTilePairLoModular(kmax, a, lead);
-  else if (kmax == kPrefillMoeK7Half) LaunchPrefillMoeTilePairK75Modular(a, lead);
+  else if (kmax == kPrefillMoeK7Half || kmax == kPrefillMoeK8Half) LaunchPrefillMoeTilePairK75Modular(kmax, a, lead);
   else LaunchPrefillMoeTilePairHiModular(kmax, a, lead);
 }
 void LaunchPrefillMoeTileDownModular(int kmax, const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count) {
