@@ -37,7 +37,16 @@ pub mod response;
 pub mod responses_api;
 pub mod responses_strict;
 pub mod rope;
+#[cfg(unix)]
 pub mod rpc;
+#[cfg(windows)]
+pub mod rpc {
+    pub fn count_request() {}
+    pub fn serve(_rpc_path: &str, _control_path: &str) -> ! {
+        eprintln!("--test-rpc is only supported on Unix");
+        std::process::exit(2);
+    }
+}
 pub mod sched;
 pub mod service;
 pub mod stop;

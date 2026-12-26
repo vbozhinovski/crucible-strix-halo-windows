@@ -141,8 +141,18 @@ impl<'a> JpegFile<'a> {
             _ => 2,
         };
         let mut decoder = JpegDecoder::new(out_kind, self.width, self.height, row_bytes)?;
-        let mut fp = Reader::new(self.raw);
-        super::run_decoder(&mut im, &mut decoder, |n| Ok(fp.read(n).to_vec()))?;
+        #[cfg(windows)]
+        {
+            let (_consumed, err) = decoder.decode(&mut im, self.raw);
+            if err != 0 {
+                return fail("image file is truncated or corrupt");
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let mut fp = Reader::new(self.raw);
+            super::run_decoder(&mut im, &mut decoder, |n| Ok(fp.read(n).to_vec()))?;
+        }
         for y in 0..self.height {
             let source = &decoder.rows[y * row_bytes..(y + 1) * row_bytes];
             unpacker(im.row_mut(y), source, self.width);
@@ -221,7 +231,7 @@ impl Decoder for JpegDecoder {
         // SAFETY: the context is live (new() checked it; Drop frees it). buf is valid for buf.len() bytes during the
         // call; libjpeg keeps next_input_byte into it only until the call returns, and the next call resets it.
         let consumed = unsafe { ffi::pil_jpeg_decode(self.context, buf.as_ptr(), buf.len(), &mut errcode) };
-        (consumed, errcode)
+        (i64::from(consumed), errcode)
     }
 }
 

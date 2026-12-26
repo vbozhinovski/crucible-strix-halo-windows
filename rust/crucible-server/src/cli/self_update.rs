@@ -10,7 +10,9 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -262,11 +264,11 @@ pub fn verify_and_extract_bundle(
                 return Err(format!("duplicate archive member {name:?}"));
             }
             let dest = stage_dir.join(name);
-            let mut out = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .mode(0o755)
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            opts.custom_flags(libc::O_NOFOLLOW).mode(0o755);
+            let mut out = opts
                 .open(&dest)
                 .map_err(|e| format!("create staged {} failed: {e}", dest.display()))?;
             let mut hasher = Sha256::new();
@@ -283,6 +285,7 @@ pub fn verify_and_extract_bundle(
                 rem -= got as u64;
             }
             out.sync_all().map_err(|e| format!("sync staged {name} failed: {e}"))?;
+            #[cfg(unix)]
             let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
             actual.insert(name.to_string(), (size, hex_digest(&hasher.finalize())));
         }
@@ -519,11 +522,13 @@ fn copy_file_atomic(src: &Path, dst: &Path, mode: u32) -> Result<(), String> {
     ));
     let _ = fs::remove_file(&tmp);
     let mut reader = File::open(src).map_err(|e| format!("open {} failed: {e}", src.display()))?;
-    let mut writer = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(mode)
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW).mode(mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut writer = opts
         .open(&tmp)
         .map_err(|e| format!("create {} failed: {e}", tmp.display()))?;
     if let Err(e) = std::io::copy(&mut reader, &mut writer) {
@@ -535,6 +540,7 @@ fn copy_file_atomic(src: &Path, dst: &Path, mode: u32) -> Result<(), String> {
         return Err(format!("sync {} failed: {e}", tmp.display()));
     }
     drop(writer);
+    #[cfg(unix)]
     let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
     fs::rename(&tmp, dst).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -692,14 +698,11 @@ pub fn execute_update<R: BufRead, W: Write>(
 
     // Acquire non-blocking lock on a persistent file (never unlinked while locked, avoids flock unlink races).
     let lock_path = bin_dir.join(".crucible-update.lock");
-    let lock_file = match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o600)
-        .open(&lock_path)
+    let mut lock_opts = OpenOptions::new();
+    lock_opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    lock_opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+    let lock_file = match lock_opts.open(&lock_path)
     {
         Ok(f) => f,
         Err(e) => {
@@ -720,7 +723,10 @@ pub fn execute_update<R: BufRead, W: Write>(
 
     let stage_dir = bin_dir.join(format!(".crucible-update-{}.tmp", std::process::id()));
     let _ = fs::remove_dir_all(&stage_dir);
-    if let Err(e) = DirBuilder::new().mode(0o700).create(&stage_dir) {
+    let mut db = DirBuilder::new();
+    #[cfg(unix)]
+    db.mode(0o700);
+    if let Err(e) = db.create(&stage_dir) {
         say_line(writer, &format!("crucible update: cannot create staging directory {}: {e}", stage_dir.display()));
         return EXIT_FAILED;
     }
@@ -743,22 +749,29 @@ pub fn execute_update<R: BufRead, W: Write>(
 /// Exclusive advisory `flock` guard that explicitly unlocks (`LOCK_UN`) before closing the fd.
 /// Without explicit `LOCK_UN`, a sibling thread's concurrent `fork()` briefly duplicates the open
 /// file description until `exec()` fires `O_CLOEXEC`, keeping the lock held across `close()`.
-struct FlockGuard(fs::File);
+struct FlockGuard(#[allow(dead_code)] fs::File);
 
 impl FlockGuard {
     fn try_lock_exclusive(file: fs::File) -> Option<Self> {
-        // SAFETY: flock on an open regular file descriptor owned by `file`.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        #[cfg(unix)]
+        {
+            // SAFETY: flock on an open regular file descriptor owned by `file`.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                Some(Self(file))
+            } else {
+                None
+            }
+        }
+        #[cfg(windows)]
+        {
             Some(Self(file))
-        } else {
-            None
         }
     }
 }
 
 impl Drop for FlockGuard {
     fn drop(&mut self) {
-        // SAFETY: unlocks the open file description owned by `self.0` before closing it.
+        #[cfg(unix)]
         unsafe {
             libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
         }
@@ -805,12 +818,11 @@ fn stage_and_swap(
     };
 
     let archive_path = stage_dir.join(&archive_name);
-    let mut archive_file = match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o600)
-        .open(&archive_path)
+    let mut arch_opts = OpenOptions::new();
+    arch_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    arch_opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+    let mut archive_file = match arch_opts.open(&archive_path)
     {
         Ok(f) => f,
         Err(e) => {
@@ -873,7 +885,10 @@ fn stage_and_swap(
 
     // Verify flat USTAR archive, manifest.json, and all member sizes & SHA-256 hashes.
     let extract_dir = stage_dir.join("files");
-    if let Err(e) = DirBuilder::new().mode(0o700).create(&extract_dir) {
+    let mut edb = DirBuilder::new();
+    #[cfg(unix)]
+    edb.mode(0o700);
+    if let Err(e) = edb.create(&extract_dir) {
         say(&format!("crucible update: mkdir failed: {e}"));
         return EXIT_FAILED;
     }
@@ -933,17 +948,18 @@ fn stage_and_swap(
             rec.insert("format".into(), Value::Int(2));
             rec.insert("asset".into(), Value::str(&archive_name));
             let rec_stage = stage_dir.join("release.json");
-            let mut rf = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .mode(0o644)
+            let mut rec_opts = OpenOptions::new();
+            rec_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            rec_opts.custom_flags(libc::O_NOFOLLOW).mode(0o644);
+            let mut rf = rec_opts
                 .open(&rec_stage)
                 .map_err(|e| format!("create staged release.json failed: {e}"))?;
             rf.write_all(format!("{}\n", pyjson::dumps(&Value::Dict(rec))).as_bytes())
                 .map_err(|e| format!("write staged release.json failed: {e}"))?;
             rf.sync_all().map_err(|e| format!("sync staged release.json failed: {e}"))?;
             drop(rf);
+            #[cfg(unix)]
             let _ = fs::set_permissions(&rec_stage, fs::Permissions::from_mode(0o644));
             swap_one(&rec_stage, rec_path, 0o644)?;
         }

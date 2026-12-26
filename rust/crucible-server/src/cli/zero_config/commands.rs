@@ -11,6 +11,7 @@ use crate::cli::rocm_setup;
 use crate::cli::uma_fit::{self, HostMemory, MemoryClass};
 use crate::cli::update_check::{self, PromptOutcome};
 use std::io::{BufRead, Read, Write};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 
@@ -550,14 +551,27 @@ fn run_setup_guided_step(cfg: &SetupArgs, host: &HostMemory) -> i32 {
                 // Re-exec `crucible serve --no-update-check <snapshot_path>` so bin/crucible.rs runs private ROCm
                 // re-exec and server allocator setup, skips duplicate update prompts, and avoids alias collisions.
                 if let Ok(exe) = std::env::current_exe() {
-                    let err = std::process::Command::new(&exe)
-                        .arg("serve")
+                    let mut cmd = std::process::Command::new(&exe);
+                    cmd.arg("serve")
                         .arg("--no-update-check")
                         .arg(&snap_path)
-                        .env("CRUCIBLE_NO_UPDATE_CHECK", "1")
-                        .exec();
-                    eprintln!("crucible setup: failed to exec {} serve: {err}", exe.display());
-                    return 1;
+                        .env("CRUCIBLE_NO_UPDATE_CHECK", "1");
+                    #[cfg(unix)]
+                    {
+                        let err = cmd.exec();
+                        eprintln!("crucible setup: failed to exec {} serve: {err}", exe.display());
+                        return 1;
+                    }
+                    #[cfg(windows)]
+                    {
+                        return match cmd.status() {
+                            Ok(s) => s.code().unwrap_or(1),
+                            Err(err) => {
+                                eprintln!("crucible setup: failed to start {} serve: {err}", exe.display());
+                                1
+                            }
+                        };
+                    }
                 }
                 return run_serve(vec![
                     "crucible".into(),

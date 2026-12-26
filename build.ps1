@@ -8,17 +8,44 @@
 [CmdletBinding()]
 param(
   [string]$Arch = "gfx1151",
-  [string]$RocmPath = "C:\TheRock\build",
+  [string]$RocmPath = "",
   [string]$Hipcc = "",
   [ValidateSet(0, 1, 2, 3)][int]$Opt = 3,
   [string]$Build = "build",
-  [string]$Vcvars = "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
+  [string]$Target = "",
+  [string]$Vcvars = "",
+  [switch]$SkipRust
 )
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 
-if (-not (Test-Path -LiteralPath $Vcvars)) { throw "vcvars64.bat not found at $Vcvars" }
-Write-Host "Importing Visual Studio environment from vcvars64 ..."
+if (-not $RocmPath) {
+  foreach ($cand in @("C:\opt\rocm", "C:\TheRock\build")) {
+    if (Test-Path -LiteralPath (Join-Path $cand "bin\hipcc.exe")) {
+      $RocmPath = $cand
+      break
+    }
+  }
+  if (-not $RocmPath) { throw "ROCm SDK not found. Pass -RocmPath <dir> (containing bin\hipcc.exe)." }
+}
+
+if (-not $Vcvars) {
+  $candidates = @(
+    "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
+    "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
+    "C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Auxiliary\Build\vcvars64.bat",
+    "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat",
+    "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat",
+    "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat",
+    "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+  )
+  foreach ($cand in $candidates) {
+    if (Test-Path -LiteralPath $cand) { $Vcvars = $cand; break }
+  }
+}
+if (-not $Vcvars -or -not (Test-Path -LiteralPath $Vcvars)) { throw "vcvars64.bat not found ($Vcvars)" }
+Write-Host "Using ROCm: $RocmPath"
+Write-Host "Importing Visual Studio environment from $Vcvars ..."
 cmd /c "`"$Vcvars`" >nul 2>&1 && set" | ForEach-Object {
   if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "Env:$($matches[1])" -Value $matches[2] }
 }
@@ -48,16 +75,40 @@ if ($ninja) {
 }
 Write-Host "Using CMake generator: $generator"
 
-$configure = @("-S", $root, "-B", $Build, "-G", $generator,
+$buildDir = if ([System.IO.Path]::IsPathRooted($Build)) { $Build } else { Join-Path $root $Build }
+$configure = @("-S", $root, "-B", $buildDir, "-G", $generator,
                "-DROCM_PATH=$RocmPath", "-DTARGET_ARCH=$Arch", "-DOPT_LEVEL=$Opt")
 if ($Hipcc) { $configure += "-DHIPCC=$Hipcc" }
 
 & $cmake @configure
 if ($LASTEXITCODE) { throw "cmake configure failed ($LASTEXITCODE)" }
 
-& $cmake --build $Build
+$buildArgs = @("--build", $buildDir)
+if ($Target) { $buildArgs += @("--target", $Target) }
+& $cmake @buildArgs
 if ($LASTEXITCODE) { throw "build failed ($LASTEXITCODE)" }
 
-$exe = Join-Path (Resolve-Path -LiteralPath $Build).Path "crucible.exe"
+$buildResolved = (Resolve-Path -LiteralPath $buildDir).Path
+$dll = Join-Path $buildResolved "lib\crucible_nemochonk.dll"
+$helper = Join-Path $buildResolved "crucible_grammar_helper.exe"
 Write-Host ""
-Write-Host "Built: $exe"
+Write-Host "Built C++/HIP plugin: $dll"
+Write-Host "Built grammar helper: $helper"
+
+if (-not $SkipRust) {
+  $cargo = Get-Command cargo -ErrorAction SilentlyContinue
+  if (-not $cargo) {
+    $fallbackCargo = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
+    if (Test-Path -LiteralPath $fallbackCargo) { $cargo = Get-Item -LiteralPath $fallbackCargo }
+  }
+  if (-not $cargo) { throw "cargo not found on PATH (pass -SkipRust to build only the C++/HIP plugin)" }
+  Write-Host ""
+  Write-Host "Building Rust crucible server (release)..."
+  $cargoExe = if ($cargo -is [System.Management.Automation.CommandInfo]) { $cargo.Source } else { $cargo.FullName }
+  & $cargoExe build --release --manifest-path (Join-Path $root "rust\Cargo.toml") -p crucible-server --bin crucible
+  if ($LASTEXITCODE) { throw "cargo build failed ($LASTEXITCODE)" }
+  $rustExe = Join-Path $root "rust\target\release\crucible.exe"
+  $dstExe = Join-Path $buildResolved "crucible.exe"
+  Copy-Item -LiteralPath $rustExe -Destination $dstExe -Force
+  Write-Host "Built server binary:  $dstExe"
+}

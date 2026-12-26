@@ -39,7 +39,9 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#ifndef _WIN32
 #include <sys/sysmacros.h>
+#endif
 #include <unistd.h>
 
 namespace crucible {
@@ -78,9 +80,13 @@ inline std::string CheckpointSha256(const std::filesystem::path& checkpoint) {
   std::vector<std::string> weights;
   std::error_code error;
   for (const auto& item : std::filesystem::directory_iterator(checkpoint, error)) {
-    const std::string name = item.path().filename();
+    const std::string name = item.path().filename().string();
     struct stat info{};
+#ifdef _WIN32
+    if (!name.ends_with(".safetensors") || ::crucible_stat(item.path().c_str(), &info) != 0) continue;
+#else
     if (!name.ends_with(".safetensors") || ::stat(item.path().c_str(), &info) != 0) continue;
+#endif
     weights.push_back(name + ":" + std::to_string(info.st_size) + ":" + std::to_string(info.st_mtim.tv_sec) + "." +
                       std::to_string(info.st_mtim.tv_nsec));
   }
@@ -114,7 +120,11 @@ inline std::vector<std::string> StateDiskSettings(char** environ_list, int prefi
     // checkpoint identity names its weight files, plus inode and ctime. touch -r can set the mtime of a
     // same-size replacement back; a rename then gives a new inode and an in-place rewrite a new ctime.
     if (struct stat info{}; entry.rfind("CRUCIBLE_PLE_BF16=", 0) == 0)
+#ifdef _WIN32
+      settings.push_back("ple_bf16_file=" + (::crucible_stat(entry.substr(18).c_str(), &info) != 0 ? std::string("-") :
+#else
       settings.push_back("ple_bf16_file=" + (::stat(entry.substr(18).c_str(), &info) != 0 ? std::string("-") :
+#endif
                          std::to_string(info.st_size) + ":" + std::to_string(info.st_mtim.tv_sec) + "." +
                          std::to_string(info.st_mtim.tv_nsec) + ":" + std::to_string(info.st_ino) + ":" +
                          std::to_string(info.st_ctim.tv_sec) + "." + std::to_string(info.st_ctim.tv_nsec)));
@@ -262,6 +272,11 @@ inline std::optional<int> ReadNvmeTempCelsiusImpl(const std::filesystem::path& d
                                                   const std::filesystem::path& sysfs_root,
                                                   bool& confirmed_non_nvme) noexcept {
   confirmed_non_nvme = false;
+#ifdef _WIN32
+  (void)dir;
+  (void)sysfs_root;
+  return std::nullopt;
+#else
   try {
     std::vector<std::string> controllers;
     bool resolved_block_dev = false;
@@ -307,6 +322,7 @@ inline std::optional<int> ReadNvmeTempCelsiusImpl(const std::filesystem::path& d
   } catch (...) {
     return std::nullopt;
   }
+#endif
 }
 inline std::optional<int> ReadNvmeTempCelsius(const std::filesystem::path& dir,
                                               const std::filesystem::path& sysfs_root = "/sys") noexcept {
@@ -339,12 +355,20 @@ inline double StateNow() {
 class StateBounce {
  public:
   uint8_t* Get() {
+#ifdef _WIN32
+    if (!data_) data_.reset(static_cast<uint8_t*>(crucible_aligned_alloc(kStateAlign, SnapshotChunkPool::kChunkBytes)));
+#else
     if (!data_) data_.reset(static_cast<uint8_t*>(std::aligned_alloc(kStateAlign, SnapshotChunkPool::kChunkBytes)));
+#endif
     if (!data_) throw std::bad_alloc();
     return data_.get();
   }
  private:
+#ifdef _WIN32
+  struct Free { void operator()(uint8_t* p) const { crucible_aligned_free(p); } };
+#else
   struct Free { void operator()(uint8_t* p) const { std::free(p); } };
+#endif
   std::unique_ptr<uint8_t, Free> data_;
 };
 inline int StateWriteAll(int fd, const uint8_t* p, size_t n, uint64_t offset) {
@@ -368,9 +392,9 @@ inline int StateReadAll(int fd, uint8_t* p, size_t n, uint64_t offset) {
 // O_DIRECT where the filesystem supports it: page cache copies would double the memory traffic. Payload I/O uses only
 // StateBounce buffers (malloc pages), never the pinned chunks.
 inline int StateOpen(const std::filesystem::path& path, int flags, mode_t mode = 0600) {
-  const int fd = ::open(path.c_str(), flags | O_DIRECT | O_CLOEXEC, mode);
+  const int fd = ::openat(AT_FDCWD, path.c_str(), flags | O_DIRECT | O_CLOEXEC, mode);
   if (fd >= 0 || errno != EINVAL) return fd;
-  return ::open(path.c_str(), flags | O_CLOEXEC, mode);
+  return ::openat(AT_FDCWD, path.c_str(), flags | O_CLOEXEC, mode);
 }
 // The reason of a failed write step: "full", or "io errno=N" (the number only, for diagnosis).
 inline std::string StateIoReason(int error) {

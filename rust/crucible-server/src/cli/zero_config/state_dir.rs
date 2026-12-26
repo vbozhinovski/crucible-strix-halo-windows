@@ -1,8 +1,11 @@
 //! SSD KV-cache state directory validation, local block-device probing, and auto-cap policy.
 use crate::cli::family::FAMILY_CAPABILITIES;
 use crate::cli::hf_hub;
+#[cfg(unix)]
 use std::ffi::CString;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -26,7 +29,10 @@ pub fn default_auto_state_dir() -> Option<PathBuf> {
             return Some(p.join("crucible/states"));
         }
     }
-    let home = std::env::var("HOME").ok().filter(|s| !s.is_empty())?;
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("USERPROFILE").ok().filter(|s| !s.is_empty()))?;
     let p = PathBuf::from(home);
     p.is_absolute().then(|| p.join(".cache/crucible/states"))
 }
@@ -84,6 +90,7 @@ pub(super) fn state_dir_has_no_foreign_files(path: &Path, my_uid: u32) -> Result
         if meta.file_type().is_symlink() {
             return Err(format!("existing folder {} contains symlink {:?}", path.display(), entry.file_name()));
         }
+        #[cfg(unix)]
         if meta.uid() != my_uid {
             return Err(format!(
                 "existing folder {} contains foreign-owned entry {:?}",
@@ -91,6 +98,8 @@ pub(super) fn state_dir_has_no_foreign_files(path: &Path, my_uid: u32) -> Result
                 entry.file_name()
             ));
         }
+        #[cfg(not(unix))]
+        let _ = my_uid;
         let name = entry.file_name();
         let Some(s) = name.to_str() else {
             return Err("existing state folder contains non-UTF-8 entries".into());
@@ -110,6 +119,7 @@ pub(super) fn state_dir_has_no_foreign_files(path: &Path, my_uid: u32) -> Result
 }
 
 // A local filesystem and its actual block device must both be identifiable.
+#[cfg(unix)]
 fn resolve_mountinfo_btrfs_source(proc: &Path, dev_id: &str) -> Option<String> {
     let text = std::fs::read_to_string(proc.join("self/mountinfo")).ok()?;
     for line in text.lines() {
@@ -127,6 +137,7 @@ fn resolve_mountinfo_btrfs_source(proc: &Path, dev_id: &str) -> Option<String> {
     None
 }
 
+#[cfg(unix)]
 fn is_local_pci_nvme_controller(sys: &Path, ctrl_path: &Path) -> bool {
     let Ok(ctrl) = ctrl_path.canonicalize() else { return false };
     let Ok(rel) = ctrl.strip_prefix(sys.join("devices")) else { return false };
@@ -134,6 +145,7 @@ fn is_local_pci_nvme_controller(sys: &Path, ctrl_path: &Path) -> bool {
     first.as_bytes().starts_with(b"pci") && ctrl.parent().and_then(Path::file_name) == Some("nvme".as_ref())
 }
 
+#[cfg(unix)]
 fn local_ssd_block(sys: &Path, mut disk: PathBuf) -> bool {
     if disk.join("partition").exists() {
         disk.pop();
@@ -182,6 +194,7 @@ fn local_ssd_block(sys: &Path, mut disk: PathBuf) -> bool {
     std::fs::read_to_string(block.join("queue/rotational")).is_ok_and(|v| v.trim() == "0")
 }
 
+#[cfg(unix)]
 pub(super) fn local_ssd(sys: &Path, proc: &Path, dev: libc::dev_t, fs_type: i64) -> bool {
     if !matches!(fs_type, 0xef53 | 0x5846_5342 | 0xf2f5_2010 | 0x9123_683e) {
         return false; // ext, XFS, F2FS or Btrfs only
@@ -236,6 +249,7 @@ pub(super) fn is_rope_non_plain(rope_env: Option<&str>) -> bool {
     rope_env.map(str::trim).is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("plain"))
 }
 
+#[cfg(unix)]
 fn validate_state_dir_ancestors(path: &Path, my_uid: u32, my_gid: u32) -> Result<&Path, String> {
     let mut nearest_existing: Option<&Path> = None;
     for anc in path.ancestors() {
@@ -299,28 +313,39 @@ pub fn probe_live_state_dir(path: &Path) -> Result<StateDirProbe, String> {
     if is_system_state_path(path) {
         return Err(format!("{} is a system or home directory", path.display()));
     }
-    // SAFETY: geteuid and getegid have no preconditions.
-    let (my_uid, my_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    let probe = validate_state_dir_ancestors(path, my_uid, my_gid)?;
-    let cpath = CString::new(probe.as_os_str().as_bytes()).map_err(|_| format!("invalid path {}", probe.display()))?;
-    // SAFETY: cpath is a valid NUL-terminated path.
-    if unsafe { libc::access(cpath.as_ptr(), libc::W_OK | libc::X_OK) } != 0 {
-        return Err(format!("{} is not writable", probe.display()));
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid and getegid have no preconditions.
+        let (my_uid, my_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let probe = validate_state_dir_ancestors(path, my_uid, my_gid)?;
+        let cpath = CString::new(probe.as_os_str().as_bytes()).map_err(|_| format!("invalid path {}", probe.display()))?;
+        // SAFETY: cpath is a valid NUL-terminated path.
+        if unsafe { libc::access(cpath.as_ptr(), libc::W_OK | libc::X_OK) } != 0 {
+            return Err(format!("{} is not writable", probe.display()));
+        }
+        let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: cpath is valid and sfs is valid writable memory.
+        if unsafe { libc::statfs(cpath.as_ptr(), &mut sfs) } != 0 {
+            return Err(format!("statfs {} failed: {}", probe.display(), std::io::Error::last_os_error()));
+        }
+        if let Some(fs_name) = unsuitable_state_fs_name(sfs.f_type) {
+            return Err(format!("filesystem on {} is {fs_name}", probe.display()));
+        }
+        let dev = std::fs::metadata(probe).map_err(|e| e.to_string())?.dev();
+        if !local_ssd(Path::new("/sys"), Path::new("/proc"), dev, sfs.f_type) {
+            return Err("cannot confirm a local SSD".into());
+        }
+        let free_bytes = hf_hub::available_disk_bytes(probe)?;
+        Ok(StateDirProbe { path: path.to_path_buf(), free_bytes })
     }
-    let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: cpath is valid and sfs is valid writable memory.
-    if unsafe { libc::statfs(cpath.as_ptr(), &mut sfs) } != 0 {
-        return Err(format!("statfs {} failed: {}", probe.display(), std::io::Error::last_os_error()));
+    #[cfg(windows)]
+    {
+        if path.exists() {
+            state_dir_has_no_foreign_files(path, 0)?;
+        }
+        let free_bytes = hf_hub::available_disk_bytes(path)?;
+        Ok(StateDirProbe { path: path.to_path_buf(), free_bytes })
     }
-    if let Some(fs_name) = unsuitable_state_fs_name(sfs.f_type) {
-        return Err(format!("filesystem on {} is {fs_name}", probe.display()));
-    }
-    let dev = std::fs::metadata(probe).map_err(|e| e.to_string())?.dev();
-    if !local_ssd(Path::new("/sys"), Path::new("/proc"), dev, sfs.f_type) {
-        return Err("cannot confirm a local SSD".into());
-    }
-    let free_bytes = hf_hub::available_disk_bytes(probe)?;
-    Ok(StateDirProbe { path: path.to_path_buf(), free_bytes })
 }
 
 /// Decide conservative `--state-dir` cap from a [`StateDirProbe`]: requires `>= 48 GiB` free, caps at

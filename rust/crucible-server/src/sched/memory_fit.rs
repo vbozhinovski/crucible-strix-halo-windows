@@ -189,6 +189,7 @@ fn process_name(entry: &Path) -> String {
 }
 
 /// tools/crucible_cli/memfit.py: memory_holders over own_processes (the user's processes under proc).
+#[cfg(unix)]
 pub fn memory_holders(proc: &Path, uid: u32, limit: usize) -> Vec<MemoryHolder> {
     use std::os::unix::fs::MetadataExt;
     let mut holders = vec![];
@@ -222,6 +223,11 @@ pub fn memory_holders(proc: &Path, uid: u32, limit: usize) -> Vec<MemoryHolder> 
     holders.sort_by_key(|h| (-(h.rss.max(h.gtt)), h.pid));
     holders.truncate(limit);
     holders
+}
+
+#[cfg(windows)]
+pub fn memory_holders(_proc: &Path, _uid: u32, _limit: usize) -> Vec<MemoryHolder> {
+    Vec::new()
 }
 
 /// server/memory_fit.py: memory_holders_now. The user's processes that hold the most memory, without the server

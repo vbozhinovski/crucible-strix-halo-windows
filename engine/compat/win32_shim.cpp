@@ -584,12 +584,65 @@ long sysconf(int name) {
   return -1;
 }
 
+namespace {
+using HipMemGetInfoFn = int (*)(size_t*, size_t*);
+
+HipMemGetInfoFn ResolveHipMemGetInfo() {
+  static HipMemGetInfoFn fn = []() -> HipMemGetInfoFn {
+    const char* candidates[] = {
+        "amdhip64_7.dll",
+        "amdhip64.dll",
+        "C:\\opt\\rocm\\bin\\amdhip64_7.dll",
+        "C:\\TheRock\\build\\bin\\amdhip64_7.dll",
+    };
+    for (const char* name : candidates) {
+      HMODULE mod = GetModuleHandleA(name);
+      if (!mod) mod = LoadLibraryA(name);
+      if (mod) {
+        auto p = reinterpret_cast<HipMemGetInfoFn>(GetProcAddress(mod, "hipMemGetInfo"));
+        if (p) return p;
+      }
+    }
+    return nullptr;
+  }();
+  return fn;
+}
+}  // namespace
+
 int crucible_host_memory(unsigned long long* avail_bytes, unsigned long long* total_bytes) {
   MEMORYSTATUSEX ms;
   ms.dwLength = sizeof(ms);
-  if (!GlobalMemoryStatusEx(&ms)) return 0;
-  if (avail_bytes) *avail_bytes = ms.ullAvailPhys;
-  if (total_bytes) *total_bytes = ms.ullTotalPhys;
+  const bool host_ok = GlobalMemoryStatusEx(&ms) != 0;
+  unsigned long long host_avail = host_ok ? ms.ullAvailPhys : 0;
+  unsigned long long host_total = host_ok ? ms.ullTotalPhys : 0;
+
+  // On Windows Strix Halo systems with a large BIOS/Adrenalin dedicated VRAM
+  // carveout (e.g. 96 GiB VRAM + 32 GiB host RAM), GlobalMemoryStatusEx only
+  // sees the remaining host RAM, whereas hipMemGetInfo reports the real GPU
+  // memory pool (~107.9 GiB). Conversely, on small/auto-carveout APUs
+  // hipMemGetInfo may report 0 free bytes while system RAM is the UMA pool.
+  static bool saw_nonzero_hip_free = false;
+  size_t hip_free = 0, hip_total = 0;
+  bool hip_ok = false;
+  if (HipMemGetInfoFn fn = ResolveHipMemGetInfo()) {
+    if (fn(&hip_free, &hip_total) == 0 && hip_total > 0) {
+      hip_ok = true;
+      if (hip_free > 0) saw_nonzero_hip_free = true;
+    }
+  }
+
+  unsigned long long avail = host_avail;
+  unsigned long long total = host_total;
+  if (hip_ok && hip_total > host_total && (hip_free > 0 || saw_nonzero_hip_free)) {
+    avail = static_cast<unsigned long long>(hip_free);
+    total = static_cast<unsigned long long>(hip_total);
+  } else if (hip_ok) {
+    if (hip_free > avail) avail = static_cast<unsigned long long>(hip_free);
+    if (hip_total > total) total = static_cast<unsigned long long>(hip_total);
+  }
+  if (!host_ok && !hip_ok) return 0;
+  if (avail_bytes) *avail_bytes = avail;
+  if (total_bytes) *total_bytes = total;
   return 1;
 }
 
@@ -726,3 +779,77 @@ int sigaction(int sig, const struct sigaction* act, struct sigaction* oldact) {
 }
 
 int pthread_setname_np(void* thread, const char* name) { (void)thread; (void)name; return 0; }
+
+int fcntl(int fd, int cmd, ...) {
+  if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) {
+    return _dup(fd);
+  }
+  errno = ENOSYS;
+  return -1;
+}
+
+// ---- dirent (fdopendir / readdir / closedir) ------------------------------
+struct crucible_dir_t {
+  int fd;
+  HANDLE find;
+  WIN32_FIND_DATAW data;
+  bool has_first;
+  bool done;
+  struct dirent entry;
+};
+
+DIR* fdopendir(int fd) {
+  std::wstring dir = ResolveW(fd, ".");
+  if (dir.empty()) {
+    errno = EBADF;
+    return nullptr;
+  }
+  std::wstring pattern = dir;
+  if (!pattern.empty() && pattern.back() != L'\\' && pattern.back() != L'/') pattern.push_back(L'\\');
+  pattern.push_back(L'*');
+  auto* d = new (std::nothrow) crucible_dir_t{};
+  if (!d) {
+    errno = ENOMEM;
+    return nullptr;
+  }
+  d->fd = fd;
+  d->find = FindFirstFileW(pattern.c_str(), &d->data);
+  if (d->find == INVALID_HANDLE_VALUE) {
+    const DWORD err = GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND) {
+      d->done = true;
+      d->has_first = false;
+      return d;
+    }
+    delete d;
+    errno = ENOENT;
+    return nullptr;
+  }
+  d->has_first = true;
+  d->done = false;
+  return d;
+}
+
+struct dirent* readdir(DIR* dirp) {
+  if (!dirp || dirp->done) return nullptr;
+  if (dirp->has_first) {
+    dirp->has_first = false;
+  } else {
+    if (!FindNextFileW(dirp->find, &dirp->data)) {
+      dirp->done = true;
+      return nullptr;
+    }
+  }
+  int n = WideCharToMultiByte(CP_UTF8, 0, dirp->data.cFileName, -1, dirp->entry.d_name,
+                              static_cast<int>(sizeof(dirp->entry.d_name)), nullptr, nullptr);
+  if (n <= 0) dirp->entry.d_name[0] = '\0';
+  return &dirp->entry;
+}
+
+int closedir(DIR* dirp) {
+  if (!dirp) return -1;
+  if (dirp->find != INVALID_HANDLE_VALUE && dirp->find != nullptr) FindClose(dirp->find);
+  if (dirp->fd >= 0) ::close(dirp->fd);
+  delete dirp;
+  return 0;
+}

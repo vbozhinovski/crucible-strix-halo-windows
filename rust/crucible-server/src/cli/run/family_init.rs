@@ -122,7 +122,11 @@ fn configure_nemochonk_startup<S: Startup>(m: &mut Main<S>, args: &mut Args, ckp
         args.set("dflash", Arg::Str(normalize_path(&dflash_fs.to_string_lossy())));
     }
     // Direct crucible-server starts bypass zero_config. Check the final options and current free memory too.
+    #[cfg(unix)]
     let meminfo = std::fs::read_to_string("/proc/meminfo").map_err(|e| m.error(&format!("/proc/meminfo: {e}")))?;
+    #[cfg(windows)]
+    let meminfo = crate::cli::uma_fit::windows_meminfo_text()
+        .ok_or_else(|| m.error("GlobalMemoryStatusEx failed to read host memory"))?;
     let host = crate::cli::nemochonk::host_from_meminfo(&meminfo).map_err(|msg| m.error(&msg))?;
     let host = crate::cli::uma_fit::cap_host(host, Path::new("/proc"), Path::new("/sys"));
     let layout = crate::cli::nemochonk::preflight(ckpt, args, &host).map_err(|msg| m.error(&msg))?;

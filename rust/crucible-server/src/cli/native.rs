@@ -73,6 +73,7 @@ pub enum NativeObj {
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn stop_handler(_: libc::c_int) {
     // SAFETY: sigaction is async-signal-safe; the zeroed struct names SIG_IGN.
     unsafe {
@@ -84,11 +85,27 @@ extern "C" fn stop_handler(_: libc::c_int) {
     INTERRUPTED.store(true, Ordering::SeqCst);
 }
 
+#[cfg(windows)]
+extern "system" fn win_ctrl_handler(_ctrl_type: u32) -> i32 {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+    1
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
+}
+
 /// The handlers that install_stop replaced.
+#[cfg(unix)]
 pub struct OldHandlers {
     term: libc::sigaction,
     int: libc::sigaction,
 }
+
+#[cfg(windows)]
+pub struct OldHandlers;
 
 // SAFETY: plain data (handler addresses and flags), never dereferenced here.
 unsafe impl Send for OldHandlers {}
@@ -106,6 +123,7 @@ pub struct NativeServer {
 /// bind_server: an IPv6 address gets IPV6_V6ONLY 0, so "::" accepts IPv4 clients on every host. SO_REUSEADDR as
 /// HTTPServer (allow_reuse_address). The kernel queue must fit a simultaneous burst while
 /// the accept thread starts the first handler. The listener still limits active connections.
+#[cfg(unix)]
 fn bind(host: super::ip::Ip, port: u16) -> std::io::Result<TcpListener> {
     use std::os::fd::FromRawFd;
     let (family, v6) = match host {
@@ -169,6 +187,17 @@ fn bind(host: super::ip::Ip, port: u16) -> std::io::Result<TcpListener> {
         }
         Ok(TcpListener::from_raw_fd(fd))
     }
+}
+
+#[cfg(windows)]
+fn bind(host: super::ip::Ip, port: u16) -> std::io::Result<TcpListener> {
+    let addr: std::net::SocketAddr = match host {
+        super::ip::Ip::V4(a) => std::net::SocketAddr::V4(std::net::SocketAddrV4::new(std::net::Ipv4Addr::from(a), port)),
+        super::ip::Ip::V6(a) => {
+            std::net::SocketAddr::V6(std::net::SocketAddrV6::new(std::net::Ipv6Addr::from(a), port, 0, 0))
+        }
+    };
+    TcpListener::bind(addr)
 }
 
 /// An OSError as main() prints it: "[Errno 98] Address already in use".
@@ -301,10 +330,13 @@ impl Startup for NativeStartup {
         if let Some(c) = self.env.get("COLUMNS").and_then(|c| c.trim().parse::<usize>().ok()).filter(|c| *c > 0) {
             return c;
         }
-        // SAFETY: TIOCGWINSZ on fd 1 with a valid winsize out pointer.
-        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-        if unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 {
-            return ws.ws_col as usize;
+        #[cfg(unix)]
+        {
+            // SAFETY: TIOCGWINSZ on fd 1 with a valid winsize out pointer.
+            let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+            if unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 {
+                return ws.ws_col as usize;
+            }
         }
         80
     }
@@ -315,8 +347,15 @@ impl Startup for NativeStartup {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
     }
     fn uid(&self) -> u32 {
-        // SAFETY: geteuid has no preconditions.
-        unsafe { libc::geteuid() }
+        #[cfg(unix)]
+        {
+            // SAFETY: geteuid has no preconditions.
+            unsafe { libc::geteuid() }
+        }
+        #[cfg(windows)]
+        {
+            0
+        }
     }
     fn root(&self) -> PathBuf {
         self.env
@@ -360,7 +399,8 @@ impl Startup for NativeStartup {
         super::api_key::CONTAINER_MARKERS.iter().map(|s| s.to_string()).collect()
     }
     fn tower_fault(&mut self, checkpoint: &str) -> R<Option<String>> {
-        let path = if checkpoint.starts_with('/') { PathBuf::from(checkpoint) } else { self.cwd().join(checkpoint) };
+        let p = Path::new(checkpoint);
+        let path = if p.is_absolute() { p.to_path_buf() } else { self.cwd().join(p) };
         Ok(super::formats::tower_fault(&path).map(str::to_string))
     }
     fn set_log_engine_text(&mut self, on: bool) -> R<()> {
@@ -370,7 +410,7 @@ impl Startup for NativeStartup {
     }
     fn install_stop(&mut self) -> R<NativeObj> {
         INTERRUPTED.store(false, Ordering::SeqCst);
-        // SAFETY: sigaction with valid structs; the handler only stores an atomic and calls sigaction.
+        #[cfg(unix)]
         unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = stop_handler as extern "C" fn(libc::c_int) as usize;
@@ -380,13 +420,25 @@ impl Startup for NativeStartup {
             libc::sigaction(libc::SIGINT, &action, &mut int);
             Ok(NativeObj::Handlers(Arc::new(OldHandlers { term, int })))
         }
+        #[cfg(windows)]
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(win_ctrl_handler), 1);
+            Ok(NativeObj::Handlers(Arc::new(OldHandlers)))
+        }
     }
     fn restore_stop(&mut self, old: &NativeObj) -> R<()> {
         if let NativeObj::Handlers(h) = old {
-            // SAFETY: the saved sigaction structs of install_stop.
+            #[cfg(unix)]
             unsafe {
                 libc::sigaction(libc::SIGTERM, &h.term, std::ptr::null_mut());
                 libc::sigaction(libc::SIGINT, &h.int, std::ptr::null_mut());
+            }
+            #[cfg(windows)]
+            {
+                let _ = h;
+                unsafe {
+                    let _ = SetConsoleCtrlHandler(Some(win_ctrl_handler), 0);
+                }
             }
         }
         Ok(())
@@ -394,11 +446,8 @@ impl Startup for NativeStartup {
     fn draft_capture(&mut self, call: Call<NativeObj>) -> R<NativeObj> {
         let dir = match call.args.first() {
             Some(A::Path(s)) | Some(A::V(Value::Str(s))) => {
-                if s.starts_with('/') {
-                    PathBuf::from(s)
-                } else {
-                    self.cwd().join(s)
-                }
+                let p = Path::new(s);
+                if p.is_absolute() { p.to_path_buf() } else { self.cwd().join(p) }
             }
             _ => return Err(Raised::native("ValueError", "draft capture needs a directory path")),
         };

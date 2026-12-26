@@ -103,7 +103,11 @@ std::string StateDisk<Snapshot>::WriteBlock(const Snapshot& snapshot, const Stat
     if (const int error = WriteAligned(fd, BuildBlockHeader(header))) failed = StateIoReason(error);
   if (failed.empty() && ::fsync(fd) != 0) failed = StateIoReason(errno);
   ::close(fd);
+#ifdef _WIN32
+  if (failed.empty() && ::crucible_rename(temp.c_str(), (dir_ / name).c_str()) != 0) failed = StateIoReason(errno);
+#else
   if (failed.empty() && ::rename(temp.c_str(), (dir_ / name).c_str()) != 0) failed = StateIoReason(errno);
+#endif
   if (!failed.empty()) {
     std::error_code error;
     std::filesystem::remove(temp, error);
@@ -152,7 +156,11 @@ std::string StateDisk<Snapshot>::WriteStateFile(const Snapshot& snapshot, const 
   }
   if (failed.empty() && ::fsync(fd) != 0) failed = StateIoReason(errno);
   ::close(fd);
+#ifdef _WIN32
+  if (failed.empty() && ::crucible_rename(temp.c_str(), (dir_ / meta.name).c_str()) != 0) failed = StateIoReason(errno);
+#else
   if (failed.empty() && ::rename(temp.c_str(), (dir_ / meta.name).c_str()) != 0) failed = StateIoReason(errno);
+#endif
   if (!failed.empty()) {
     std::error_code error;
     std::filesystem::remove(temp, error);
@@ -162,7 +170,7 @@ std::string StateDisk<Snapshot>::WriteStateFile(const Snapshot& snapshot, const 
 
 template<class Snapshot>
 void StateDisk<Snapshot>::SyncDirectory() const {
-  if (const int dir = ::open(dir_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); dir >= 0) { ::fsync(dir); ::close(dir); }
+  if (const int dir = ::openat(AT_FDCWD, dir_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); dir >= 0) { ::fsync(dir); ::close(dir); }
 }
 
 // A derived spill (SpillDerived): the digests of its trunk blocks [0, derive.blocks) from the base state on disk. The
@@ -265,7 +273,7 @@ template<class Snapshot>
 std::string StateDisk<Snapshot>::AdmitWriteSpace(const StateMeta& meta, uint64_t write_bytes, StateFd& admission) {
   // Serialize admission through the last charge across identities. The ledger's
   // own lock protects individual updates, not the interval between them.
-  admission = StateFd(::open(options_.root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+  admission = StateFd(::openat(AT_FDCWD, options_.root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
   if (!admission.Valid()) return "result=refused reason=" + StateIoReason(errno);
   while (::flock(admission.Get(), LOCK_EX | LOCK_NB) != 0) {
     if (errno == EINTR) continue;

@@ -4,8 +4,11 @@
 //! `hipStreamCreateWithFlags`). Exporting `TEMP=1.0` (a sampling-temperature shell variable) or any
 //! non-directory / inaccessible path causes a misleading `HIP error out of memory`. Failing fast
 //! before HIP initialization gives an explicit, actionable diagnostic without hiding user typos.
-use std::ffi::{CString, OsStr, OsString};
+#[cfg(unix)]
+use std::ffi::CString;
+use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -67,7 +70,12 @@ where
         return Ok(());
     }
     let display = value.to_string_lossy().into_owned();
+    #[cfg(unix)]
     if value.as_bytes().contains(&0) {
+        return Err(TempEnvProblem { var, value: display, fault: TempDirFault::InvalidPath });
+    }
+    #[cfg(windows)]
+    if value.to_string_lossy().contains('\0') {
         return Err(TempEnvProblem { var, value: display, fault: TempDirFault::InvalidPath });
     }
     let raw = Path::new(value);
@@ -115,11 +123,18 @@ pub fn validate_temp_dir_os(var: &'static str, value: &OsStr) -> Result<(), Temp
 }
 
 fn path_is_rwx(path: &Path) -> bool {
-    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: cpath is a valid NUL-terminated path buffer; libc::access reads it without storing the pointer.
-    unsafe { libc::access(cpath.as_ptr(), libc::R_OK | libc::W_OK | libc::X_OK) == 0 }
+    #[cfg(unix)]
+    {
+        let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: cpath is a valid NUL-terminated path buffer; libc::access reads it without storing the pointer.
+        unsafe { libc::access(cpath.as_ptr(), libc::R_OK | libc::W_OK | libc::X_OK) == 0 }
+    }
+    #[cfg(windows)]
+    {
+        std::fs::read_dir(path).is_ok()
+    }
 }
 
 /// Validate `TMPDIR`, `TEMP`, and `TMP` relative to `cwd` using a caller-provided lookup function.

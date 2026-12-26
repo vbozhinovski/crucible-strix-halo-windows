@@ -3,10 +3,13 @@
 use crucible_chat::pyjson;
 use crucible_chat::Value;
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::io::{FromRawFd, RawFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -168,11 +171,13 @@ pub fn refuse_inside_git_tree(path: &Path, what: &str) -> Result<(), CaptureErr>
     Ok(())
 }
 
+#[cfg(unix)]
 pub fn c_path(path: &Path) -> Result<CString, CaptureErr> {
     CString::new(path.as_os_str().as_bytes())
         .map_err(|_| CaptureErr::value("draft capture path contains an interior NUL byte"))
 }
 
+#[cfg(unix)]
 pub fn open_nofollow(path: &Path, flags: libc::c_int, mode: libc::mode_t) -> Result<RawFd, CaptureErr> {
     let cp = c_path(path)?;
     // SAFETY: valid NUL-terminated path; mode is supplied for O_CREAT.
@@ -191,15 +196,22 @@ pub fn open_nofollow(path: &Path, flags: libc::c_int, mode: libc::mode_t) -> Res
 
 /// Set atime and mtime without following symlinks (nanosecond precision).
 pub fn utime_ns_nofollow(path: &Path, atime_sec: i64, atime_nsec: i64, mtime_sec: i64, mtime_nsec: i64) -> Result<(), CaptureErr> {
-    let cp = c_path(path)?;
-    let times = [
-        libc::timespec { tv_sec: atime_sec as libc::time_t, tv_nsec: atime_nsec as libc::c_long },
-        libc::timespec { tv_sec: mtime_sec as libc::time_t, tv_nsec: mtime_nsec as libc::c_long },
-    ];
-    // SAFETY: AT_FDCWD with valid NUL-terminated path and two-element timespec array.
-    let rc = unsafe { libc::utimensat(libc::AT_FDCWD, cp.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
-    if rc != 0 {
-        return Err(CaptureErr::io(io::Error::last_os_error()));
+    #[cfg(unix)]
+    {
+        let cp = c_path(path)?;
+        let times = [
+            libc::timespec { tv_sec: atime_sec as libc::time_t, tv_nsec: atime_nsec as libc::c_long },
+            libc::timespec { tv_sec: mtime_sec as libc::time_t, tv_nsec: mtime_nsec as libc::c_long },
+        ];
+        // SAFETY: AT_FDCWD with valid NUL-terminated path and two-element timespec array.
+        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, cp.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+        if rc != 0 {
+            return Err(CaptureErr::io(io::Error::last_os_error()));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = (path, atime_sec, atime_nsec, mtime_sec, mtime_nsec);
     }
     Ok(())
 }
@@ -208,28 +220,41 @@ pub fn utime_ns_nofollow(path: &Path, atime_sec: i64, atime_nsec: i64, mtime_sec
 pub fn shield_folder(dir: &Path) -> Result<(), CaptureErr> {
     let target = dir.join(".gitignore");
     let want = shield_bytes();
-    let cp = c_path(&target)?;
-    // SAFETY: valid NUL-terminated path; O_NOFOLLOW refuses symlinks.
-    let rfd = unsafe { libc::open(cp.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-    if rfd >= 0 {
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        let mode_ok = unsafe { libc::fstat(rfd, &mut st) } == 0 && (st.st_mode & 0o777) == 0o600;
-        // SAFETY: rfd ownership transfers to File.
-        let mut f = unsafe { File::from_raw_fd(rfd) };
-        if mode_ok {
-            let mut buf = vec![0u8; want.len() + 1];
-            if let Ok(n) = f.read(&mut buf) {
-                if n == want.len() && &buf[..n] == want {
-                    return Ok(());
+    #[cfg(unix)]
+    {
+        let cp = c_path(&target)?;
+        // SAFETY: valid NUL-terminated path; O_NOFOLLOW refuses symlinks.
+        let rfd = unsafe { libc::open(cp.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        if rfd >= 0 {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let mode_ok = unsafe { libc::fstat(rfd, &mut st) } == 0 && (st.st_mode & 0o777) == 0o600;
+            // SAFETY: rfd ownership transfers to File.
+            let mut f = unsafe { File::from_raw_fd(rfd) };
+            if mode_ok {
+                let mut buf = vec![0u8; want.len() + 1];
+                if let Ok(n) = f.read(&mut buf) {
+                    if n == want.len() && &buf[..n] == want {
+                        return Ok(());
+                    }
                 }
             }
         }
+        let fd = open_nofollow(&target, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o600)?;
+        // SAFETY: fd was just opened exclusively for this File handle.
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        file.write_all(want).map_err(CaptureErr::io)?;
+        Ok(())
     }
-    let fd = open_nofollow(&target, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o600)?;
-    // SAFETY: fd was just opened exclusively for this File handle.
-    let mut file = unsafe { File::from_raw_fd(fd) };
-    file.write_all(want).map_err(CaptureErr::io)?;
-    Ok(())
+    #[cfg(windows)]
+    {
+        if let Ok(cur) = fs::read(&target) {
+            if cur == want {
+                return Ok(());
+            }
+        }
+        fs::write(&target, want).map_err(CaptureErr::io)?;
+        Ok(())
+    }
 }
 
 /// Create a unique private temp file `.draft-<pid>-<seq>.tmp` in `dir` (mode 0600, O_EXCL | O_NOFOLLOW).
@@ -238,31 +263,42 @@ pub fn create_temp_private(dir: &Path) -> Result<(File, PathBuf), CaptureErr> {
     for _ in 0..128 {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let temp = dir.join(format!(".draft-{pid}-{seq}.tmp"));
-        let cp = c_path(&temp)?;
-        // SAFETY: valid NUL-terminated path; O_EXCL ensures fresh file creation.
-        let fd = unsafe {
-            libc::open(
-                cp.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if fd < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::AlreadyExists {
-                continue;
+        #[cfg(unix)]
+        {
+            let cp = c_path(&temp)?;
+            // SAFETY: valid NUL-terminated path; O_EXCL ensures fresh file creation.
+            let fd = unsafe {
+                libc::open(
+                    cp.as_ptr(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if fd < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::AlreadyExists {
+                    continue;
+                }
+                return Err(CaptureErr::io(err));
             }
-            return Err(CaptureErr::io(err));
+            // SAFETY: valid open file descriptor.
+            if unsafe { libc::fchmod(fd, 0o600) } != 0 {
+                let err = io::Error::last_os_error();
+                unsafe { libc::close(fd) };
+                let _ = fs::remove_file(&temp);
+                return Err(CaptureErr::io(err));
+            }
+            // SAFETY: fd ownership transfers to File.
+            return Ok((unsafe { File::from_raw_fd(fd) }, temp));
         }
-        // SAFETY: valid open file descriptor.
-        if unsafe { libc::fchmod(fd, 0o600) } != 0 {
-            let err = io::Error::last_os_error();
-            unsafe { libc::close(fd) };
-            let _ = fs::remove_file(&temp);
-            return Err(CaptureErr::io(err));
+        #[cfg(windows)]
+        {
+            match fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
+                Ok(f) => return Ok((f, temp)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(CaptureErr::io(e)),
+            }
         }
-        // SAFETY: fd ownership transfers to File.
-        return Ok((unsafe { File::from_raw_fd(fd) }, temp));
     }
     Err(CaptureErr::io(io::Error::new(io::ErrorKind::AlreadyExists, "failed to create unique temp file")))
 }

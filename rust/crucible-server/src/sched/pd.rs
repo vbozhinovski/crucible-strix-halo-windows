@@ -9,14 +9,15 @@ use ring::{
     hmac,
     rand::{SecureRandom, SystemRandom},
 };
+#[cfg(unix)]
+use std::os::{
+    fd::{AsRawFd, OwnedFd},
+    unix::net::UnixStream,
+};
 use std::{
     collections::VecDeque,
     io::{self, BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    os::{
-        fd::{AsRawFd, OwnedFd},
-        unix::net::UnixStream,
-    },
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -147,6 +148,13 @@ fn descriptor_error(fd: i32) -> io::Error {
 // process. Never close arbitrary descriptor numbers from a configuration.
 // Protect them from further exec and allow only the engine to inherit them.
 fn protect_streams(fds: [i32; 4]) -> io::Result<()> {
+    #[cfg(not(unix))]
+    {
+        let _ = fds;
+        return Err(bad("PD USB4 transport descriptors are only supported on Linux"));
+    }
+    #[cfg(unix)]
+    {
     // Check every descriptor before changing any flags. The engine repeats
     // this with the device path, but must not inherit an unrelated file.
     for fd in fds {
@@ -172,23 +180,29 @@ fn protect_streams(fds: [i32; 4]) -> io::Result<()> {
         }
     }
     Ok(())
+    }
 }
 
 pub(super) fn inherit_streams(cmd: &mut Command, streams: Option<[i32; 4]>) {
-    use std::os::unix::process::CommandExt;
-    let Some(fds) = streams else { return };
-    // SAFETY: the child only calls async-signal-safe fcntl and reads errno.
-    // The borrowed descriptors are validated and held open by the launcher.
-    unsafe {
-        cmd.pre_exec(move || {
-            for fd in fds {
-                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                    return Err(io::Error::last_os_error());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let Some(fds) = streams else { return };
+        // SAFETY: the child only calls async-signal-safe fcntl and reads errno.
+        // The borrowed descriptors are validated and held open by the launcher.
+        unsafe {
+            cmd.pre_exec(move || {
+                for fd in fds {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            });
+        }
     }
+    #[cfg(not(unix))]
+    let _ = (cmd, streams);
 }
 
 // The two Rust entry points consume the same file. Only validated wire
@@ -298,7 +312,10 @@ fn parse_config(text: &str, sender: bool) -> io::Result<(Config, Vec<String>)> {
     let mut data = Vec::with_capacity(33);
     let mode = std::fs::File::open(path)
         .and_then(|f| {
+            #[cfg(unix)]
             let mode = std::os::unix::fs::MetadataExt::mode(&f.metadata()?);
+            #[cfg(not(unix))]
+            let mode = 0o600u32;
             f.take(33).read_to_end(&mut data)?;
             Ok(mode)
         })
@@ -364,6 +381,7 @@ fn parse_config(text: &str, sender: bool) -> io::Result<(Config, Vec<String>)> {
 // The address selected by the kernel for an unbound TCP connection need
 // not be the configured first rail. Bind before connecting so an otherwise
 // valid link is not rejected by the producer's source-address check.
+#[cfg(unix)]
 fn connect_bound(addr: SocketAddr, bind: std::net::Ipv4Addr, timeout: Duration) -> io::Result<TcpStream> {
     use std::os::fd::FromRawFd;
     fn endpoint(ip: std::net::Ipv4Addr, port: u16) -> libc::sockaddr_in {
@@ -421,6 +439,11 @@ fn connect_bound(addr: SocketAddr, bind: std::net::Ipv4Addr, timeout: Duration) 
     }
     stream.set_nonblocking(false)?;
     Ok(stream)
+}
+
+#[cfg(windows)]
+fn connect_bound(addr: SocketAddr, _bind: std::net::Ipv4Addr, timeout: Duration) -> io::Result<TcpStream> {
+    TcpStream::connect_timeout(&addr, timeout)
 }
 
 fn random() -> io::Result<[u8; 32]> {
@@ -1398,25 +1421,49 @@ fn prepare_mode_with_mtp(
 // A socket pair gives *both* directions a deadline, including a blocked write
 // when the engine stops reading a long prompt. Reset only for a new transaction.
 // The timeout is checked on every refill, so a trickle cannot extend it.
+#[cfg(unix)]
 struct EngineIo {
     stream: UnixStream,
     until: Instant,
 }
+#[cfg(unix)]
 impl EngineIo {
     fn remaining(&self) -> io::Result<Duration> {
         self.until.checked_duration_since(Instant::now()).filter(|t| !t.is_zero()).ok_or_else(broken)
     }
 }
+#[cfg(unix)]
 impl Read for EngineIo {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         self.stream.set_read_timeout(Some(self.remaining()?))?;
         self.stream.read(bytes)
     }
 }
+#[cfg(unix)]
 impl Write for EngineIo {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.stream.set_write_timeout(Some(self.remaining()?))?;
         self.stream.write(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+struct EngineIo {
+    until: Instant,
+}
+#[cfg(windows)]
+impl Read for EngineIo {
+    fn read(&mut self, _bytes: &mut [u8]) -> io::Result<usize> {
+        Err(bad("PD producer is only supported on Unix"))
+    }
+}
+#[cfg(windows)]
+impl Write for EngineIo {
+    fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+        Err(bad("PD producer is only supported on Unix"))
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -1433,17 +1480,32 @@ impl Drop for Engine {
     }
 }
 fn spawn_engine(cmd: &mut Command, timeout: Duration) -> io::Result<(Engine, EngineIo, BufReader<EngineIo>)> {
-    let (parent, child) = UnixStream::pair()?;
-    let until = Instant::now() + timeout;
-    let input = EngineIo { stream: parent.try_clone()?, until };
-    let output = BufReader::new(EngineIo { stream: parent, until });
-    let process =
-        cmd.stdin(Stdio::from(OwnedFd::from(child.try_clone()?))).stdout(Stdio::from(OwnedFd::from(child))).spawn()?;
-    // Command retains its configured descriptors until dropped or replaced.
-    cmd.stdin(Stdio::null()).stdout(Stdio::null());
-    Ok((Engine(process), input, output))
+    #[cfg(unix)]
+    {
+        let (parent, child) = UnixStream::pair()?;
+        let until = Instant::now() + timeout;
+        let input = EngineIo { stream: parent.try_clone()?, until };
+        let output = BufReader::new(EngineIo { stream: parent, until });
+        let process =
+            cmd.stdin(Stdio::from(OwnedFd::from(child.try_clone()?))).stdout(Stdio::from(OwnedFd::from(child))).spawn()?;
+        // Command retains its configured descriptors until dropped or replaced.
+        cmd.stdin(Stdio::null()).stdout(Stdio::null());
+        Ok((Engine(process), input, output))
+    }
+    #[cfg(windows)]
+    {
+        let _ = (cmd, timeout);
+        Err(bad("PD producer is only supported on Unix"))
+    }
 }
 fn next_peer(listener: &TcpListener, child: &mut Engine) -> io::Result<(TcpStream, SocketAddr)> {
+    #[cfg(windows)]
+    {
+        let _ = (listener, child);
+        return Err(bad("PD producer is only supported on Unix"));
+    }
+    #[cfg(unix)]
+    {
     let mut next_warning = Instant::now();
     loop {
         if child.0.try_wait()?.is_some() {
@@ -1479,6 +1541,7 @@ fn next_peer(listener: &TcpListener, child: &mut Engine) -> io::Result<(TcpStrea
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+    }
     }
 }
 fn serve_request(

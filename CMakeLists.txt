@@ -1,3 +1,208 @@
+if(WIN32)
+# Crucible engine plugins - Windows build (ROCm/HIP + Visual Studio).
+#
+# Drives hipcc through custom commands (project has no languages; CMake's HIP-on-Windows
+# support is unreliable). Run build.ps1, which imports the Visual Studio environment
+# (vcvars64) that hipcc needs, then configures and builds.
+#
+# Default build outputs:
+#   build/lib/crucible_nemochonk.dll      - NemoChonk v0.59.0 HIP plugin (gfx1151)
+#   build/crucible_grammar_helper.exe     - xgrammar compile worker
+#
+# Cache knobs: HIPCC, ROCM_PATH, TARGET_ARCH, OPT_LEVEL, NEMOCHONK_PREFILL_16K.
+
+cmake_minimum_required(VERSION 3.24)
+project(crucible LANGUAGES NONE)
+
+set(ROCM_PATH "C:/opt/rocm" CACHE PATH "ROCm installation root (contains bin/ and lib/)")
+set(HIPCC "${ROCM_PATH}/bin/hipcc.exe" CACHE FILEPATH "Path to hipcc.exe")
+set(HOST_CXX "${ROCM_PATH}/lib/llvm/bin/clang++.exe" CACHE FILEPATH "Path to ROCm clang++.exe for host-only TUs")
+set(TARGET_ARCH "gfx1151" CACHE STRING "AMDGPU target to build kernels for")
+set(OPT_LEVEL "3" CACHE STRING "Optimization level passed to hipcc (0 for fast iteration, 3 for release)")
+option(NEMOCHONK_PREFILL_16K "Enable 16384-row NemoChonk prompt passes (default ON)" ON)
+
+if(NOT EXISTS "${HIPCC}")
+  message(FATAL_ERROR "hipcc not found at ${HIPCC}. Set -DHIPCC=<path> or -DROCM_PATH=<path>.")
+endif()
+if(NOT EXISTS "${HOST_CXX}")
+  message(FATAL_ERROR "clang++ not found at ${HOST_CXX}. Set -DHOST_CXX=<path>.")
+endif()
+find_program(PYTHON3 NAMES python python3 py)
+if(NOT PYTHON3)
+  message(FATAL_ERROR "python not found (needed to apply the xgrammar vendor patch).")
+endif()
+
+set(ENGINE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/engine")
+set(OUT "${CMAKE_CURRENT_BINARY_DIR}")
+set(LIB_OUT "${OUT}/lib")
+
+file(GLOB_RECURSE ENGINE_HEADERS CONFIGURE_DEPENDS
+     "${ENGINE_DIR}/*.h" "${ENGINE_DIR}/*.hpp" "${ENGINE_DIR}/*.inc")
+
+set(COMMON_DEFINES -D_CRT_NONSTDC_NO_DEPRECATE -D_CRT_SECURE_NO_WARNINGS)
+set(NEMO_DEFS "")
+if(NEMOCHONK_PREFILL_16K)
+  list(APPEND NEMO_DEFS -DNEMOCHONK_PREFILL_16K=1)
+endif()
+
+set(HIP_FLAGS
+    -std=c++20 ${COMMON_DEFINES} ${NEMO_DEFS}
+    -O${OPT_LEVEL}
+    --offload-arch=${TARGET_ARCH}
+    --rocm-path=${ROCM_PATH}
+    --rocm-device-lib-path=${ROCM_PATH}/lib/llvm/amdgcn/bitcode)
+set(HOST_FLAGS -std=c++20 ${COMMON_DEFINES} ${NEMO_DEFS} -O${OPT_LEVEL})
+
+# ---- xgrammar (host-only, C++17) ----
+set(XGR_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/xgrammar")
+set(XGR_INCLUDES -I "${XGR_DIR}/include" -isystem "${XGR_DIR}/3rdparty/picojson" -isystem "${XGR_DIR}/3rdparty/dlpack/include")
+set(XGR_DEFINES -DXGRAMMAR_ENABLE_CPPTRACE=0 -DXGRAMMAR_LOG_CUSTOMIZE=1)
+set(XGR_CXX_FLAGS -std=c++17 ${COMMON_DEFINES} ${XGR_DEFINES} -O${OPT_LEVEL})
+file(GLOB XGR_SOURCES CONFIGURE_DEPENDS
+     "${XGR_DIR}/cpp/*.cc" "${XGR_DIR}/cpp/support/*.cc" "${XGR_DIR}/cpp/converter_ext/*.cc")
+
+set(XGR_PATCH "${CMAKE_CURRENT_SOURCE_DIR}/third_party/patches/xgrammar/0001-bounded-string-control-characters.patch")
+set(XGR_PATCHED_SRC "${XGR_DIR}/cpp/json_schema_converter.cc")
+set(XGR_PATCHED_REL "third_party/xgrammar/cpp/json_schema_converter.cc")
+
+set(XGR_OBJS "")
+foreach(src ${XGR_SOURCES})
+  get_filename_component(base "${src}" NAME_WE)
+  set(obj "${OUT}/xgr_${base}.obj")
+  set(src_to_compile "${src}")
+  if("${src}" STREQUAL "${XGR_PATCHED_SRC}")
+    set(patched "${OUT}/xgr_patched_${base}.cc")
+    add_custom_command(
+      OUTPUT "${patched}"
+      COMMAND "${PYTHON3}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/vendor_patch.py"
+              "${src}" "${XGR_PATCH}" "${patched}" --path "${XGR_PATCHED_REL}"
+      DEPENDS "${src}" "${XGR_PATCH}"
+      VERBATIM)
+    set(src_to_compile "${patched}")
+  endif()
+  add_custom_command(
+    OUTPUT "${obj}"
+    COMMAND "${HOST_CXX}" -c ${XGR_CXX_FLAGS} -iquote "${XGR_DIR}/cpp" ${XGR_INCLUDES}
+            "${src_to_compile}" -o "${obj}"
+    DEPENDS "${src_to_compile}"
+    VERBATIM)
+  list(APPEND XGR_OBJS "${obj}")
+endforeach()
+
+# constraint_xgr.cc: the grammar backend (host-only, C++20).
+add_custom_command(
+  OUTPUT "${OUT}/constraint_xgr.obj"
+  COMMAND "${HOST_CXX}" -c -std=c++20 ${COMMON_DEFINES} ${XGR_DEFINES} -O${OPT_LEVEL}
+          -isystem "${XGR_DIR}/cpp" ${XGR_INCLUDES} -I "${ENGINE_DIR}"
+          "${ENGINE_DIR}/runtime/constraint_xgr.cc" -o "${OUT}/constraint_xgr.obj"
+  DEPENDS "${ENGINE_DIR}/runtime/constraint_xgr.cc" ${ENGINE_HEADERS}
+  VERBATIM)
+
+# constraint_helper_main.cc: the grammar helper entry (host-only, C++20).
+add_custom_command(
+  OUTPUT "${OUT}/helper_main.obj"
+  COMMAND "${HOST_CXX}" -c ${HOST_FLAGS} -I "${ENGINE_DIR}"
+          "${ENGINE_DIR}/runtime/constraint_helper_main.cc" -o "${OUT}/helper_main.obj"
+  DEPENDS "${ENGINE_DIR}/runtime/constraint_helper_main.cc" "${ENGINE_DIR}/runtime/constraint_helper.h"
+  VERBATIM)
+
+# win32_shim.cpp: host-only Win32 POSIX implementations.
+add_custom_command(
+  OUTPUT "${OUT}/shim.obj"
+  COMMAND "${HOST_CXX}" -c ${HOST_FLAGS} -I "${ENGINE_DIR}"
+          "${ENGINE_DIR}/compat/win32_shim.cpp" -o "${OUT}/shim.obj"
+  DEPENDS "${ENGINE_DIR}/compat/win32_shim.cpp" "${ENGINE_DIR}/compat/win/compat_win.h"
+  VERBATIM)
+
+# Shared host objects (crucible_host + crucible_c_api).
+add_custom_command(
+  OUTPUT "${OUT}/addon_pipeline.obj"
+  COMMAND "${HOST_CXX}" -c ${HOST_FLAGS} -DMODULAR_BUILD=1 -I "${ENGINE_DIR}" -I "${ENGINE_DIR}/compat/win"
+          "${ENGINE_DIR}/runtime/addon_pipeline.cc" -o "${OUT}/addon_pipeline.obj"
+  DEPENDS "${ENGINE_DIR}/runtime/addon_pipeline.cc" ${ENGINE_HEADERS}
+  VERBATIM)
+
+add_custom_command(
+  OUTPUT "${OUT}/version_tu.obj"
+  COMMAND "${HOST_CXX}" -c ${HOST_FLAGS} -DMODULAR_BUILD=1 -I "${ENGINE_DIR}" -I "${ENGINE_DIR}/compat/win"
+          "${ENGINE_DIR}/cli/version_tu.cc" -o "${OUT}/version_tu.obj"
+  DEPENDS "${ENGINE_DIR}/cli/version_tu.cc" "${ENGINE_DIR}/cli/version.h"
+  VERBATIM)
+
+add_custom_command(
+  OUTPUT "${OUT}/crucible_c_api.obj"
+  COMMAND "${HOST_CXX}" -c ${HOST_FLAGS} -I "${ENGINE_DIR}" -I "${ENGINE_DIR}/compat/win"
+          "${ENGINE_DIR}/ffi/crucible_c_api.cc" -o "${OUT}/crucible_c_api.obj"
+  DEPENDS "${ENGINE_DIR}/ffi/crucible_c_api.cc" ${ENGINE_HEADERS}
+  VERBATIM)
+
+# ---- NemoChonk plugin (lib/crucible_nemochonk.dll) ----
+add_custom_command(
+  OUTPUT "${OUT}/nemo_plugin_v1.obj"
+  COMMAND "${HOST_CXX}" -c ${HOST_FLAGS} -DCRUCIBLE_PLUGIN_FAMILY="nemochonk"
+          -I "${ENGINE_DIR}" -I "${ENGINE_DIR}/compat/win"
+          "${ENGINE_DIR}/ffi/plugin_v1.cc" -o "${OUT}/nemo_plugin_v1.obj"
+  DEPENDS "${ENGINE_DIR}/ffi/plugin_v1.cc" "${ENGINE_DIR}/ffi/crucible_plugin_v1.h" "${ENGINE_DIR}/ffi/crucible_c_api.h"
+  VERBATIM)
+
+add_custom_command(
+  OUTPUT "${OUT}/nemochonk_serve.obj"
+  COMMAND "${HOST_CXX}" -c ${HOST_FLAGS} -I "${ENGINE_DIR}" -I "${ENGINE_DIR}/compat/win"
+          "${ENGINE_DIR}/ffi/nemochonk_serve.cc" -o "${OUT}/nemochonk_serve.obj"
+  DEPENDS "${ENGINE_DIR}/ffi/nemochonk_serve.cc" ${ENGINE_HEADERS}
+  VERBATIM)
+
+add_custom_command(
+  OUTPUT "${OUT}/nemochonk_backend.obj"
+  COMMAND "${HIPCC}" -c -x hip ${HIP_FLAGS} -I "${ENGINE_DIR}" -I "${ENGINE_DIR}/compat/win"
+          "${ENGINE_DIR}/ffi/nemochonk_backend.cc" -o "${OUT}/nemochonk_backend.obj"
+  DEPENDS "${ENGINE_DIR}/ffi/nemochonk_backend.cc" ${ENGINE_HEADERS}
+  VERBATIM)
+
+add_custom_command(
+  OUTPUT "${OUT}/nemochonk_dflash2.obj"
+  COMMAND "${HIPCC}" -c ${HIP_FLAGS} -I "${ENGINE_DIR}" -I "${ENGINE_DIR}/compat/win"
+          "${ENGINE_DIR}/model/nemochonk/dflash2_kernels.hip" -o "${OUT}/nemochonk_dflash2.obj"
+  DEPENDS "${ENGINE_DIR}/model/nemochonk/dflash2_kernels.hip" ${ENGINE_HEADERS}
+  VERBATIM)
+
+# crucible_grammar_helper.exe: the compile worker.
+add_custom_command(
+  OUTPUT "${OUT}/crucible_grammar_helper.exe"
+  COMMAND "${HOST_CXX}" "${OUT}/helper_main.obj" "${OUT}/constraint_xgr.obj" ${XGR_OBJS}
+          -o "${OUT}/crucible_grammar_helper.exe" -lpsapi
+  DEPENDS "${OUT}/helper_main.obj" "${OUT}/constraint_xgr.obj" ${XGR_OBJS}
+  VERBATIM)
+
+# lib/crucible_nemochonk.dll: NemoChonk v0.59.0 dynamic plugin (exports crucible_plugin_v1).
+set(NEMO_DLL "${LIB_OUT}/crucible_nemochonk.dll")
+add_custom_command(
+  OUTPUT "${NEMO_DLL}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${LIB_OUT}"
+  COMMAND "${HIPCC}" -shared
+          --offload-arch=${TARGET_ARCH} --rocm-path=${ROCM_PATH}
+          --rocm-device-lib-path=${ROCM_PATH}/lib/llvm/amdgcn/bitcode
+          "${OUT}/nemo_plugin_v1.obj"
+          "${OUT}/nemochonk_serve.obj"
+          "${OUT}/crucible_c_api.obj"
+          "${OUT}/nemochonk_backend.obj"
+          "${OUT}/nemochonk_dflash2.obj"
+          "${OUT}/addon_pipeline.obj"
+          "${OUT}/version_tu.obj"
+          "${OUT}/shim.obj"
+          "${OUT}/constraint_xgr.obj"
+          ${XGR_OBJS}
+          -o "${NEMO_DLL}"
+          -L "${ROCM_PATH}/lib" -lamdhip64 -lws2_32 -lpsapi
+  DEPENDS "${OUT}/nemo_plugin_v1.obj" "${OUT}/nemochonk_serve.obj" "${OUT}/crucible_c_api.obj"
+          "${OUT}/nemochonk_backend.obj" "${OUT}/nemochonk_dflash2.obj"
+          "${OUT}/addon_pipeline.obj" "${OUT}/version_tu.obj" "${OUT}/shim.obj"
+          "${OUT}/constraint_xgr.obj" ${XGR_OBJS}
+  VERBATIM)
+
+add_custom_target(crucible_plugin_nemochonk DEPENDS "${NEMO_DLL}" "${OUT}/crucible_grammar_helper.exe")
+add_custom_target(crucible ALL DEPENDS "${NEMO_DLL}" "${OUT}/crucible_grammar_helper.exe")
+else()
 cmake_minimum_required(VERSION 3.22)
 project(crucible LANGUAGES CXX ASM)
 
@@ -1632,3 +1837,4 @@ add_custom_command(OUTPUT "${HY4FLASH_E2E_BIN}"
           "${HY4FLASH_E2E_OBJ}" ${CRUCIBLE_LINK_RPATH} -ldl -pthread -o "${HY4FLASH_E2E_BIN}"
   DEPENDS test_hy4flash_e2e_gpu_obj "${HY4FLASH_E2E_OBJ}" VERBATIM)
 add_custom_target(test_hy4flash_e2e_gpu DEPENDS "${HY4FLASH_E2E_BIN}" crucible_plugin_hy4flash)
+endif()

@@ -10,6 +10,7 @@
 #include <new>
 #include <optional>
 #ifdef __HIPCC__
+#include "../../compat/meminfo.h"
 #include "../../gfx1151/common.h"
 #include "kernels/gdp.h"
 #include "kernels/huffman_device.h"
@@ -273,7 +274,7 @@ class Weights {
     draft_overlay_sha256_ = draft.Sha256Hex();
 #ifdef __HIPCC__
     size_t available = 0, total = 0;
-    HIP_OK(hipMemGetInfo(&available,&total));
+    crucible::DeviceMemoryInfo(available, total);
     if (available < need) throw NemoCapacityError("insufficient GPU memory for this context");
     if (!trunk_opt.dir.empty()) trunk_.Load(trunk_opt.dir,root,schema);
     if (exact_) {
@@ -286,8 +287,13 @@ class Weights {
     }
 #else
     Require(!draft.Loaded(), "draft overlay requires a HIP build");
+#if defined(_WIN32)
+    unsigned long long avail_host = 0;
+    Require(crucible_host_memory(&avail_host, nullptr) && avail_host >= need, "insufficient host memory");
+#else
     const long pages = sysconf(_SC_AVPHYS_PAGES), page = sysconf(_SC_PAGESIZE);
     Require(pages > 0 && page > 0 && uint64_t(pages)*page >= need, "insufficient host memory");
+#endif
 #endif
     Reserve(schema,index);
     Stream(root,schema,index,[&](const std::string& key, uint64_t offset, const uint8_t* src, size_t size) {

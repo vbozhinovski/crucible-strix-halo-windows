@@ -18,6 +18,7 @@
 #include "../serve/serve_limits.h"
 #include "../gfx1151/runtime_memory_policy.h"
 #ifdef __HIPCC__
+#include "../compat/meminfo.h"
 #include "../runtime/batch_admission.h"
 #include "../model/nemochonk/weights.h"
 #endif
@@ -2396,7 +2397,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
         AdditionalReservation(context_, cfg.slots, cfg.slot_resume && network_.NeedsRebase(), 0) +
         (network_.HasDFlash() ? NemoDFlashExtraSlotBytes(network_.DFlashKvBytesPerSlot(), cfg.slots) : 0ULL);
     size_t available=0, total=0;
-    HIP_OK(hipMemGetInfo(&available,&total));
+    crucible::DeviceMemoryInfo(available, total);
     const uint64_t host_avail = AvailableHostMemoryForStart().value_or(0);
     if (!FitsSession(need,cfg.cache_mib,host_avail,available,reserve_mib_))
       throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs more free memory for these slots and cache");

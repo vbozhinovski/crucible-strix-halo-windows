@@ -6,7 +6,9 @@ use super::ip::{ip_address, Ip};
 use crate::conn::Headers;
 use crate::error::ApiError;
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::ffi::CString;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 
 pub const MAX_FILE_BYTES: usize = 1024;
@@ -36,12 +38,41 @@ fn key_ok(text: &str) -> bool {
 }
 
 /// read_key: the key text of a key file, or the KeyFileError text.
+#[cfg(unix)]
 pub fn read_key(path: &std::path::Path, uid: u32) -> Result<String, String> {
     read_key_at(libc::AT_FDCWD, path.as_os_str(), path, uid)
 }
 
+#[cfg(windows)]
+pub fn read_key(path: &std::path::Path, _uid: u32) -> Result<String, String> {
+    let shown = path.to_string_lossy().to_string();
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Cannot open the API key file {shown}: {e}."))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("The API key file {shown} is a symbolic link. Use the file itself."));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!("The API key file {shown} is not a regular file."));
+    }
+    if meta.len() as usize > MAX_FILE_BYTES {
+        return Err(format!("The API key file {shown} is larger than {MAX_FILE_BYTES} bytes. {KEY_RULE}"));
+    }
+    let raw = std::fs::read(path).map_err(|e| format!("Cannot read the API key file {shown}: {e}."))?;
+    let text = if raw.is_ascii() {
+        let s = String::from_utf8(raw.clone()).unwrap_or_default();
+        s.trim_matches(|c: char| c.is_ascii_whitespace() || ('\x1c'..='\x1f').contains(&c) || c == '\x0b').to_string()
+    } else {
+        String::new()
+    };
+    if raw.len() > MAX_FILE_BYTES || !key_ok(&text) {
+        return Err(format!("The API key file {shown} does not hold a valid key. {KEY_RULE}"));
+    }
+    Ok(text)
+}
+
 /// read_key of the file NAME in the open folder DIR. SHOWN is its path in the messages. With an open folder, a change of
 /// a parent folder cannot lead to another file.
+#[cfg(unix)]
 pub fn read_key_at(
     dir: std::os::fd::RawFd,
     name: &std::ffi::OsStr,

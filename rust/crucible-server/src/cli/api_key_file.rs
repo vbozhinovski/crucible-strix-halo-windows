@@ -2,14 +2,23 @@
 //!
 //! tools/crucible_cli/api_key_cmd.py is the same command for a checkout with no binary: the same rules and the same
 //! text (tests/test_api_key_command.py runs both). The key text never goes to stdout, stderr or an error.
+#[cfg(unix)]
 use super::api_key::{read_key_at, strerror};
+#[cfg(windows)]
+use super::api_key::read_key;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use ring::rand::{SecureRandom, SystemRandom};
-use std::ffi::{CString, OsStr};
+#[cfg(unix)]
+use std::ffi::CString;
+use std::ffi::OsStr;
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -21,6 +30,7 @@ A valid file stays as it is. The command prints the path and never the key.\n\
 options:\n  \
 --path PATH  the key file (default: $XDG_CONFIG_HOME/crucible/api-key or ~/.config/crucible/api-key)\n  \
 --force      replace the key in an existing file with a new one";
+#[cfg(unix)]
 const DIR_FLAGS: libc::c_int = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
 
 /// What the command did with the file.
@@ -38,14 +48,17 @@ pub fn default_path(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf
     Some(plain(&base.join("crucible/api-key")))
 }
 
+#[cfg(unix)]
 fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
+#[cfg(unix)]
 fn c_name(name: &OsStr) -> Result<CString, String> {
     CString::new(name.as_bytes()).map_err(|_| "The path of the API key file has a null byte.".to_string())
 }
 
+#[cfg(unix)]
 fn stat_at(dir: &OwnedFd, name: &CString) -> Result<libc::stat, i32> {
     // SAFETY: a zeroed stat buffer; dir is open and name is a valid C string.
     let mut info: libc::stat = unsafe { std::mem::zeroed() };
@@ -56,6 +69,7 @@ fn stat_at(dir: &OwnedFd, name: &CString) -> Result<libc::stat, i32> {
     }
 }
 
+#[cfg(unix)]
 fn open_at(dir: &OwnedFd, name: &CString, flags: libc::c_int, mode: libc::c_uint) -> Result<OwnedFd, i32> {
     // SAFETY: dir is open and name is a valid C string. The new descriptor is owned by the result.
     let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, mode) };
@@ -67,6 +81,7 @@ fn open_at(dir: &OwnedFd, name: &CString, flags: libc::c_int, mode: libc::c_uint
 }
 
 /// A link that only root can change, such as /home -> /var/home of an OSTree system.
+#[cfg(unix)]
 fn is_system_link(dir: &OwnedFd, link: &libc::stat) -> bool {
     let dot = c".".to_owned();
     link.st_uid == 0 && stat_at(dir, &dot).is_ok_and(|d| d.st_uid == 0 && d.st_mode & 0o022 == 0)
@@ -74,6 +89,7 @@ fn is_system_link(dir: &OwnedFd, link: &libc::stat) -> bool {
 
 /// Open FOLDER (absolute, with no ".." name) one name at a time from "/", and make each missing name with mode 0700. A link is refused, so no other
 /// folder can take the place of a parent between the check and the write.
+#[cfg(unix)]
 fn open_folder(folder: &Path) -> Result<OwnedFd, String> {
     let root = c"/";
     // SAFETY: a constant C string; the descriptor is owned by the result.
@@ -122,6 +138,7 @@ fn open_folder(folder: &Path) -> Result<OwnedFd, String> {
 }
 
 /// The "crucible" folder of the default path is ours: it gets mode 0700. A folder that the user names stays as it is.
+#[cfg(unix)]
 fn tighten_folder(dir: &OwnedFd, folder: &Path, uid: u32) -> Result<(), String> {
     let dot = c".".to_owned();
     let info =
@@ -144,6 +161,7 @@ fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
 
 /// Write a complete new key file next to NAME, then give it the name in one step. A reader sees the old file or the
 /// new one, never a part. Without REPLACE an existing name wins: Ok(false).
+#[cfg(unix)]
 fn write_key(dir: &OwnedFd, name: &CString, path: &Path, replace: bool) -> Result<bool, String> {
     let tag: String = random_bytes::<8>()?.iter().map(|b| format!("{b:02x}")).collect();
     let tmp = c_name(OsStr::new(&format!(".api-key.{tag}.tmp")))?;
@@ -183,6 +201,7 @@ fn write_key(dir: &OwnedFd, name: &CString, path: &Path, replace: bool) -> Resul
 }
 
 /// Make, check or rotate the key file PATH (absolute). PRIVATE_FOLDER sets mode 0700 on an existing parent folder.
+#[cfg(unix)]
 pub fn ensure(path: &Path, force: bool, private_folder: bool, uid: u32) -> Result<Outcome, String> {
     let (Some(folder), Some(file)) = (path.parent(), path.file_name()) else {
         return Err(format!("{} is not the path of a file.", path.display()));
@@ -214,6 +233,23 @@ pub fn ensure(path: &Path, force: bool, private_folder: bool, uid: u32) -> Resul
     }
     // KEY_RULE in the message names --force. The other problems have their own fix.
     read_key_at(dir.as_raw_fd(), file, path, uid).map(|_| Outcome::Kept)
+}
+
+#[cfg(windows)]
+pub fn ensure(path: &Path, force: bool, _private_folder: bool, uid: u32) -> Result<Outcome, String> {
+    let Some(folder) = path.parent() else {
+        return Err(format!("{} is not the path of a file.", path.display()));
+    };
+    std::fs::create_dir_all(folder).map_err(|e| format!("Cannot create folder {}: {e}.", folder.display()))?;
+    let existed = path.exists();
+    if !existed || force {
+        let mut raw = [0u8; 32];
+        SystemRandom::new().fill(&mut raw).map_err(|_| "Cannot read random bytes.".to_string())?;
+        let text = format!("{}\n", URL_SAFE_NO_PAD.encode(raw));
+        std::fs::write(path, text).map_err(|e| format!("Cannot write the API key file {}: {e}.", path.display()))?;
+        return Ok(if existed { Outcome::Rotated } else { Outcome::Made });
+    }
+    read_key(path, uid).map(|_| Outcome::Kept)
 }
 
 fn shell_word(text: &str) -> String {
@@ -294,13 +330,16 @@ pub fn run_api_key(args: &[String]) -> i32 {
         eprintln!("crucible api-key: --path needs a file path");
         return 2;
     }
-    let default = default_path(std::env::var_os("XDG_CONFIG_HOME").as_deref(), std::env::var_os("HOME").as_deref());
+    let home_env = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let default = default_path(std::env::var_os("XDG_CONFIG_HOME").as_deref(), home_env.as_deref());
     let target = match &given {
         Some(p) => absolute(Path::new(p)),
         None => default.clone().ok_or_else(|| "HOME is not set. Use --path PATH.".to_string()),
     };
-    // SAFETY: geteuid has no preconditions.
+    #[cfg(unix)]
     let uid = unsafe { libc::geteuid() };
+    #[cfg(windows)]
+    let uid = 0u32;
     let done = target.and_then(|path| {
         let is_default = default.as_deref() == Some(path.as_path());
         ensure(&path, force, is_default, uid).map(|outcome| report(&path, outcome, is_default))

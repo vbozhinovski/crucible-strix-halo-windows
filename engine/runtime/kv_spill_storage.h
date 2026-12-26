@@ -8,15 +8,19 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#ifndef _WIN32
 #include <linux/btrfs.h>
+#endif
 #include <optional>
 #include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
+#ifndef _WIN32
 #include <sys/ioctl.h>
-#include <sys/stat.h>
 #include <sys/sysmacros.h>
+#endif
+#include <sys/stat.h>
 
 namespace crucible::spill_storage {
 namespace fs = std::filesystem;
@@ -101,10 +105,15 @@ inline std::string ControllerAt(const fs::path& device) {
 
 // A container can expose the mount source while hiding other members in sysfs.
 inline uint64_t BtrfsDeviceCount(const fs::path& dir) {
+#ifdef _WIN32
+  (void)dir;
+  return 0;
+#else
   StateFd fd(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
   btrfs_ioctl_fs_info_args info{};
   if (!fd.Valid() || ::ioctl(fd.Get(), BTRFS_IOC_FS_INFO, &info) != 0) return 0;
   return info.num_devices;
+#endif
 }
 
 class Resolver {
@@ -122,6 +131,11 @@ class Resolver {
   static constexpr unsigned kMaxDepth = 16;
 
   bool MountAt(fs::path dir, unsigned depth) {
+#ifdef _WIN32
+    (void)dir;
+    (void)depth;
+    return false;
+#else
     if (depth > kMaxDepth || dir.empty()) return false;
     std::error_code ec;
     dir = fs::absolute(dir, ec);
@@ -160,6 +174,7 @@ class Resolver {
       return expected > 1 && Btrfs(block, expected);
     }
     return Walk(block, 0);
+#endif
   }
 
   fs::path SourceBlock(const fs::path& source) const {

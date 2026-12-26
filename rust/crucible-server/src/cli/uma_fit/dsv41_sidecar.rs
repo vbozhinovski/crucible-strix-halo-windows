@@ -5,7 +5,9 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -81,9 +83,12 @@ fn dsv41_file_sha256(path: &Path) -> String {
             Ok(n) => {
                 hash.update(&buf[..n]);
                 // Do not leave large source shards in the page cache while hashing for integrity.
+                #[cfg(unix)]
                 let _ = unsafe {
                     libc::posix_fadvise(file.as_raw_fd(), off, n as i64, libc::POSIX_FADV_DONTNEED)
                 };
+                #[cfg(not(unix))]
+                let _ = off;
                 off += n as i64;
             }
             Err(_) => return "-".into(),
@@ -171,10 +176,11 @@ const DSV41_MAX_MANIFEST_BYTES: u64 = 64 << 20;
 const DSV41_MAX_EXPERT_RECORDS: u64 = 1 << 20;
 
 fn open_dsv41_sidecar_regular(path: &Path) -> std::io::Result<(fs::File, fs::Metadata)> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts.open(path)?;
     let meta = file.metadata()?;
     Ok((file, meta))
 }

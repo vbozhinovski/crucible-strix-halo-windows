@@ -9,10 +9,13 @@
 use super::VisionImage;
 use crate::error::ApiError;
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -123,7 +126,14 @@ pub struct PixelStore {
 }
 
 fn is_no_space(e: &io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(libc::ENOSPC) | Some(libc::EDQUOT))
+    #[cfg(unix)]
+    {
+        matches!(e.raw_os_error(), Some(libc::ENOSPC) | Some(libc::EDQUOT))
+    }
+    #[cfg(windows)]
+    {
+        matches!(e.raw_os_error(), Some(libc::ENOSPC) | Some(112))
+    }
 }
 
 /// errno.errorcode for the codes a write can give.
@@ -149,59 +159,70 @@ fn errno_name(code: i32) -> &'static str {
         libc::EMLINK => "EMLINK",
         libc::ENAMETOOLONG => "ENAMETOOLONG",
         libc::ELOOP => "ELOOP",
+        #[cfg(unix)]
         libc::EDQUOT => "EDQUOT",
         _ => "OSError",
     }
 }
 
-/// statvfs(path): f_bavail * f_frsize.
+/// statvfs(path): f_bavail * f_frsize (or GetDiskFreeSpaceExW on Windows).
 pub fn statvfs_free(path: &Path) -> Option<u64> {
-    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: c_path is a valid NUL-terminated string and stats points to writable memory of the right type;
-    // statvfs fills it when it returns 0, and it is read only then.
-    let result = unsafe { libc::statvfs(c_path.as_ptr(), stats.as_mut_ptr()) };
-    if result != 0 {
-        return None;
+    #[cfg(unix)]
+    {
+        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: c_path is a valid NUL-terminated string and stats points to writable memory of the right type;
+        // statvfs fills it when it returns 0, and it is read only then.
+        let result = unsafe { libc::statvfs(c_path.as_ptr(), stats.as_mut_ptr()) };
+        if result != 0 {
+            return None;
+        }
+        // SAFETY: statvfs returned 0, so it initialized stats.
+        let stats = unsafe { stats.assume_init() };
+        Some(stats.f_bavail.saturating_mul(stats.f_frsize))
     }
-    // SAFETY: statvfs returned 0, so it initialized stats.
-    let stats = unsafe { stats.assume_init() };
-    Some(stats.f_bavail.saturating_mul(stats.f_frsize))
+    #[cfg(windows)]
+    {
+        crate::cli::hf_hub::available_disk_bytes(path).ok()
+    }
 }
 
 /// secrets.token_hex(16): 32 hex digits from the kernel's random source.
 fn token_hex() -> io::Result<String> {
-    let mut bytes = [0u8; 16];
-    let mut filled = 0;
-    while filled < bytes.len() {
-        // SAFETY: the pointer and length name the unfilled tail of bytes.
-        let n = unsafe { libc::getrandom(bytes[filled..].as_mut_ptr().cast(), bytes.len() - filled, 0) };
-        if n < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
-        filled += n as usize;
-    }
+    let bytes = crate::pyval::random_bytes::<16>();
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// tempfile.mkdtemp(prefix, dir): a new mode-0700 directory with a random suffix.
 fn mkdtemp(root: &Path, prefix: &str) -> io::Result<PathBuf> {
-    let template = root.join(format!("{prefix}XXXXXX"));
-    let mut bytes = CString::new(template.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?
-        .into_bytes_with_nul();
-    // SAFETY: bytes is a writable NUL-terminated template that ends in X characters; mkdtemp rewrites them in place.
-    let result = unsafe { libc::mkdtemp(bytes.as_mut_ptr().cast()) };
-    if result.is_null() {
-        return Err(io::Error::last_os_error());
+    #[cfg(unix)]
+    {
+        let template = root.join(format!("{prefix}XXXXXX"));
+        let mut bytes = CString::new(template.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?
+            .into_bytes_with_nul();
+        // SAFETY: bytes is a writable NUL-terminated template that ends in X characters; mkdtemp rewrites them in place.
+        let result = unsafe { libc::mkdtemp(bytes.as_mut_ptr().cast()) };
+        if result.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        bytes.pop();
+        let name: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(bytes);
+        Ok(PathBuf::from(name))
     }
-    bytes.pop();
-    let name: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(bytes);
-    Ok(PathBuf::from(name))
+    #[cfg(windows)]
+    {
+        for _ in 0..32 {
+            let suffix = &token_hex()?[..12];
+            let cand = root.join(format!("{prefix}{suffix}"));
+            match fs::create_dir(&cand) {
+                Ok(()) => return Ok(cand),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, "could not create temporary pixel directory"))
+    }
 }
 
 impl PixelStore {
@@ -242,6 +263,7 @@ impl PixelStore {
         }
         remove_stale(root);
         let directory = mkdtemp(root, &format!("{PREFIX}{}-", std::process::id()))?;
+        #[cfg(unix)]
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
         state.directories.insert(root.to_path_buf(), directory.clone());
         Ok(directory)
@@ -318,12 +340,11 @@ impl PixelStore {
         let result = (|| -> io::Result<()> {
             for image in images {
                 let path = directory.join(token_hex()?);
-                let mut file = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                    .open(&path)?;
+                let mut opts = fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+                let mut file = opts.open(&path)?;
                 paths.push(path);
                 file.write_all(&image.rgb)?;
             }
@@ -357,6 +378,12 @@ impl PixelStore {
 
 /// Remove pixel directories of this user whose server process no longer exists.
 pub fn remove_stale(root: &Path) {
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+    }
+    #[cfg(unix)]
+    {
     let Ok(entries) = fs::read_dir(root) else { return };
     // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
@@ -379,6 +406,7 @@ pub fn remove_stale(root: &Path) {
             // shutil.rmtree(ignore_errors=True)
             let _ = fs::remove_dir_all(entry.path());
         }
+    }
     }
 }
 

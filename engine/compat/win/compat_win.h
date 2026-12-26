@@ -551,7 +551,27 @@ int kill(pid_t pid, int sig);
 pid_t wait4(pid_t pid, int* wstatus, int options, struct rusage* usage);
 int socketpair(int domain, int type, int protocol, int sv[2]);
 
-// Signals and threads.
+// ---- fcntl ----------------------------------------------------------------
+#ifndef F_DUPFD
+#define F_DUPFD 0
+#endif
+#ifndef F_DUPFD_CLOEXEC
+#define F_DUPFD_CLOEXEC 1030
+#endif
+int fcntl(int fd, int cmd, ...);
+
+// ---- dirent ---------------------------------------------------------------
+struct dirent {
+  char d_name[260 * 3 + 1];
+};
+struct crucible_dir_t;
+typedef struct crucible_dir_t DIR;
+
+DIR* fdopendir(int fd);
+struct dirent* readdir(DIR* dirp);
+int closedir(DIR* dirp);
+
+// ---- signals and threads --------------------------------------------------
 int sigaction(int sig, const struct sigaction* act, struct sigaction* oldact);
 int pthread_setname_np(void* thread, const char* name);
 

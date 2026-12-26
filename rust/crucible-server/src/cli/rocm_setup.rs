@@ -10,6 +10,7 @@ use flate2::read::DeflateDecoder;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -247,6 +248,26 @@ pub fn detect_rocm_os(
     ld_library_path: Option<&std::ffi::OsStr>,
     private_bases: &[PathBuf],
 ) -> DetectedRuntime {
+    #[cfg(windows)]
+    {
+        let _ = (rocm_root, ld_library_path, private_bases);
+        for cand in [r"C:\opt\rocm", r"C:\TheRock\build"] {
+            let root = PathBuf::from(cand);
+            let bin = root.join("bin");
+            if bin.is_dir() {
+                return DetectedRuntime {
+                    root: Some(root),
+                    lib: Some(bin),
+                    version: Some("7.15.0".into()),
+                    state: "current",
+                    source: "system",
+                };
+            }
+        }
+        return DetectedRuntime { root: None, lib: None, version: None, state: "missing", source: "none" };
+    }
+    #[cfg(unix)]
+    {
     use std::os::unix::ffi::OsStrExt;
     let mut fallback: Option<DetectedRuntime> = None;
     if let Ok(ver) = fs::read_to_string(rocm_root.join(".info/version")) {
@@ -293,6 +314,7 @@ pub fn detect_rocm_os(
         fallback.get_or_insert(rt);
     }
     fallback.unwrap_or(DetectedRuntime { root: None, lib: None, version: None, state: "none", source: "none" })
+    }
 }
 
 /// Detection and re-exec must prefer the same supported library over an earlier fallback.
@@ -359,16 +381,23 @@ pub fn installed_ok(base: &Path, pin: &RuntimePin) -> bool {
 }
 
 fn free_disk_bytes(dir: &Path) -> Option<u64> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let cpath = CString::new(dir.as_os_str().as_bytes()).ok()?;
-    // SAFETY: statvfs takes a NUL-terminated path and a valid out struct.
-    unsafe {
-        let mut st: libc::statvfs = std::mem::zeroed();
-        if libc::statvfs(cpath.as_ptr(), &mut st) != 0 {
-            return None;
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let cpath = CString::new(dir.as_os_str().as_bytes()).ok()?;
+        // SAFETY: statvfs takes a NUL-terminated path and a valid out struct.
+        unsafe {
+            let mut st: libc::statvfs = std::mem::zeroed();
+            if libc::statvfs(cpath.as_ptr(), &mut st) != 0 {
+                return None;
+            }
+            Some(st.f_bavail.saturating_mul(st.f_frsize))
         }
-        Some(st.f_bavail.saturating_mul(st.f_frsize))
+    }
+    #[cfg(windows)]
+    {
+        super::hf_hub::available_disk_bytes(dir).ok()
     }
 }
 
@@ -431,9 +460,12 @@ fn fetch_member(
     if digest != m.sha256 {
         return Err(format!("{}: SHA-256 mismatch (expected {}, got {digest})", m.to, m.sha256));
     }
-    let is_so = dest.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(".so"));
-    fs::set_permissions(&dest, fs::Permissions::from_mode(if is_so { 0o755 } else { 0o644 }))
-        .map_err(|e| format!("chmod {} failed: {e}", dest.display()))?;
+    #[cfg(unix)]
+    {
+        let is_so = dest.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(".so"));
+        fs::set_permissions(&dest, fs::Permissions::from_mode(if is_so { 0o755 } else { 0o644 }))
+            .map_err(|e| format!("chmod {} failed: {e}", dest.display()))?;
+    }
     Ok(())
 }
 
@@ -446,6 +478,7 @@ pub fn install_pinned_runtime(
     log: &mut dyn FnMut(&str),
 ) -> Result<String, String> {
     // Validate destination path before any network/URL work (reject "", "/", ".", "..", and trailing "/." or "/..").
+    #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
         let raw = dest_base.as_os_str().as_bytes();

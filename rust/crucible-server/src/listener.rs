@@ -394,19 +394,41 @@ impl Server {
     /// socketserver.serve_forever does. No wake-up connection: it would leave a TIME_WAIT socket on the port, and a
     /// process that binds the port right after the stop would fail (test_engine_exit binds it).
     pub fn serve(self: &Arc<Self>, listener: TcpListener) {
-        use std::os::fd::AsRawFd;
-        const POLL_MS: i32 = 50;
-        let fd = listener.as_raw_fd();
-        while !self.stop.load(Ordering::SeqCst) {
-            self.alive_at.store(monotonic().to_bits(), Ordering::SeqCst);
-            let mut item = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-            // SAFETY: one valid pollfd for a socket that this function owns for the whole call.
-            let ready = unsafe { libc::poll(&mut item, 1, POLL_MS) };
-            if ready <= 0 || self.stop.load(Ordering::SeqCst) {
-                continue;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            const POLL_MS: i32 = 50;
+            let fd = listener.as_raw_fd();
+            while !self.stop.load(Ordering::SeqCst) {
+                self.alive_at.store(monotonic().to_bits(), Ordering::SeqCst);
+                let mut item = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                // SAFETY: one valid pollfd for a socket that this function owns for the whole call.
+                let ready = unsafe { libc::poll(&mut item, 1, POLL_MS) };
+                if ready <= 0 || self.stop.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let Ok((stream, _)) = listener.accept() else { continue };
+                self.dispatch_accepted(stream);
             }
-            let Ok((stream, _)) = listener.accept() else { continue };
-            self.dispatch_accepted(stream);
+        }
+        #[cfg(windows)]
+        {
+            let _ = listener.set_nonblocking(true);
+            while !self.stop.load(Ordering::SeqCst) {
+                self.alive_at.store(monotonic().to_bits(), Ordering::SeqCst);
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        self.dispatch_accepted(stream);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Err(_) => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+            }
         }
     }
 

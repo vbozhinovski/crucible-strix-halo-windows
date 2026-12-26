@@ -8,8 +8,18 @@ use std::path::Path;
 
 fn main() {
     println!("cargo:rerun-if-changed=src/vision/pil/shim.c");
+    println!("cargo:rerun-if-changed=src/vision/pil/shim_win.c");
     println!("cargo:rerun-if-env-changed=CRUCIBLE_STATIC_CODECS");
     println!("cargo:rerun-if-env-changed=CRUCIBLE_STATIC_CODECS_DIR");
+    if std::env::var("CARGO_CFG_WINDOWS").is_ok() {
+        cc::Build::new()
+            .file("src/vision/pil/shim_win.c")
+            .warnings(true)
+            .compile("crucible_pil_shim");
+        println!("cargo:rustc-link-lib=dylib=windowscodecs");
+        println!("cargo:rustc-link-lib=dylib=ole32");
+        return;
+    }
     cc::Build::new().file("src/vision/pil/shim.c").warnings(true).extra_warnings(true).compile("crucible_pil_shim");
     if std::env::var("CRUCIBLE_STATIC_CODECS").as_deref() == Ok("1") {
         let custom_dir = std::env::var("CRUCIBLE_STATIC_CODECS_DIR").ok().filter(|d| !d.is_empty());

@@ -56,10 +56,14 @@ inline std::optional<uint64_t> AvailableHostMemory() {
 
 // The same for a start fit: with the credit of the GPU page pool, capped by DRM GTT+VRAM headroom when readable.
 inline std::optional<uint64_t> AvailableHostMemoryForStart() {
+#if defined(_WIN32)
+  return AvailableHostMemory();
+#else
   std::ifstream file("/proc/meminfo");
   std::ostringstream text;
   text << file.rdbuf();
   return StartHostMemoryFromMeminfoCapped(text.str(), ProbeDrmRoomBytes());
+#endif
 }
 
 // The reserve that start-time admission keeps free ("Memory before start"). The OS holds 8 GiB;

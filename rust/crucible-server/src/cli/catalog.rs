@@ -7,6 +7,7 @@ use crucible_chat::pyjson::{self, DumpOptions};
 use crucible_chat::{Dict, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -593,7 +594,13 @@ fn snapshot_disk_bytes(dir: &Path) -> u64 {
             }
             // Follow symlink for regular blob files (standard HF snapshot layout); never recurse into symlinked dirs.
             let Ok(meta) = fs::metadata(&path) else { continue };
+            #[cfg(unix)]
             if meta.is_file() && seen_inodes.insert((meta.dev(), meta.ino())) {
+                total = total.saturating_add(meta.len());
+            }
+            #[cfg(windows)]
+            if meta.is_file() {
+                let _ = &mut seen_inodes;
                 total = total.saturating_add(meta.len());
             }
         }

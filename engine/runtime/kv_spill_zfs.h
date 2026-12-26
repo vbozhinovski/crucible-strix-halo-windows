@@ -13,7 +13,9 @@
 #include <spawn.h>
 #include <sstream>
 #include <string>
+#ifndef _WIN32
 #include <sys/syscall.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -46,6 +48,12 @@ inline std::vector<std::string> ParseZpool(const std::string& output) {
 }
 
 inline pid_t SpawnZpool(std::string& program, std::string& pool, int output) {
+#ifdef _WIN32
+  (void)program;
+  (void)pool;
+  (void)output;
+  return -1;
+#else
   posix_spawn_file_actions_t actions;
   if (posix_spawn_file_actions_init(&actions) != 0) return -1;
   char list[] = "list", flags[] = "-HLPv", opt[] = "-o", name[] = "name";
@@ -59,10 +67,17 @@ inline pid_t SpawnZpool(std::string& program, std::string& pool, int output) {
                   !posix_spawn(&pid, program.c_str(), &actions, nullptr, argv, env);
   posix_spawn_file_actions_destroy(&actions);
   return ok ? pid : -1;
+#endif
 }
 
 inline std::vector<std::string> RunZpool(std::string pool, std::string program,
                                          std::chrono::milliseconds timeout = std::chrono::seconds(2)) {
+#ifdef _WIN32
+  (void)pool;
+  (void)program;
+  (void)timeout;
+  return {};
+#else
   if (pool.empty() || pool.starts_with('-')) return {};
   constexpr size_t kMaxOutput = 1U << 20;
   std::string output;
@@ -109,6 +124,7 @@ inline std::vector<std::string> RunZpool(std::string pool, std::string program,
   }
   if (!complete || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return {};
   return ParseZpool(output);
+#endif
 }
 
 inline std::vector<std::string> ListZpool(const std::string& pool) {

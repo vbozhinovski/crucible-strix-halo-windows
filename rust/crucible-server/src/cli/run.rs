@@ -241,21 +241,31 @@ impl<S: Startup> Main<'_, S> {
     }
 }
 
-/// The home folder of a user (pwd.getpwnam or getpwuid).
+/// The home folder of a user (pwd.getpwnam or getpwuid on Unix; USERPROFILE/HOME on Windows).
 pub(super) fn home_of(user: Option<&str>) -> Option<String> {
-    // SAFETY: getpwnam/getpwuid return a pointer into static storage or null; it is read at once.
-    unsafe {
-        let entry = match user {
-            Some(u) => {
-                let c = std::ffi::CString::new(u).ok()?;
-                libc::getpwnam(c.as_ptr())
+    #[cfg(unix)]
+    {
+        // SAFETY: getpwnam/getpwuid return a pointer into static storage or null; it is read at once.
+        unsafe {
+            let entry = match user {
+                Some(u) => {
+                    let c = std::ffi::CString::new(u).ok()?;
+                    libc::getpwnam(c.as_ptr())
+                }
+                None => libc::getpwuid(libc::getuid()),
+            };
+            if entry.is_null() || (*entry).pw_dir.is_null() {
+                return None;
             }
-            None => libc::getpwuid(libc::getuid()),
-        };
-        if entry.is_null() || (*entry).pw_dir.is_null() {
+            Some(std::ffi::CStr::from_ptr((*entry).pw_dir).to_string_lossy().into_owned())
+        }
+    }
+    #[cfg(windows)]
+    {
+        if user.is_some() {
             return None;
         }
-        Some(std::ffi::CStr::from_ptr((*entry).pw_dir).to_string_lossy().into_owned())
+        std::env::var("USERPROFILE").ok().or_else(|| std::env::var("HOME").ok())
     }
 }
 

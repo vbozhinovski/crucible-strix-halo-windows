@@ -23,7 +23,7 @@ inline std::string Shard(int i) {
 }
 class File {
  public:
-  explicit File(const std::string& path) : fd_(open(path.c_str(), O_RDONLY|O_CLOEXEC|O_NONBLOCK)) {
+  explicit File(const std::string& path) : fd_(::openat(AT_FDCWD, path.c_str(), O_RDONLY|O_CLOEXEC|O_NONBLOCK)) {
     Require(fd_ >= 0, "cannot open checkpoint file");
     struct stat s{};
     if (fstat(fd_, &s) || !S_ISREG(s.st_mode) || s.st_size <= 0) {

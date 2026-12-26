@@ -462,11 +462,127 @@ fn gpu_room(sysfs_root: &Path) -> Option<u64> {
     }).max().map(|(_, free)| free)
 }
 
+#[cfg(windows)]
+fn windows_hip_mem_info() -> Option<(u64, u64)> {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    type HipMemGetInfoFn = unsafe extern "C" fn(*mut usize, *mut usize) -> i32;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+    }
+    static HIP_FN: OnceLock<Option<HipMemGetInfoFn>> = OnceLock::new();
+    let func = *HIP_FN.get_or_init(|| {
+        let candidates = [
+            "amdhip64_7.dll",
+            "amdhip64.dll",
+            r"C:\opt\rocm\bin\amdhip64_7.dll",
+            r"C:\TheRock\build\bin\amdhip64_7.dll",
+        ];
+        for name in candidates {
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut h = unsafe { GetModuleHandleW(wide.as_ptr()) };
+            if h.is_null() {
+                h = unsafe { LoadLibraryW(wide.as_ptr()) };
+            }
+            if !h.is_null() {
+                let p = unsafe { GetProcAddress(h, b"hipMemGetInfo\0".as_ptr()) };
+                if !p.is_null() {
+                    // SAFETY: symbol matches HIP C ABI `hipError_t hipMemGetInfo(size_t*, size_t*)`.
+                    return Some(unsafe { std::mem::transmute::<*const c_void, HipMemGetInfoFn>(p) });
+                }
+            }
+        }
+        None
+    });
+    let func = func?;
+    let mut free: usize = 0;
+    let mut total: usize = 0;
+    let rc = unsafe { func(&mut free, &mut total) };
+    if rc == 0 && total > 0 {
+        Some((free as u64, total as u64))
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+pub fn windows_meminfo_text() -> Option<String> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut ms = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: valid sized MEMORYSTATUSEX struct.
+    let host_ok = unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 && ms.ull_total_phys > 0;
+    let mut total = if host_ok { ms.ull_total_phys } else { 0 };
+    let mut avail = if host_ok { ms.ull_avail_phys } else { 0 };
+
+    // On Strix Halo Windows systems with a large dedicated VRAM carveout (e.g. 96 GiB VRAM
+    // + 32 GiB host RAM), GlobalMemoryStatusEx only reports the remaining host RAM, while
+    // hipMemGetInfo exposes the real GPU-addressable UMA pool (~107.9 GiB).
+    if let Some((hip_free, hip_total)) = windows_hip_mem_info() {
+        if hip_total > total && hip_free > 0 {
+            total = hip_total;
+            avail = hip_free;
+        } else {
+            total = total.max(hip_total);
+            avail = avail.max(hip_free);
+        }
+    }
+
+    if total > 0 {
+        Some(format!(
+            "MemTotal: {} kB\nMemAvailable: {} kB\n",
+            total / 1024,
+            avail / 1024
+        ))
+    } else {
+        None
+    }
+}
+
 /// Probe host memory from `<proc_root>/meminfo` and `<sysfs_root>/class/kfd/kfd/topology/nodes`.
 pub fn probe_host(proc_root: &Path, sysfs_root: &Path) -> HostMemory {
-    let (mem_total_kb, mem_available_kb) =
-        fs::read_to_string(proc_root.join("meminfo")).map(|t| parse_meminfo(&t)).unwrap_or((None, None));
-    let kfd_gfx = rocm_setup::kfd_gfx_targets(sysfs_root);
+    let meminfo_text = fs::read_to_string(proc_root.join("meminfo")).ok().or_else(|| {
+        #[cfg(windows)]
+        {
+            if proc_root == Path::new("/proc") {
+                return windows_meminfo_text();
+            }
+        }
+        None
+    });
+    let (mem_total_kb, mem_available_kb) = meminfo_text.as_deref().map(parse_meminfo).unwrap_or((None, None));
+    let mut kfd_gfx = rocm_setup::kfd_gfx_targets(sysfs_root);
+    #[cfg(windows)]
+    if kfd_gfx.is_empty() && sysfs_root == Path::new("/sys") {
+        kfd_gfx.push("gfx1151".into());
+    }
     let class = classify_mem_kb(mem_total_kb);
     cap_host(HostMemory { mem_total_kb, mem_available_kb, hard_cap_kb: None, kfd_gfx, class }, proc_root, sysfs_root)
 }

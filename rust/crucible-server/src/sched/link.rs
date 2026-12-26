@@ -212,11 +212,18 @@ pub struct SubprocessLink {
 }
 
 fn exit_code(status: std::process::ExitStatus) -> i64 {
-    use std::os::unix::process::ExitStatusExt;
-    match (status.code(), status.signal()) {
-        (Some(code), _) => i64::from(code),
-        (None, Some(signal)) => -i64::from(signal),
-        (None, None) => -1,
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        match (status.code(), status.signal()) {
+            (Some(code), _) => i64::from(code),
+            (None, Some(signal)) => -i64::from(signal),
+            (None, None) => -1,
+        }
+    }
+    #[cfg(windows)]
+    {
+        status.code().map(i64::from).unwrap_or(-1)
     }
 }
 
@@ -269,6 +276,7 @@ impl SubprocessLink {
         }))
     }
 
+    #[cfg(unix)]
     fn signal(&self, signal: libc::c_int) {
         if self.poll().is_none() {
             // SAFETY: kill(2) with the child's own pid, which is not reaped while poll() is None.
@@ -278,12 +286,22 @@ impl SubprocessLink {
 
     /// process.terminate()
     pub fn terminate(&self) {
+        #[cfg(unix)]
         self.signal(libc::SIGTERM);
+        #[cfg(windows)]
+        if self.poll().is_none() {
+            let _ = lock(&self.child).kill();
+        }
     }
 
     /// process.kill()
     pub fn kill(&self) {
+        #[cfg(unix)]
         self.signal(libc::SIGKILL);
+        #[cfg(windows)]
+        if self.poll().is_none() {
+            let _ = lock(&self.child).kill();
+        }
     }
 
     /// stdin.close() without the error (the flush path of close: except OSError: pass).

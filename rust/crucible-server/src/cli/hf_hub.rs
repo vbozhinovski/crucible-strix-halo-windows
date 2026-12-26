@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -84,8 +85,9 @@ pub fn sanitize_terminal_str(s: &str) -> String {
     s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
-/// Query available non-root disk bytes on `path` (walking up to the nearest existing ancestor) via `statvfs`.
+/// Query available non-root disk bytes on `path` (walking up to the nearest existing ancestor).
 /// Rejects broken symlinks along `path` and handles relative nonexistent paths cleanly.
+#[cfg(unix)]
 pub fn available_disk_bytes(path: &Path) -> Result<u64, String> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -138,6 +140,45 @@ pub fn available_disk_bytes(path: &Path) -> Result<u64, String> {
         return Err(format!("statvfs {} failed: {}", probe.display(), std::io::Error::last_os_error()));
     }
     Ok((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+
+#[cfg(windows)]
+pub fn available_disk_bytes(path: &Path) -> Result<u64, String> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut probe: &Path = &abs;
+    while !probe.exists() {
+        let Some(parent) = probe.parent() else { break };
+        if parent == probe || parent.as_os_str().is_empty() {
+            probe = Path::new(".");
+            break;
+        }
+        probe = parent;
+    }
+    if probe.as_os_str().is_empty() {
+        probe = Path::new(".");
+    }
+    let mut wide: Vec<u16> = probe.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+    if ok == 0 {
+        return Err(format!("GetDiskFreeSpaceExW {} failed: {}", probe.display(), std::io::Error::last_os_error()));
+    }
+    Ok(avail)
 }
 
 /// Verify that the filesystem holding `target_dir` has at least `remaining_bytes + reserve_bytes` free.
@@ -237,8 +278,15 @@ pub struct DownloadProgress {
 impl DownloadProgress {
     pub fn new(total_files: usize, overall_total: u64, already_done: u64, tty_override: Option<bool>) -> Self {
         let is_tty = tty_override.unwrap_or_else(|| {
-            // SAFETY: querying isatty on stderr fd 2 has no preconditions.
-            unsafe { libc::isatty(libc::STDERR_FILENO) == 1 }
+            #[cfg(unix)]
+            unsafe {
+                libc::isatty(libc::STDERR_FILENO) == 1
+            }
+            #[cfg(windows)]
+            {
+                use std::io::IsTerminal;
+                std::io::stderr().is_terminal()
+            }
         });
         let now = Instant::now();
         let start_pct = if overall_total == 0 {
@@ -429,7 +477,11 @@ pub fn default_hub_cache() -> PathBuf {
             return PathBuf::from(v).join("hub");
         }
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("USERPROFILE").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned());
     PathBuf::from(home).join(".cache/huggingface/hub")
 }
 
@@ -982,15 +1034,31 @@ fn link_snapshot_file(blob_path: &Path, snap_file: &Path, rel_path: &str) -> Res
     if snap_file.exists() || snap_file.symlink_metadata().is_ok() {
         let _ = fs::remove_file(snap_file);
     }
-    let depth = rel_path.matches('/').count() + 2;
-    let mut target = PathBuf::new();
-    for _ in 0..depth {
-        target.push("..");
+    #[cfg(unix)]
+    {
+        let depth = rel_path.matches('/').count() + 2;
+        let mut target = PathBuf::new();
+        for _ in 0..depth {
+            target.push("..");
+        }
+        target.push("blobs");
+        target.push(blob_path.file_name().ok_or("blob missing filename")?);
+        std::os::unix::fs::symlink(&target, snap_file)
+            .map_err(|e| format!("symlink {} -> {} failed: {e}", snap_file.display(), target.display()))
     }
-    target.push("blobs");
-    target.push(blob_path.file_name().ok_or("blob missing filename")?);
-    std::os::unix::fs::symlink(&target, snap_file)
-        .map_err(|e| format!("symlink {} -> {} failed: {e}", snap_file.display(), target.display()))
+    #[cfg(windows)]
+    {
+        let _ = rel_path;
+        if fs::hard_link(blob_path, snap_file).is_ok() {
+            return Ok(());
+        }
+        if std::os::windows::fs::symlink_file(blob_path, snap_file).is_ok() {
+            return Ok(());
+        }
+        fs::copy(blob_path, snap_file)
+            .map(|_| ())
+            .map_err(|e| format!("link/copy {} -> {} failed: {e}", blob_path.display(), snap_file.display()))
+    }
 }
 
 /// Resolve `spec` from the local Hugging Face cache or download it into `opts.cache_dir` (standard HF hub layout).

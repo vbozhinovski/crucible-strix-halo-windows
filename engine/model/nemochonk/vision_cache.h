@@ -150,7 +150,7 @@ inline std::string ComputeImageDigest(int height, int width, const uint8_t* rgb,
 // O_NONBLOCK prevents a FIFO from blocking open() before S_ISREG rejects it.
 // Error messages omit host paths so private paths never leak into client responses.
 inline int OpenImageFile(const ImageInput& img) {
-  const int fd = ::open(img.path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  const int fd = ::openat(AT_FDCWD, img.path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0) throw std::runtime_error("NemoChonk: an image file could not be opened");
   struct stat info {};
   if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0 || size_t(info.st_size) != img.Bytes()) {

@@ -9,16 +9,22 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+#[cfg(unix)]
 use std::os::unix::io::{FromRawFd, RawFd};
+#[cfg(windows)]
+type RawFd = i32;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{Fail, Res};
 use crate::service::Capture;
+#[cfg(unix)]
+use canary::open_nofollow;
 use canary::{
-    canary as canary_str, canary_bytes, create_temp_private, day_start_epoch, format_utc_day, open_nofollow,
+    canary as canary_str, canary_bytes, create_temp_private, day_start_epoch, format_utc_day,
     refuse_inside_git_tree, shield_folder, utime_ns_nofollow, write_day_file,
 };
 use stats::DraftStats;
@@ -173,44 +179,59 @@ fn check_ids(ids: &[i64]) -> Result<(), CaptureErr> {
 fn check_private_dir(dir: &Path, expected_uid: u32) -> Result<(), CaptureErr> {
     if fs::symlink_metadata(dir).is_err() {
         let mut builder = fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
+        builder.recursive(true);
+        #[cfg(unix)]
+        builder.mode(0o700);
         builder.create(dir).map_err(CaptureErr::io)?;
-        // Explicit chmod on leaf directory so process umask cannot loosen 0700 or fail on existing parents.
-        let cp = canary::c_path(dir)?;
-        // SAFETY: valid NUL-terminated path.
-        if unsafe { libc::chmod(cp.as_ptr(), 0o700) } != 0 {
-            return Err(CaptureErr::io(io::Error::last_os_error()));
+        #[cfg(unix)]
+        {
+            // Explicit chmod on leaf directory so process umask cannot loosen 0700 or fail on existing parents.
+            let cp = canary::c_path(dir)?;
+            // SAFETY: valid NUL-terminated path.
+            if unsafe { libc::chmod(cp.as_ptr(), 0o700) } != 0 {
+                return Err(CaptureErr::io(io::Error::last_os_error()));
+            }
         }
     }
     let meta = fs::symlink_metadata(dir).map_err(CaptureErr::io)?;
     if !meta.file_type().is_dir() {
         return Err(CaptureErr::value("the draft capture directory must be a directory, not a symlink"));
     }
-    if meta.uid() != expected_uid {
-        return Err(CaptureErr::value("the draft capture directory must belong to the server user"));
+    #[cfg(unix)]
+    {
+        if meta.uid() != expected_uid {
+            return Err(CaptureErr::value("the draft capture directory must belong to the server user"));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            return Err(CaptureErr::value("the draft capture directory must be closed to group and other (0700)"));
+        }
     }
-    if (meta.mode() & 0o077) != 0 {
-        return Err(CaptureErr::value("the draft capture directory must be closed to group and other (0700)"));
-    }
+    #[cfg(not(unix))]
+    let _ = expected_uid;
     Ok(())
 }
 
 fn release_lock_fd(fd: RawFd) {
-    // Explicitly unlock the open file description before closing so a concurrent fork()->execve()
-    // window in another thread (which temporarily holds a CLOEXEC duplicate fd to the same open
-    // file description) cannot keep the flock held after close(fd).
-    // SAFETY: owned open lock fd; EINTR is retried and close always runs.
+    #[cfg(unix)]
     unsafe {
         while libc::flock(fd, libc::LOCK_UN) != 0
             && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
         {}
         libc::close(fd);
     }
+    #[cfg(windows)]
+    let _ = fd;
 }
 
 fn current_euid() -> u32 {
-    // SAFETY: POSIX geteuid has no failure mode.
-    unsafe { libc::geteuid() }
+    #[cfg(unix)]
+    unsafe {
+        libc::geteuid()
+    }
+    #[cfg(windows)]
+    {
+        0
+    }
 }
 
 fn system_clock() -> f64 {
@@ -339,56 +360,67 @@ impl DraftCapture {
         shield_folder(&dir)?;
 
         let lock_path = dir.join(".lock");
-        let lock_fd = open_nofollow(&lock_path, libc::O_RDWR | libc::O_CREAT, 0o600)?;
-        // SAFETY: valid open fd.
-        let lock_rc = loop {
-            let rc = unsafe { libc::flock(lock_fd, libc::LOCK_EX | libc::LOCK_NB) };
-            if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
+        #[cfg(unix)]
+        let lock_fd = {
+            let lock_fd = open_nofollow(&lock_path, libc::O_RDWR | libc::O_CREAT, 0o600)?;
+            // SAFETY: valid open fd.
+            let lock_rc = loop {
+                let rc = unsafe { libc::flock(lock_fd, libc::LOCK_EX | libc::LOCK_NB) };
+                if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break rc;
+            };
+            if lock_rc != 0 {
+                let err = io::Error::last_os_error();
+                unsafe { libc::close(lock_fd) };
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    return Err(CaptureErr::runtime("another server writes this draft capture directory"));
+                }
+                return Err(CaptureErr::io(err));
             }
-            break rc;
-        };
-        if lock_rc != 0 {
-            let err = io::Error::last_os_error();
-            unsafe { libc::close(lock_fd) };
-            if err.kind() == io::ErrorKind::WouldBlock {
-                return Err(CaptureErr::runtime("another server writes this draft capture directory"));
-            }
-            return Err(CaptureErr::io(err));
-        }
-        let write_lock_res = (|| -> Result<(), CaptureErr> {
-            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstat(lock_fd, &mut st) } != 0 {
-                return Err(CaptureErr::io(io::Error::last_os_error()));
-            }
-            let cb = canary_bytes();
-            if st.st_size as usize != cb.len() {
-                if unsafe { libc::ftruncate(lock_fd, 0) } != 0 {
+            let write_lock_res = (|| -> Result<(), CaptureErr> {
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::fstat(lock_fd, &mut st) } != 0 {
                     return Err(CaptureErr::io(io::Error::last_os_error()));
                 }
-                let mut written = 0usize;
-                while written < cb.len() {
-                    let n = unsafe {
-                        libc::pwrite(
-                            lock_fd,
-                            cb[written..].as_ptr().cast(),
-                            cb.len() - written,
-                            written as libc::off_t,
-                        )
-                    };
-                    if n < 0 {
+                let cb = canary_bytes();
+                if st.st_size as usize != cb.len() {
+                    if unsafe { libc::ftruncate(lock_fd, 0) } != 0 {
                         return Err(CaptureErr::io(io::Error::last_os_error()));
                     }
-                    written += n as usize;
+                    let mut written = 0usize;
+                    while written < cb.len() {
+                        let n = unsafe {
+                            libc::pwrite(
+                                lock_fd,
+                                cb[written..].as_ptr().cast(),
+                                cb.len() - written,
+                                written as libc::off_t,
+                            )
+                        };
+                        if n < 0 {
+                            return Err(CaptureErr::io(io::Error::last_os_error()));
+                        }
+                        written += n as usize;
+                    }
                 }
+                migrate_dir(&dir)?;
+                Ok(())
+            })();
+            if let Err(err) = write_lock_res {
+                release_lock_fd(lock_fd);
+                return Err(err);
             }
+            lock_fd
+        };
+        #[cfg(windows)]
+        let lock_fd = {
+            let cb = canary_bytes();
+            fs::write(&lock_path, cb).map_err(CaptureErr::io)?;
             migrate_dir(&dir)?;
-            Ok(())
-        })();
-        if let Err(err) = write_lock_res {
-            release_lock_fd(lock_fd);
-            return Err(err);
-        }
+            0i32
+        };
 
         let stats = draft_stats.then(DraftStats::new);
         Ok(Self {
@@ -550,9 +582,14 @@ impl DraftCapture {
         for &id in prompt_ids.iter().chain(output_ids.iter()) {
             buf.extend_from_slice(&(id as u32).to_le_bytes());
         }
-        let fd = open_nofollow(&path, libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o600)?;
-        // SAFETY: fd ownership transfers to File.
-        let mut file = unsafe { File::from_raw_fd(fd) };
+        #[cfg(unix)]
+        let mut file = {
+            let fd = open_nofollow(&path, libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o600)?;
+            // SAFETY: fd ownership transfers to File.
+            unsafe { File::from_raw_fd(fd) }
+        };
+        #[cfg(windows)]
+        let mut file = fs::OpenOptions::new().create(true).append(true).open(&path).map_err(CaptureErr::io)?;
         file.write_all(&buf).map_err(CaptureErr::io)?;
         file.flush().map_err(CaptureErr::io)?;
         file.sync_all().map_err(CaptureErr::io)?;
@@ -687,7 +724,10 @@ fn rewrite_preserving_times(dir: &Path, path: &Path, produce: impl FnOnce(&mut F
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
+    #[cfg(unix)]
     utime_ns_nofollow(path, meta.atime(), meta.atime_nsec(), meta.mtime(), meta.mtime_nsec())?;
+    #[cfg(not(unix))]
+    let _ = meta;
     Ok(())
 }
 

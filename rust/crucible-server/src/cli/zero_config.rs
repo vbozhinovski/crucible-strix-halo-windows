@@ -25,6 +25,7 @@ use super::hf_hub::HfOptions;
 use super::mtp_fetch::MtpFetchOptions;
 use super::uma_fit;
 use super::update_check::{self, PromptOutcome};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 
@@ -43,15 +44,29 @@ fn reexec_after_update(exe_path: Option<&Path>, full_args: &[String]) -> i32 {
     let mut cmd = std::process::Command::new(exe);
     // One-shot guard prevents an update re-exec loop if version metadata lags.
     cmd.env("CRUCIBLE_NO_UPDATE_CHECK", "1");
+    #[cfg(unix)]
     if let Some(a0) = full_args.first() {
         cmd.arg0(a0);
     }
     if full_args.len() > 1 {
         cmd.args(&full_args[1..]);
     }
-    let err = cmd.exec();
-    eprintln!("crucible: updated successfully; re-exec failed ({err}), run the command again.");
-    1
+    #[cfg(unix)]
+    {
+        let err = cmd.exec();
+        eprintln!("crucible: updated successfully; re-exec failed ({err}), run the command again.");
+        1
+    }
+    #[cfg(windows)]
+    {
+        match cmd.status() {
+            Ok(s) => s.code().unwrap_or(1),
+            Err(err) => {
+                eprintln!("crucible: updated successfully; restart failed ({err}), run the command again.");
+                1
+            }
+        }
+    }
 }
 
 /// Entrypoint for `crucible serve`: runs zero-config pre-flight and enters `cli::native::serve`.

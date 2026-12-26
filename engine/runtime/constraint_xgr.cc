@@ -698,12 +698,23 @@ std::string ToNarrow(const std::wstring& s) {
   return p;
 }
 std::wstring HelperExePath() {
-  std::wstring buf(32768, L'\0');
-  const DWORD n = GetModuleFileNameW(nullptr, buf.data(), DWORD(buf.size()));
-  buf.resize(n);
-  const auto slash = buf.find_last_of(L"\\/");
-  return slash == std::wstring::npos ? std::wstring(L"crucible_grammar_helper.exe")
-                                     : buf.substr(0, slash + 1) + L"crucible_grammar_helper.exe";
+  auto sibling = [](HMODULE mod) -> std::wstring {
+    std::wstring buf(32768, L'\0');
+    const DWORD n = GetModuleFileNameW(mod, buf.data(), DWORD(buf.size()));
+    buf.resize(n);
+    const auto slash = buf.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? std::wstring(L"crucible_grammar_helper.exe")
+                                       : buf.substr(0, slash + 1) + L"crucible_grammar_helper.exe";
+  };
+  const std::wstring beside_exe = sibling(nullptr);
+  if (GetFileAttributesW(beside_exe.c_str()) != INVALID_FILE_ATTRIBUTES) return beside_exe;
+  HMODULE self = nullptr;
+  if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         reinterpret_cast<LPCWSTR>(&HelperExePath), &self) && self) {
+    const std::wstring beside_dll = sibling(self);
+    if (GetFileAttributesW(beside_dll.c_str()) != INVALID_FILE_ATTRIBUTES) return beside_dll;
+  }
+  return beside_exe;
 }
 // The serialized vocabulary, written once per vocab to a temp file the workers read (TokenizerInfo is the only
 // thing a worker needs that is expensive to rebuild; rows/stop/special ride along).
@@ -959,7 +970,7 @@ int ConstraintHelperCompileWorker(const std::string& vocab_path) {
   std::string payload;
   try {
     xgrammar::GrammarCompiler compiler(*info, 8, false);
-    const auto compiled = Compile(compiler, head[0], spec, head[1] != 0);
+    const auto compiled = Compile(compiler, *info, head[0], spec, head[1] != 0);
     try {
       CheckMatcher(compiled, int(rows), int(stop), special);
     } catch (const std::bad_alloc&) {

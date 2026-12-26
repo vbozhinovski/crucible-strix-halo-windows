@@ -309,15 +309,24 @@ pub fn phrase(code: u16) -> &'static str {
 pub fn http_date() -> String {
     let now = crate::pyval::wall_time() as i64;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: valid pointers.
-    unsafe { libc::gmtime_r(&now, &mut tm) };
+    #[cfg(unix)]
+    unsafe {
+        libc::gmtime_r(&now, &mut tm);
+    }
+    #[cfg(windows)]
+    unsafe {
+        extern "C" {
+            fn _gmtime64_s(tm: *mut libc::tm, time: *const i64) -> libc::c_int;
+        }
+        _gmtime64_s(&mut tm, &now);
+    }
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     format!(
         "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
-        DAYS[tm.tm_wday as usize],
+        DAYS[(tm.tm_wday as usize).min(6)],
         tm.tm_mday,
-        MONTHS[tm.tm_mon as usize],
+        MONTHS[(tm.tm_mon as usize).min(11)],
         tm.tm_year + 1900,
         tm.tm_hour,
         tm.tm_min,
@@ -329,13 +338,22 @@ pub fn http_date() -> String {
 pub fn log_date() -> String {
     let now = crate::pyval::wall_time() as i64;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: valid pointers.
-    unsafe { libc::localtime_r(&now, &mut tm) };
+    #[cfg(unix)]
+    unsafe {
+        libc::localtime_r(&now, &mut tm);
+    }
+    #[cfg(windows)]
+    unsafe {
+        extern "C" {
+            fn _localtime64_s(tm: *mut libc::tm, time: *const i64) -> libc::c_int;
+        }
+        _localtime64_s(&mut tm, &now);
+    }
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     format!(
         "{:02}/{}/{:04} {:02}:{:02}:{:02}",
         tm.tm_mday,
-        MONTHS[tm.tm_mon as usize],
+        MONTHS[(tm.tm_mon as usize).min(11)],
         tm.tm_year + 1900,
         tm.tm_hour,
         tm.tm_min,
@@ -500,31 +518,46 @@ impl Conn for TcpConn {
     }
 
     fn client_gone(&mut self) -> bool {
-        // select() with 0 timeout, then a 1-byte MSG_PEEK: readable with no bytes is a close.
-        let fd = std::os::fd::AsRawFd::as_raw_fd(&self.stream);
-        let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        // SAFETY: one valid pollfd.
-        let ready = unsafe { libc::poll(&mut poll, 1, 0) };
-        if ready < 0 {
-            return true;
-        }
-        if ready == 0 {
+        if !self.reader.buffer().is_empty() {
             return false;
         }
-        if !self.reader.buffer().is_empty() {
-            return false; // bytes already read by the buffer: the socket said readable with data
+        #[cfg(unix)]
+        {
+            // select() with 0 timeout, then a 1-byte MSG_PEEK: readable with no bytes is a close.
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&self.stream);
+            let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd.
+            let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+            if ready < 0 {
+                return true;
+            }
+            if ready == 0 {
+                return false;
+            }
+            let mut byte = [0u8; 1];
+            // SAFETY: a valid 1-byte buffer.
+            let got = unsafe { libc::recv(fd, byte.as_mut_ptr().cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+            if got == 0 {
+                return true;
+            }
+            if got < 0 {
+                let err = io::Error::last_os_error();
+                return !matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted);
+            }
+            false
         }
-        let mut byte = [0u8; 1];
-        // SAFETY: a valid 1-byte buffer.
-        let got = unsafe { libc::recv(fd, byte.as_mut_ptr().cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
-        if got == 0 {
-            return true;
+        #[cfg(windows)]
+        {
+            let _ = self.stream.set_nonblocking(true);
+            let mut byte = [0u8; 1];
+            let res = self.stream.peek(&mut byte);
+            let _ = self.stream.set_nonblocking(false);
+            match res {
+                Ok(0) => true,
+                Ok(_) => false,
+                Err(e) => !matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
+            }
         }
-        if got < 0 {
-            let err = io::Error::last_os_error();
-            return !matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted);
-        }
-        false
     }
 
     fn read_body(&mut self, n: usize) -> Result<Vec<u8>, Fail> {

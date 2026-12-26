@@ -25,6 +25,7 @@ pub mod nemochonk;
 pub mod options;
 pub mod plugin_link;
 pub mod rocm_setup;
+#[cfg(unix)]
 pub mod rpc_startup;
 pub mod run;
 pub mod sd_notify;

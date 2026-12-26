@@ -1114,6 +1114,7 @@ fn process_name(entry: &std::path::Path) -> String {
 }
 
 /// memory_holders(host, limit) of tools/crucible_cli/memfit.py, then the exclusion of memory_holders_now.
+#[cfg(unix)]
 pub fn memory_holders_now(exclude: &[i64], proc_root: &std::path::Path, uid: u32) -> Vec<Holder> {
     use std::os::unix::fs::MetadataExt;
     let mut found: Vec<(i64, String, i64, i64)> = vec![];
@@ -1160,6 +1161,11 @@ pub fn memory_holders_now(exclude: &[i64], proc_root: &std::path::Path, uid: u32
         .take(HOLDERS_SHOWN)
         .map(|(pid, name, rss, gtt)| Holder { pid: pid.to_string(), name, rss: rss as f64, gtt: gtt as f64 })
         .collect()
+}
+
+#[cfg(windows)]
+pub fn memory_holders_now(_exclude: &[i64], _proc_root: &std::path::Path, _uid: u32) -> Vec<Holder> {
+    Vec::new()
 }
 
 #[cfg(test)]

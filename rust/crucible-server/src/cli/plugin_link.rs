@@ -60,13 +60,13 @@ pub fn checkpoint_family(checkpoint: &Path) -> &'static str {
     detect_family(checkpoint).caps().plugin_name
 }
 
-/// True when `executable`'s filename is a `.so` shared library (explicit plugin selection).
+/// True when `executable`'s filename is a shared library (`.so` / `.dll`, explicit plugin selection).
 pub fn is_plugin_path(executable: &str) -> bool {
     let Some(name) = Path::new(executable).file_name().and_then(|n| n.to_str()) else {
         return false;
     };
     let lower = name.to_ascii_lowercase();
-    lower.ends_with(".so") || lower.contains(".so.")
+    lower.ends_with(".so") || lower.contains(".so.") || lower.ends_with(".dll")
 }
 
 /// True ONLY when `executable` matches one of `cli::run::hy4_start`'s exact default build-tree paths under `repo_root`
@@ -77,28 +77,40 @@ pub fn is_default_engine_target(executable: &str, repo_root: &Path) -> bool {
     unique_engine_binaries().into_iter().any(|name| target == build.join(name))
 }
 
-/// Search plugin directories for `libcrucible_<family>.so` in priority order:
+/// Search plugin directories for the family shared library in priority order:
 /// 1. `$CRUCIBLE_PLUGIN_DIR`
-/// 2. `<exe_dir>/../lib/crucible/`
-/// 3. `<exe_dir>/lib/`
-/// 4. `<exe_dir>/`
+/// 2. `<exe_dir>/../lib/crucible/`, `<exe_dir>/../lib/`, `<exe_dir>/lib/`, `<exe_dir>/`
+/// 3. On Windows, also `<repo_root>/build/lib/`
 pub fn find_plugin(family: &str, plugin_dir_env: Option<&str>, exe_path: Option<&Path>) -> Option<PathBuf> {
-    let filename = format!("libcrucible_{family}.so");
+    #[cfg(windows)]
+    let filenames = [format!("crucible_{family}.dll"), format!("libcrucible_{family}.dll")];
+    #[cfg(not(windows))]
+    let filenames = [format!("libcrucible_{family}.so")];
+
     if let Some(dir) = plugin_dir_env.filter(|s| !s.is_empty()) {
-        let candidate = Path::new(dir).join(&filename);
-        if candidate.is_file() {
-            return Some(candidate);
+        for filename in &filenames {
+            let candidate = Path::new(dir).join(filename);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
+    let mut dirs: Vec<PathBuf> = Vec::with_capacity(6);
     if let Some(exe_dir) = exe_path.and_then(Path::parent) {
-        let mut dirs: Vec<PathBuf> = Vec::with_capacity(3);
         if let Some(parent) = exe_dir.parent() {
             dirs.push(parent.join("lib/crucible"));
+            dirs.push(parent.join("lib"));
         }
         dirs.push(exe_dir.join("lib"));
         dirs.push(exe_dir.to_path_buf());
-        for dir in dirs {
-            let candidate = dir.join(&filename);
+    }
+    #[cfg(windows)]
+    {
+        dirs.push(crate::version::root().join("build/lib"));
+    }
+    for dir in dirs {
+        for filename in &filenames {
+            let candidate = dir.join(filename);
             if candidate.is_file() {
                 return Some(candidate);
             }
@@ -162,6 +174,7 @@ pub fn private_runtime_reexec_ld_path_for(
 }
 
 /// Core private runtime re-exec resolution with explicit `candidates` and `rocm_root` (fully hermetic in tests).
+#[cfg(unix)]
 pub fn private_runtime_reexec_ld_path_with_candidates(
     current_ld_path: Option<&std::ffi::OsStr>,
     candidates: &[PathBuf],
@@ -189,10 +202,20 @@ pub fn private_runtime_reexec_ld_path_with_candidates(
     Some(std::ffi::OsString::from_vec(out))
 }
 
+#[cfg(windows)]
+pub fn private_runtime_reexec_ld_path_with_candidates(
+    _current_ld_path: Option<&std::ffi::OsStr>,
+    _candidates: &[PathBuf],
+    _rocm_root: &Path,
+) -> Option<std::ffi::OsString> {
+    None
+}
+
 /// Re-exec the current `crucible` process once with the private ROCm runtime `lib/` prepended to `LD_LIBRARY_PATH`
 /// before any worker threads spawn, so glibc `ld.so` resolves private ROCm libraries during `dlopen`.
 ///
 /// Must be called only from the binary entrypoint (`crucible` / `crucible-server`) before spawning any threads.
+#[cfg(unix)]
 pub fn maybe_reexec_private_runtime() {
     use std::os::unix::process::CommandExt;
     if std::env::var_os(PRIVATE_RUNTIME_REEXEC_ENV).is_some() {
@@ -222,6 +245,24 @@ pub fn maybe_reexec_private_runtime() {
         .env(PRIVATE_RUNTIME_REEXEC_ENV, "1")
         .exec();
     eprintln!("crucible: warning: private ROCm runtime re-exec failed ({err}); continuing with current LD_LIBRARY_PATH");
+}
+
+#[cfg(windows)]
+pub fn maybe_reexec_private_runtime() {
+    // Ensure the ROCm runtime DLLs (amdhip64_*.dll) are discoverable before LoadLibraryW loads a plugin.
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let current_str = current.to_string_lossy();
+    for cand in [r"C:\opt\rocm\bin", r"C:\TheRock\build\bin"] {
+        if Path::new(cand).is_dir() && !current_str.to_ascii_lowercase().contains(&cand.to_ascii_lowercase()) {
+            let mut next = std::ffi::OsString::from(cand);
+            if !current.is_empty() {
+                next.push(";");
+                next.push(&current);
+            }
+            std::env::set_var("PATH", next);
+            break;
+        }
+    }
 }
 
 /// Apply the RA-15 filtered engine environment (`engine_environment`) to this process before spawning the in-process

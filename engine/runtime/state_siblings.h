@@ -96,8 +96,10 @@ inline StateFd MakeOwnedFolderAt(int parent, const std::string& name) {
   struct stat info{};
   if (!at.Valid() || ::fstat(at.Get(), &info) != 0) return StateFd();
   if (info.st_uid != ::geteuid()) { errno = EPERM; return StateFd(); }
+#ifndef _WIN32
   if ((info.st_mode & 07777) != 0700 &&
       ::chmod(("/proc/self/fd/" + std::to_string(at.Get())).c_str(), 0700) != 0) return StateFd();
+#endif
   return StateFd(::openat(at.Get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
 }
 

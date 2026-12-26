@@ -61,7 +61,7 @@ namespace router_bias_detail {
 }
 
 inline std::vector<uint8_t> ReadBoundedBytes(const std::string& path) {
-  const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  const int fd = ::openat(AT_FDCWD, path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0) {
     Reject("cannot open " + path + ": " + std::strerror(errno));
   }

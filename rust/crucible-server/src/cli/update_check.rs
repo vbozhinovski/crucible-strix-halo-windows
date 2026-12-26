@@ -4,6 +4,7 @@ use crucible_chat::pyjson;
 use crucible_chat::{Dict, Value};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -167,7 +168,11 @@ fn sanitize_release_url(raw: Option<&str>, tag: &str) -> String {
 }
 
 fn read_cache(path: &Path, now_secs: u64, ttl_secs: u64) -> Option<ReleaseInfo> {
-    let f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path).ok()?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let f = opts.open(path).ok()?;
     let meta = f.metadata().ok()?;
     if !meta.file_type().is_file() || meta.len() > 16 * 1024 {
         return None;
@@ -206,6 +211,7 @@ fn write_cache(path: &Path, info: &ReleaseInfo, now_secs: u64) {
             return;
         }
         if parent.file_name().and_then(|n| n.to_str()) == Some("crucible") {
+            #[cfg(unix)]
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
     } else {
@@ -219,17 +225,16 @@ fn write_cache(path: &Path, info: &ReleaseInfo, now_secs: u64) {
 
     let tmp = parent.join(format!(".update-check.{}.tmp", std::process::id()));
     let _ = fs::remove_file(&tmp);
-    let Ok(mut f) = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o600)
-        .open(&tmp)
-    else {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+    let Ok(mut f) = opts.open(&tmp) else {
         return;
     };
     if f.write_all(body.as_bytes()).is_ok() && f.write_all(b"\n").is_ok() && f.flush().is_ok() {
         drop(f);
+        #[cfg(unix)]
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
         let _ = fs::rename(&tmp, path);
     } else {
@@ -400,14 +405,28 @@ pub fn notify_or_prompt_with<R: BufRead, W: Write, F: FnOnce(&str) -> i32>(
 
 /// True when both stdin (fd 0) and stderr (fd 2) are attached to a terminal.
 pub fn stdin_stderr_are_tty() -> bool {
-    // SAFETY: isatty on standard file descriptors 0 and 2 has no preconditions.
-    unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDERR_FILENO) == 1 }
+    #[cfg(unix)]
+    unsafe {
+        libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDERR_FILENO) == 1
+    }
+    #[cfg(windows)]
+    {
+        use std::io::IsTerminal;
+        std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+    }
 }
 
 /// True when both stdin (fd 0) and stdout (fd 1) are attached to a terminal.
 pub fn stdin_stdout_are_tty() -> bool {
-    // SAFETY: isatty on standard file descriptors 0 and 1 has no preconditions.
-    unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 }
+    #[cfg(unix)]
+    unsafe {
+        libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1
+    }
+    #[cfg(windows)]
+    {
+        use std::io::IsTerminal;
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+    }
 }
 
 /// Run the live non-blocking or interactive startup update check once per process.

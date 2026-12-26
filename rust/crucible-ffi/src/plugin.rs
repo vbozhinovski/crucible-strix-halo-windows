@@ -11,14 +11,28 @@ use crate::sys::{
 use crate::{on_line, struct_size, Error, LineState, Result, ServeConfig, ServeExit, Status};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::marker::PhantomData;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
 use std::panic;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex};
 
-/// Serialize dlopen/dlerror/dlsym calls because `dlerror()` uses process-global error state on some libc builds.
+/// Serialize dynamic loader calls because `dlerror()` uses process-global error state on some libc builds.
 static DL_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(windows)]
+mod win_dl {
+    use std::ffi::{c_char, c_void};
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn LoadLibraryW(lpLibFileName: *const u16) -> *mut c_void;
+        pub fn GetProcAddress(hModule: *mut c_void, lpProcName: *const c_char) -> *mut c_void;
+        pub fn FreeLibrary(hLibModule: *mut c_void) -> i32;
+    }
+}
 
 /// Validated function table extracted from a loaded `crucible_plugin_v1` shared library.
 #[derive(Clone, Copy)]
@@ -50,6 +64,7 @@ pub struct EnginePlugin {
 unsafe impl Send for EnginePlugin {}
 unsafe impl Sync for EnginePlugin {}
 
+#[cfg(unix)]
 fn dl_error_text() -> String {
     // SAFETY: called while holding DL_LOCK right after a failed dlopen/dlsym call.
     let ptr = unsafe { libc::dlerror() };
@@ -58,6 +73,11 @@ fn dl_error_text() -> String {
     }
     // SAFETY: dlerror returns a NUL-terminated C string.
     unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+}
+
+#[cfg(windows)]
+fn dl_error_text() -> String {
+    std::io::Error::last_os_error().to_string()
 }
 
 fn cstr_owned(ptr: *const c_char, field: &str) -> Result<String> {
@@ -69,29 +89,51 @@ fn cstr_owned(ptr: *const c_char, field: &str) -> Result<String> {
 }
 
 impl EnginePlugin {
-    /// Load a plugin shared library with `RTLD_NOW | RTLD_LOCAL` and validate its `crucible_plugin_v1` vtable.
+    /// Load a plugin shared library and validate its `crucible_plugin_v1` vtable.
     pub fn load(path: impl AsRef<Path>) -> Result<Arc<EnginePlugin>> {
-        Self::load_with_flags(path.as_ref(), libc::RTLD_NOW | libc::RTLD_LOCAL, true)
+        Self::load_impl(path.as_ref(), false, true)
     }
 
-    /// Load a plugin with `RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE` (safe for GPU HIP plugins whose runtime registers
+    /// Load a plugin and keep it resident until process exit (safe for GPU HIP plugins whose runtime registers
     /// process-exit destructors that must remain mapped until exit).
     pub fn load_resident(path: impl AsRef<Path>) -> Result<Arc<EnginePlugin>> {
-        Self::load_with_flags(path.as_ref(), libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE, false)
+        Self::load_impl(path.as_ref(), true, false)
     }
 
-    fn load_with_flags(path: &Path, flags: libc::c_int, close_on_drop: bool) -> Result<Arc<EnginePlugin>> {
-        let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-            Error::local(Status::InvalidArgument, sys::CRUCIBLE_E_INVALID_ARGUMENT, "plugin path holds a NUL byte")
-        })?;
+    fn load_impl(path: &Path, resident: bool, close_on_drop: bool) -> Result<Arc<EnginePlugin>> {
         let _guard = DL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Clear any stale dlerror state.
-        // SAFETY: clearing dlerror while holding DL_LOCK.
-        unsafe {
-            let _ = libc::dlerror();
-        }
-        // SAFETY: c_path is a valid NUL-terminated path; flags are standard RTLD_* bits.
-        let handle = unsafe { libc::dlopen(c_path.as_ptr(), flags) };
+        #[cfg(unix)]
+        let handle = {
+            let flags = if resident {
+                libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE
+            } else {
+                libc::RTLD_NOW | libc::RTLD_LOCAL
+            };
+            let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+                Error::local(Status::InvalidArgument, sys::CRUCIBLE_E_INVALID_ARGUMENT, "plugin path holds a NUL byte")
+            })?;
+            // SAFETY: clearing dlerror while holding DL_LOCK.
+            unsafe {
+                let _ = libc::dlerror();
+            }
+            // SAFETY: c_path is a valid NUL-terminated path; flags are standard RTLD_* bits.
+            unsafe { libc::dlopen(c_path.as_ptr(), flags) }
+        };
+        #[cfg(windows)]
+        let handle = {
+            let _ = resident;
+            let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+            if wide.contains(&0) {
+                return Err(Error::local(
+                    Status::InvalidArgument,
+                    sys::CRUCIBLE_E_INVALID_ARGUMENT,
+                    "plugin path holds a NUL byte",
+                ));
+            }
+            wide.push(0);
+            // SAFETY: wide is NUL-terminated UTF-16 path.
+            unsafe { win_dl::LoadLibraryW(wide.as_ptr()) }
+        };
         if handle.is_null() {
             let detail = dl_error_text();
             return Err(Error::local(
@@ -103,7 +145,11 @@ impl EnginePlugin {
 
         let init = (|| -> Result<Arc<EnginePlugin>> {
             // SAFETY: CRUCIBLE_PLUGIN_ENTRY_SYMBOL is NUL-terminated; handle is valid.
+            #[cfg(unix)]
             let sym = unsafe { libc::dlsym(handle, sys::CRUCIBLE_PLUGIN_ENTRY_SYMBOL.as_ptr().cast::<c_char>()) };
+            #[cfg(windows)]
+            let sym =
+                unsafe { win_dl::GetProcAddress(handle, sys::CRUCIBLE_PLUGIN_ENTRY_SYMBOL.as_ptr().cast::<c_char>()) };
             if sym.is_null() {
                 let detail = dl_error_text();
                 return Err(Error::local(
@@ -178,9 +224,14 @@ impl EnginePlugin {
         })();
 
         if init.is_err() && close_on_drop {
-            // SAFETY: handle was returned by dlopen above and initialization failed before ownership escaped.
+            // SAFETY: handle was returned above and initialization failed before ownership escaped.
+            #[cfg(unix)]
             unsafe {
                 libc::dlclose(handle);
+            }
+            #[cfg(windows)]
+            unsafe {
+                win_dl::FreeLibrary(handle);
             }
         }
         init
@@ -227,8 +278,13 @@ impl Drop for EnginePlugin {
         if self.close_on_drop && !self.handle.is_null() {
             let _guard = DL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: handle belongs solely to this EnginePlugin and no PluginServeLine remains alive.
+            #[cfg(unix)]
             unsafe {
                 libc::dlclose(self.handle);
+            }
+            #[cfg(windows)]
+            unsafe {
+                win_dl::FreeLibrary(self.handle);
             }
             self.handle = ptr::null_mut();
         }

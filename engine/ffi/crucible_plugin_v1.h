@@ -77,7 +77,9 @@ typedef struct crucible_plugin_v1 {
 
 typedef int32_t (*crucible_plugin_v1_fn)(crucible_plugin_v1_t* out);
 
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(_WIN32)
+#define CRUCIBLE_PLUGIN_EXPORT __declspec(dllexport)
+#elif defined(__GNUC__) || defined(__clang__)
 #define CRUCIBLE_PLUGIN_EXPORT __attribute__((visibility("default")))
 #else
 #define CRUCIBLE_PLUGIN_EXPORT

@@ -162,15 +162,23 @@ pub fn py_slice_from(s: &str, start: usize) -> &str {
 /// Random bytes from the kernel (secrets, uuid4).
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
-    let mut filled = 0;
-    while filled < N {
-        // SAFETY: the buffer is valid for N - filled bytes.
-        let got = unsafe { libc::getrandom(out[filled..].as_mut_ptr().cast(), N - filled, 0) };
-        if got > 0 {
-            filled += got as usize;
-        } else if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            panic!("getrandom failed: {}", std::io::Error::last_os_error());
+    #[cfg(unix)]
+    {
+        let mut filled = 0;
+        while filled < N {
+            // SAFETY: the buffer is valid for N - filled bytes.
+            let got = unsafe { libc::getrandom(out[filled..].as_mut_ptr().cast(), N - filled, 0) };
+            if got > 0 {
+                filled += got as usize;
+            } else if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                panic!("getrandom failed: {}", std::io::Error::last_os_error());
+            }
         }
+    }
+    #[cfg(windows)]
+    {
+        use ring::rand::SecureRandom;
+        ring::rand::SystemRandom::new().fill(&mut out).expect("SystemRandom failed");
     }
     out
 }
@@ -205,10 +213,18 @@ pub fn monotonic() -> f64 {
     if let Some(now) = TEST_MONOTONIC.get() {
         return now;
     }
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: a valid out pointer.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: a valid out pointer.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
+    }
+    #[cfg(windows)]
+    {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() + 1.0
+    }
 }
 
 /// value == n in Python for a JSON value: an int, a float or a bool of that value.

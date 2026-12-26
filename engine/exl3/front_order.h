@@ -32,7 +32,7 @@ void LaunchFrontColumns(const uint32_t* src, uint32_t* dst, int A, int B, int T,
 void LaunchEngineToFront(const uint32_t* src, uint32_t* dst, int A, int B, int T);
 #else
 // Engine-order copy of the 128 columns of block g (column blocks 8g..8g+7).
-__global__ void FrontColumnsKernel(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst,
+static __global__ void FrontColumnsKernel(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst,
                                    int A, int B, int T, int S, int g) {
   const size_t words = (size_t)kFrontCols * A * T;
   for (size_t w = (size_t)blockIdx.x * blockDim.x + threadIdx.x; w < words;
@@ -45,7 +45,7 @@ __global__ void FrontColumnsKernel(const uint32_t* __restrict__ src, uint32_t* _
 
 // Front order (split 1) of a whole engine-order matrix: engine tile c * A + a
 // holds column block c, row tile a.
-__global__ void EngineToFrontKernel(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst,
+static __global__ void EngineToFrontKernel(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst,
                                     int A, int B, int T) {
   const size_t words = (size_t)A * B * T;
   for (size_t w = (size_t)blockIdx.x * blockDim.x + threadIdx.x; w < words;

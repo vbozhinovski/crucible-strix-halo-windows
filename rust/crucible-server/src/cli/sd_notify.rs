@@ -2,6 +2,7 @@
 //!
 //! Notifier sends text datagrams to NOTIFY_SOCKET. Watchdog is a thread that feeds the systemd watchdog only while the
 //! engine and the HTTP loop make progress, and that ends the server when the engine has stopped (exit code 3).
+#[cfg(unix)]
 use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -29,7 +30,10 @@ pub fn os_error_name(errno: Option<i32>) -> &'static str {
         Some(libc::EACCES) | Some(libc::EPERM) => "PermissionError",
         Some(libc::ECONNRESET) => "ConnectionResetError",
         Some(libc::ECONNABORTED) => "ConnectionAbortedError",
+        #[cfg(unix)]
         Some(libc::EPIPE) | Some(libc::ESHUTDOWN) => "BrokenPipeError",
+        #[cfg(not(unix))]
+        Some(libc::EPIPE) => "BrokenPipeError",
         Some(libc::EAGAIN) | Some(libc::EALREADY) | Some(libc::EINPROGRESS) => "BlockingIOError",
         Some(libc::ETIMEDOUT) => "TimeoutError",
         Some(libc::ENOTDIR) => "NotADirectoryError",
@@ -62,6 +66,7 @@ pub struct Notifier {
     pub refused: Option<String>,
     pub watchdog_seconds: Option<f64>,
     log: LogFn,
+    #[cfg(unix)]
     socket: Mutex<Option<UnixDatagram>>,
     failed: AtomicBool,
 }
@@ -74,6 +79,7 @@ impl Notifier {
             refused: None,
             watchdog_seconds: None,
             log,
+            #[cfg(unix)]
             socket: Mutex::new(None),
             failed: AtomicBool::new(false),
         }
@@ -116,6 +122,7 @@ impl Notifier {
         self.address.is_some()
     }
 
+    #[cfg(unix)]
     pub fn send(&self, text: &str) -> bool {
         let Some(address) = &self.address else { return false };
         let result = (|| -> std::io::Result<()> {
@@ -147,7 +154,14 @@ impl Notifier {
         }
     }
 
+    #[cfg(windows)]
+    pub fn send(&self, _text: &str) -> bool {
+        let _ = (&self.log, &self.failed);
+        false
+    }
+
     pub fn close(&self) {
+        #[cfg(unix)]
         self.socket.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
@@ -279,7 +293,7 @@ pub fn engine_stopped_line(fatal: &Fatal, code: Option<i64>, port: Option<&str>,
     match code {
         Some(c) if c < 0 => {
             why.push(format!("killed by signal {}, {}", -c, signal_name(-c).unwrap_or("unknown")));
-            if -c == libc::SIGKILL as i64 {
+            if -c == 9 {
                 why.push(
                     "the kernel out-of-memory killer sends this signal: see journalctl -k | grep -i 'out of memory'"
                         .into(),

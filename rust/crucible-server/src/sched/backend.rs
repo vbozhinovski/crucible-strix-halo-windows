@@ -299,7 +299,7 @@ pub fn engine_stopped_line(fatal: Option<&str>, code: Option<i64>, port: Option<
         Some(c) if c < 0 => {
             let signal = -c;
             why.push(format!("killed by signal {signal}, {}", signal_name(signal)));
-            if signal == i64::from(libc::SIGKILL) {
+            if signal == 9 {
                 why.push(
                     "the kernel out-of-memory killer sends this signal: see journalctl -k | grep -i 'out of memory'"
                         .into(),

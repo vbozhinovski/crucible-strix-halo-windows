@@ -575,7 +575,7 @@ class StateDisk {
   // ledger holds one line "YYYY-MM-DD BYTES", mode 0600. An I/O error keeps this process's own count.
   uint64_t LedgerAdd(uint64_t bytes) {
     const std::string today = options_.today();
-    const int fd = ::open((options_.root / "write-ledger").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    const int fd = ::openat(AT_FDCWD, (options_.root / "write-ledger").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return bytes;
     struct Close { int fd; ~Close() { ::close(fd); } } closer{fd};
     if (::flock(fd, LOCK_EX) != 0) return bytes;
@@ -636,7 +636,11 @@ class StateDisk {
 
   using Aligned = std::unique_ptr<uint8_t, void (*)(void*)>;
   static Aligned AlignedBytes(uint64_t bytes) {
+#ifdef _WIN32
+    Aligned p(static_cast<uint8_t*>(crucible_aligned_alloc(kStateAlign, StateRoundUp(bytes))), crucible_aligned_free);
+#else
     Aligned p(static_cast<uint8_t*>(std::aligned_alloc(kStateAlign, StateRoundUp(bytes))), std::free);
+#endif
     if (!p) throw std::bad_alloc();
     return p;
   }
@@ -719,7 +723,11 @@ class StateDisk {
   // file out of the index's name space now, and Unlink removes it later without the lock.
   void Doom(const std::string& name) {
     const auto dead = dir_ / (name + ".dead." + std::to_string(++dead_serial_));
+#ifdef _WIN32
+    if (::crucible_rename((dir_ / name).c_str(), dead.c_str()) == 0) doomed_.push_back(dead);
+#else
     if (::rename((dir_ / name).c_str(), dead.c_str()) == 0) doomed_.push_back(dead);
+#endif
   }
   // Holds mutex_. A block leaves when no state lists it and no read or write pins it.
   void DropIfUnused(const std::string& name) {

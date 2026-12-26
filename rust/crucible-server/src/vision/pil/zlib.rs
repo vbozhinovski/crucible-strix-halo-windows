@@ -1,4 +1,5 @@
-//! zlib through shim.c: the inflate stream of Pillow's ZipDecode.c, Python's zlib.decompressobj and zlib.crc32.
+//! zlib through shim.c on Unix, or pure-Rust flate2 on Windows.
+#[cfg(not(windows))]
 use super::ffi;
 use std::os::raw::c_int;
 
@@ -8,11 +9,12 @@ pub const Z_BUF_ERROR: c_int = -5;
 pub const Z_DATA_ERROR: c_int = -3;
 pub const Z_MEM_ERROR: c_int = -4;
 
-/// One z_stream after inflateInit. Drop runs inflateEnd.
+#[cfg(not(windows))]
 pub struct Inflater {
     handle: *mut std::os::raw::c_void,
 }
 
+#[cfg(not(windows))]
 impl Inflater {
     pub fn new() -> Option<Inflater> {
         // SAFETY: pil_inflate_new takes no arguments and returns NULL or a z_stream that it owns until pil_inflate_free.
@@ -41,6 +43,7 @@ impl Inflater {
     }
 }
 
+#[cfg(not(windows))]
 impl Drop for Inflater {
     fn drop(&mut self) {
         // SAFETY: the handle came from pil_inflate_new and is freed only here.
@@ -48,10 +51,53 @@ impl Drop for Inflater {
     }
 }
 
+#[cfg(windows)]
+pub struct Inflater {
+    inner: flate2::Decompress,
+}
+
+#[cfg(windows)]
+impl Inflater {
+    pub fn new() -> Option<Inflater> {
+        Some(Inflater { inner: flate2::Decompress::new(true) })
+    }
+
+    pub fn inflate(&mut self, input: &[u8], out: &mut [u8], sync_flush: bool) -> (c_int, usize, usize) {
+        let before_in = self.inner.total_in();
+        let before_out = self.inner.total_out();
+        let flush = if sync_flush { flate2::FlushDecompress::Sync } else { flate2::FlushDecompress::None };
+        let code = match self.inner.decompress(input, out, flush) {
+            Ok(flate2::Status::Ok) => Z_OK,
+            Ok(flate2::Status::BufError) => Z_BUF_ERROR,
+            Ok(flate2::Status::StreamEnd) => Z_STREAM_END,
+            Err(_) => Z_DATA_ERROR,
+        };
+        let used = (self.inner.total_in() - before_in) as usize;
+        let made = (self.inner.total_out() - before_out) as usize;
+        (code, used, made)
+    }
+}
+
 /// zlib.crc32(data, crc)
+#[cfg(not(windows))]
 pub fn crc32(crc: u32, data: &[u8]) -> u32 {
     // SAFETY: data is valid for data.len() bytes; crc32 only reads it.
     (unsafe { ffi::pil_crc32(crc.into(), data.as_ptr(), data.len()) }) as u32
+}
+
+#[cfg(windows)]
+pub fn crc32(crc: u32, data: &[u8]) -> u32 {
+    let mut h = flate2::Crc::new();
+    // flate2::Crc doesn't expose seeding directly, use a standard IEEE CRC-32 update matching zlib.crc32.
+    let mut c = !crc;
+    for &b in data {
+        c ^= u32::from(b);
+        for _ in 0..8 {
+            c = (c >> 1) ^ (0xEDB8_8320 & (0u32.wrapping_sub(c & 1)));
+        }
+    }
+    let _ = &mut h;
+    !c
 }
 
 /// The outcome of PngImagePlugin._safe_zlib_decompress.
