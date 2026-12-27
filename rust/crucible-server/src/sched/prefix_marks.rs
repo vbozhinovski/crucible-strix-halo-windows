@@ -30,10 +30,33 @@ struct Secrets {
 
 fn random_bytes<const N: usize>() -> [u8; N] {
     let mut bytes = [0u8; N];
-    // os.urandom: the kernel source. Without it the process cannot keep the marks secret, so it stops.
-    let read = std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes));
-    if let Err(e) = read {
-        panic!("prefix_marks: /dev/urandom: {e}");
+    #[cfg(unix)]
+    {
+        // os.urandom: the kernel source. Without it the process cannot keep the marks secret, so it stops.
+        let read = std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes));
+        if let Err(e) = read {
+            panic!("prefix_marks: /dev/urandom: {e}");
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut std::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        // SAFETY: `bytes` is a valid writable buffer of length `N`.
+        let status = unsafe {
+            BCryptGenRandom(std::ptr::null_mut(), bytes.as_mut_ptr(), N as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+        };
+        if status < 0 {
+            panic!("prefix_marks: BCryptGenRandom failed: 0x{:08x}", status as u32);
+        }
     }
     bytes
 }

@@ -217,7 +217,7 @@ impl<S: Startup> Main<'_, S> {
 
     /// A file system path of a (possibly relative) Path of the Python process.
     fn fs(&self, p: &str) -> PathBuf {
-        if p.starts_with('/') {
+        if Path::new(p).is_absolute() {
             PathBuf::from(p)
         } else {
             self.s.cwd().join(p)

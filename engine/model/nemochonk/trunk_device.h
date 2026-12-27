@@ -118,6 +118,13 @@ class Overlap {
 
   template<class Side, class Main>
   void Run(Side side, Main main) {
+#if defined(_WIN32)
+    // On Windows WDDM/PAL, cross-stream hipStreamWaitEvent flushes the command
+    // buffer to the kernel scheduler (~150 us stall per call x ~200 calls/pass),
+    // costing ~30+ ms/pass. Execute both disjoint tasks directly on stream 0.
+    side(nullptr);
+    main();
+#else
     if (!stream_) HIP_OK(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking));
     auto& e = Acquire();
     try {
@@ -139,6 +146,7 @@ class Overlap {
       next_ = 0;
       throw;
     }
+#endif
   }
   template<class Side> void Run(Side side) { side(nullptr); }
 
