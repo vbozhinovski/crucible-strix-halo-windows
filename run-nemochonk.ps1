@@ -55,10 +55,10 @@ $env:CRUCIBLE_ROOT = $root
 $env:CRUCIBLE_PLUGIN_DIR = Join-Path $root "build\lib"
 $env:NO_PROXY = "127.0.0.1,localhost"
 
-# Prevent Windows Modern Standby (S0ix) GPU clock throttling while serving
+# Prevent Windows 11 Modern Standby (S0ix) GPU clock throttling while serving
 try {
   Add-Type -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);' -Name 'CrucibleWakeLock' -Namespace 'Win32' -ErrorAction SilentlyContinue | Out-Null
-  [Win32.CrucibleWakeLock]::SetThreadExecutionState([uint32]0x80000001L) | Out-Null
+  [Win32.CrucibleWakeLock]::SetThreadExecutionState([uint32]0x80000003L) | Out-Null
 } catch {}
 
 $cli = New-Object System.Collections.Generic.List[string]

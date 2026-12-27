@@ -263,6 +263,21 @@ pub fn maybe_reexec_private_runtime() {
             break;
         }
     }
+    // Prevent Windows 11 Modern Standby (S0ix) from throttling Strix Halo GPU clocks
+    // (16 TFLOPS / 159 GB/s in S0ix vs 56+ TFLOPS / 238 GB/s awake) while serving.
+    if std::env::var("CRUCIBLE_WIN_ALLOW_STANDBY").ok().as_deref() != Some("1") {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetThreadExecutionState(es_flags: u32) -> u32;
+        }
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+        const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+        // SAFETY: Win32 thread-local execution state flag.
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        }
+    }
 }
 
 /// Apply the RA-15 filtered engine environment (`engine_environment`) to this process before spawning the in-process
