@@ -3,6 +3,7 @@
 // device work. One controller thread calls every method.
 #pragma once
 
+#include "host_checkpoint_store.h"
 #include "kv_page_pool.h"
 #include "kv_pool_release.h"
 #include "kv_spill_policy.h"
@@ -19,7 +20,6 @@
 #include <iomanip>
 #include <iterator>
 #include <limits>
-#include <list>
 #include <locale>
 #include <memory>
 #include <optional>
@@ -28,8 +28,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -99,180 +97,6 @@ inline std::span<const int32_t> SequencePages(const KvPagePool& pool, uint64_t s
   return {view.page_ids, size_t(std::max(0, view.num_pages))};
 }
 
-// The recurrent states that the host keeps for one pool, under one byte budget. A grid payload belongs to a full page:
-// the pool holds its ID. An off-grid entry also holds the rows after its last full page. OffGridEntry needs
-// std::optional<PageKey> last_full_key and size_t charge.
-template <class OffGridEntry>
-class HostCheckpointStore {
- public:
-  using GridMap = std::unordered_map<uint64_t, std::vector<uint8_t>>;
-  using OffGridList = std::list<OffGridEntry>;  // most recently used first
-  using OffGridIterator = typename OffGridList::iterator;
-
-  HostCheckpointStore(size_t grid_entry_bytes, size_t cache_budget_bytes)
-      : grid_entry_bytes_(grid_entry_bytes), cache_budget_bytes_(cache_budget_bytes) {}
-
-  size_t GridEntryBytes() const noexcept { return grid_entry_bytes_; }
-  size_t CacheBudgetBytes() const noexcept { return cache_budget_bytes_; }
-  size_t GridCount() const noexcept { return grid_.size(); }
-  size_t GridLruSize() const noexcept { return grid_lru_.size(); }
-  size_t OffGridCount() const noexcept { return off_grid_.size(); }
-  size_t OffGridBytes() const noexcept { return off_grid_bytes_; }
-  size_t TotalBytes() const noexcept { return grid_.size() * grid_entry_bytes_ + off_grid_bytes_; }
-  const GridMap& Grid() const noexcept { return grid_; }
-  // The payloads that must replace an older file with the same page key. The spill writer removes the IDs it queued.
-  std::unordered_set<uint64_t>& Upgraded() noexcept { return upgraded_; }
-
-  uint64_t NextGridId() noexcept { return ++last_grid_id_; }
-  const std::vector<uint8_t>* FindGrid(uint64_t cid) const noexcept {
-    const auto it = grid_.find(cid);
-    return it == grid_.end() ? nullptr : &it->second;
-  }
-  // A resume is a use. Without this the LRU is insertion order, and a burst of new checkpoints evicts a shared prefix
-  // that every request resumes from.
-  void TouchGrid(uint64_t cid) { TouchCheckpointLru(grid_lru_, grid_lru_pos_, cid); }
-  struct RecycleScope {
-    HostCheckpointStore& store;
-    bool prev = false;
-    explicit RecycleScope(HostCheckpointStore& s) : store(s), prev(s.recycle_armed_) { store.recycle_armed_ = true; }
-    RecycleScope(const RecycleScope&) = delete;
-    RecycleScope& operator=(const RecycleScope&) = delete;
-    ~RecycleScope() {
-      store.recycle_armed_ = prev;
-      if (!prev) store.DropRecycledBuffer();
-    }
-  };
-  RecycleScope ArmBufferRecycle() noexcept { return RecycleScope(*this); }
-  // Reuses a superseded or evicted fixed-size checkpoint buffer to avoid mmap/page-fault churn
-  // on 30+ MiB recurrent states, releasing any spare buffer when RecycleScope exits.
-  std::vector<uint8_t> TakeCheckpointBuffer() {
-    if (recycled_buf_.size() == grid_entry_bytes_) return std::exchange(recycled_buf_, {});
-    return std::vector<uint8_t>(grid_entry_bytes_);
-  }
-  void DropRecycledBuffer() noexcept {
-    recycled_buf_.clear();
-    recycled_buf_.shrink_to_fit();
-  }
-
-  void EraseGrid(uint64_t cid) {
-    upgraded_.erase(cid);
-    if (const auto it = grid_.find(cid); it != grid_.end()) {
-      if (recycle_armed_ && recycled_buf_.empty() && it->second.size() == grid_entry_bytes_) {
-        recycled_buf_ = std::move(it->second);
-      }
-      grid_.erase(it);
-    }
-    if (const auto it = grid_lru_pos_.find(cid); it != grid_lru_pos_.end()) {
-      grid_lru_.erase(it->second);
-      grid_lru_pos_.erase(it);
-    }
-  }
-  void ReclaimEvicted(KvPagePool& pool) {
-    for (const auto& meta : pool.DrainEvictedGdpCheckpoints()) EraseGrid(meta.checkpoint_id);
-  }
-
-  // Returns false only for an optional payload that does not fit next to the pinned IDs and protected_off.
-  bool StoreGrid(uint64_t cid, std::vector<uint8_t> payload, std::span<const uint64_t> pinned = {},
-                 bool optional = false, const OffGridEntry* protected_off = nullptr) {
-    EraseGrid(cid);
-    const size_t budget = std::max<size_t>(cache_budget_bytes_, 4 * grid_entry_bytes_);
-    EvictFor(grid_entry_bytes_, budget, /*prefer_evict_off_grid=*/true, pinned, protected_off);
-    if (optional && TotalBytes() + grid_entry_bytes_ > budget) return false;
-    const auto pos = grid_lru_.insert(grid_lru_.end(), cid);
-    try {
-      grid_lru_pos_[cid] = pos;
-      grid_.emplace(cid, std::move(payload));
-    } catch (...) {
-      grid_lru_pos_.erase(cid);
-      grid_lru_.erase(pos);
-      throw;
-    }
-    return true;
-  }
-
-  // Entries can change in place. Only the methods below add, remove or recharge one.
-  OffGridList& OffGrid() noexcept { return off_grid_; }
-  const OffGridList& OffGrid() const noexcept { return off_grid_; }
-  void TouchOffGrid(OffGridIterator it) { off_grid_.splice(off_grid_.begin(), off_grid_, it); }
-  void InsertOffGrid(OffGridEntry entry) {
-    off_grid_.push_front(std::move(entry));
-    off_grid_bytes_ += off_grid_.front().charge;
-  }
-  OffGridIterator EraseOffGrid(OffGridIterator it) {
-    if (recycle_armed_ && recycled_buf_.empty()) TryRecycleOffGrid(*it);
-    off_grid_bytes_ -= it->charge;
-    return off_grid_.erase(it);
-  }
-  void RechargeOffGrid(OffGridIterator it, size_t charge) noexcept {
-    off_grid_bytes_ = off_grid_bytes_ - it->charge + charge;
-    it->charge = charge;
-  }
-
-  // Makes room for incoming bytes. The kind that holds more than half of the budget gives way first: an off-grid entry
-  // for a grid payload (prefer_evict_off_grid) and a grid payload for an off-grid entry.
-  void EvictFor(size_t incoming, size_t budget, bool prefer_evict_off_grid, std::span<const uint64_t> pinned = {},
-                const OffGridEntry* protected_off = nullptr) {
-    while (TotalBytes() + incoming > budget) {
-      if (prefer_evict_off_grid) {
-        if (off_grid_bytes_ > budget / 2 && EvictOldestOffGrid(protected_off)) continue;
-        if (EvictOldestGrid(pinned) || EvictOldestOffGrid(protected_off)) continue;
-      } else {
-        if (grid_.size() * grid_entry_bytes_ > budget / 2 && EvictOldestGrid(pinned)) continue;
-        if (EvictOldestOffGrid(protected_off) || EvictOldestGrid(pinned)) continue;
-      }
-      return;
-    }
-  }
-
-  // Drops off-grid entries whose last full page left both the pool and the disk: no prompt can reach them. Does work
-  // only after a cold eviction, after MarkPruneRecheck, or while an entry depends on a page on disk.
-  void PruneOrphans(const KvPagePool& pool, nemochonk::KvPageSpillStore* spill_store) {
-    PruneOrphanedOffGridCheckpoints(pool, spill_store, off_grid_, off_grid_bytes_, pruned_at_evictions_,
-                                    prune_recheck_);
-  }
-  // Call it when pages leave the pool without a cold eviction (a release that does not keep them).
-  void MarkPruneRecheck() noexcept { prune_recheck_ = true; }
-
- private:
-  void TryRecycleOffGrid(OffGridEntry& entry) noexcept {
-    if constexpr (requires(OffGridEntry& e) { e.gdp_bytes; }) {
-      if (entry.gdp_bytes.size() == grid_entry_bytes_) recycled_buf_ = std::move(entry.gdp_bytes);
-    } else if constexpr (requires(OffGridEntry& e) { e.kda_bytes; }) {
-      if (entry.kda_bytes.size() == grid_entry_bytes_) recycled_buf_ = std::move(entry.kda_bytes);
-    }
-  }
-  bool EvictOldestGrid(std::span<const uint64_t> pinned) {
-    const auto victim = std::find_if(grid_lru_.begin(), grid_lru_.end(), [&](uint64_t id) {
-      return std::find(pinned.begin(), pinned.end(), id) == pinned.end();
-    });
-    if (victim == grid_lru_.end()) return false;
-    EraseGrid(uint64_t(*victim));
-    return true;
-  }
-  bool EvictOldestOffGrid(const OffGridEntry* protected_off) {
-    for (auto it = off_grid_.end(); it != off_grid_.begin();) {
-      if (&*--it == protected_off) continue;
-      EraseOffGrid(it);
-      return true;
-    }
-    return false;
-  }
-
-  size_t grid_entry_bytes_;
-  size_t cache_budget_bytes_;
-  uint64_t last_grid_id_ = 0;
-  GridMap grid_;
-  std::list<uint64_t> grid_lru_;  // least recently used first
-  std::unordered_map<uint64_t, std::list<uint64_t>::iterator> grid_lru_pos_;
-  std::unordered_set<uint64_t> upgraded_;
-  OffGridList off_grid_;
-  size_t off_grid_bytes_ = 0;
-  uint64_t pruned_at_evictions_ = 0;
-  bool prune_recheck_ = false;
-  bool recycle_armed_ = false;
-  std::vector<uint8_t> recycled_buf_;
-};
-
 // The device work of one pool. RebindSequences uploads the new page tables of sequences whose pages moved.
 template <class S>
 concept KvSegmentStorage = requires(S& s, uint32_t segment, int32_t page, int rows, uint8_t* dst, const uint8_t* src,
@@ -292,7 +116,6 @@ class KvSegmentController {
   static constexpr double kNever = -1e9;
   static constexpr double kExpandBackoffSeconds = 5.0;
   static constexpr double kResizeStateSeconds = 5.0;  // how long the telemetry shows "expanding" or "shrinking"
-  static constexpr double kTightPsi = 10.0;
 
  public:
   using CheckpointStore = HostCheckpointStore<OffGridEntry>;
@@ -305,7 +128,7 @@ class KvSegmentController {
         idle_shrink_seconds_(config_.idle_shrink_seconds >= 0.0 ? config_.idle_shrink_seconds : 45.0),
         pool_(PoolConfig(config_)),
         admission_(pool_),
-        checkpoints_(grid_checkpoint_bytes, cache_budget_bytes) {
+        checkpoints_(pool_, grid_checkpoint_bytes, cache_budget_bytes) {
     NotePoolBytes();
     // GPU counters refresh on a background thread, never on the decode thread (#168).
     pressure_.StartGpuSampler();
@@ -437,6 +260,10 @@ class KvSegmentController {
     storage_.FreeSegment(*id);
     if (!pool_.FinalizeShrinkTailSegment(*id)) throw std::logic_error("retired KV segment still has pages");
     last_shrink_s_ = NoteResize();
+    if (retiring_from_pressure_) {
+      last_psi_shrink_s_ = last_shrink_s_;
+      retiring_from_pressure_ = false;
+    }
     return true;
   }
   // Returns true when this call freed one segment.
@@ -451,6 +278,7 @@ class KvSegmentController {
     // Without a disk no write completes, so a cold page must never enter Spilling.
     const auto shrink = pool_.BeginShrinkTailSegment(clk, allow_spill_cold && spill_store_ != nullptr, reason);
     if (!shrink.started) return false;
+    retiring_from_pressure_ = (reason == ShrinkReason::Pressure);
     // The pool has already moved the active pages. Copy and bind them before a disk write can fail. The two sets of pages
     // are disjoint: a spill reads the retiring segment, and a move writes outside it.
     try {
@@ -485,15 +313,17 @@ class KvSegmentController {
     TouchHighUsageIfNeeded();
     if (!pool_.CanShrinkTailSegment()) return;
     const HostPressureSample ps = pressure_.ReadFresh();
-    const auto psi_tight = [](const HostPressureSample& s) {
-      return s.psi_some_avg10.has_value() && *s.psi_some_avg10 >= kTightPsi;
-    };
-    if ((ps.valid && ps.host_available_bytes < config_.reserve_bytes) || psi_tight(ps)) {
+    if (nemochonk::HostBelowReserve(ps, config_.reserve_bytes)) {
       while (pool_.CanShrinkTailSegment() && ShrinkTailSegmentNow(/*allow_spill_cold=*/false, ShrinkReason::Pressure)) {
-        const HostPressureSample after = pressure_.ReadFresh();
-        if (after.valid && after.host_available_bytes >= config_.reserve_bytes && !psi_tight(after)) break;
+        if (!nemochonk::HostBelowReserve(pressure_.ReadFresh(), config_.reserve_bytes)) break;
       }
       return;
+    }
+    if (nemochonk::PsiContractionEligible(ps, config_.reserve_bytes, SegmentBytes()) &&
+        ElapsedSeconds() - last_psi_shrink_s_ >= nemochonk::kPsiShrinkCooldownSeconds) {
+      if (ShrinkTailSegmentNow(/*allow_spill_cold=*/false, ShrinkReason::Pressure) || pool_.HasRetiringSegment()) {
+        return;
+      }
     }
     if (idle_shrink_seconds_ > 0.0 && ElapsedSeconds() - last_high_usage_s_ >= idle_shrink_seconds_) {
       // Each shrink restarts the idle timer.
@@ -876,6 +706,8 @@ class KvSegmentController {
   double last_high_usage_s_ = 0.0;
   double last_expand_s_ = kNever;
   double last_shrink_s_ = kNever;
+  double last_psi_shrink_s_ = kNever;
+  bool retiring_from_pressure_ = false;
   double expand_backoff_until_s_ = kNever;
   bool pressure_ceiling_ = false;
   uint64_t cached_day_id_ = 0;

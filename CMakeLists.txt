@@ -6,7 +6,7 @@ if(WIN32)
 # (vcvars64) that hipcc needs, then configures and builds.
 #
 # Default build outputs:
-#   build/lib/crucible_nemochonk.dll      - NemoChonk v0.59.0 HIP plugin (gfx1151)
+#   build/lib/crucible_nemochonk.dll      - NemoChonk HIP plugin (gfx1151)
 #   build/crucible_grammar_helper.exe     - xgrammar compile worker
 #
 # Cache knobs: HIPCC, ROCM_PATH, TARGET_ARCH, OPT_LEVEL, NEMOCHONK_PREFILL_16K.

@@ -679,22 +679,34 @@ class KvPagePool {
     return nodes_[node_id].gdp_checkpoint;
   }
 
+  // The tree around a live node, for an owner that links its checkpoints. The children stay valid until the tree changes.
+  uint32_t NodeParent(uint32_t node_id) const { return nodes_.at(node_id).parent; }
+  std::span<const uint32_t> NodeChildren(uint32_t node_id) const { return nodes_.at(node_id).children; }
+  std::span<const int32_t> NodeTokens(uint32_t node_id) const { return nodes_.at(node_id).tokens; }
+
+  // The prefix-tree node of a sequence's full page, or kInvalidTreeNode if that page is not in the tree.
+  uint32_t SequenceBlockNode(uint64_t seq_id, size_t logical_full_page_index) const {
+    const auto it = sequences_.find(seq_id);
+    if (it == sequences_.end()) return kInvalidTreeNode;
+    const ActiveSequence& seq = it->second;
+    if (logical_full_page_index >= seq.tokens.size() / kKvPageTokens) return kInvalidTreeNode;
+    return pages_[static_cast<size_t>(seq.page_ids[logical_full_page_index])].tree_node;
+  }
+
   // The prefix-tree key of a sequence's full page, or nullopt if that page is not in the tree.
   std::optional<PageKey> SequenceBlockKey(uint64_t seq_id, size_t logical_full_page_index) const {
-    const auto it = sequences_.find(seq_id);
-    if (it == sequences_.end()) return std::nullopt;
-    const ActiveSequence& seq = it->second;
-    if (logical_full_page_index >= seq.tokens.size() / kKvPageTokens) return std::nullopt;
-    const uint32_t node_id = pages_[static_cast<size_t>(seq.page_ids[logical_full_page_index])].tree_node;
+    const uint32_t node_id = SequenceBlockNode(seq_id, logical_full_page_index);
     if (node_id == kInvalidTreeNode || !nodes_[node_id].alive) return std::nullopt;
     return nodes_[node_id].key;
   }
 
   // True while the prefix tree holds a page with this key. Leaves evict first, so a live node
   // implies that its whole prefix chain is live too.
-  bool HasPrefixKey(const PageKey& key) const {
+  bool HasPrefixKey(const PageKey& key) const { return FindNode(key) != kInvalidTreeNode; }
+  // The live node with this key, or kInvalidTreeNode.
+  uint32_t FindNode(const PageKey& key) const {
     const auto it = hash_index_.find(key);
-    return it != hash_index_.end() && nodes_[it->second].alive;
+    return it != hash_index_.end() && nodes_[it->second].alive ? it->second : kInvalidTreeNode;
   }
 
   // Queries the GDP checkpoint attached to a sequence's matched full page (if present).

@@ -7,6 +7,7 @@
 
 #include <array>
 #include <filesystem>
+#include <map>
 #include <random>
 #include <unistd.h>
 
@@ -137,6 +138,337 @@ void TestMatchedCheckpointStaysUntilTheFirstRow() {
   CHECK(rig.ctrl.CheckpointStoreSizeForTest() == 4 && rig.ctrl.CheckpointLruSizeForTest() == 4);
   for (int i = 1; i < 4; ++i) rig.ctrl.RestoreSlotRecurrentCheckpoint(i);
   CHECK(Throws<std::logic_error>([&] { rig.ctrl.RestoreSlotRecurrentCheckpoint(0); }));
+  rig.ctrl.Pool().CheckInvariants();
+}
+
+// The stored checkpoints of a text by position, and the position that each one links to. The position is 0 for no link. A
+// link to a checkpoint of another text or tenant throws.
+using Links = std::map<size_t, size_t>;
+Links LinksOf(const QsaUnifiedKvController& ctrl, const std::vector<int32_t>& ids, const StateTenant& tenant = kLocalTenant) {
+  const auto stored = ctrl.CheckpointLinksForTest();
+  const auto plan = ctrl.Pool().PlanPrefix(tenant, ids);
+  std::map<uint64_t, size_t> positions{{0, 0}};
+  Links links;
+  for (size_t block = 0; block < plan.matched_nodes.size(); ++block) {
+    const auto meta = ctrl.Pool().GetNodeGdpCheckpoint(plan.matched_nodes[block]);
+    if (!meta || !stored.contains(meta->checkpoint_id)) continue;
+    const size_t position = (block + 1) * kKvPageTokens;
+    links[position] = positions.at(stored.at(meta->checkpoint_id));
+    positions[meta->checkpoint_id] = position;
+  }
+  return links;
+}
+
+// Each checkpoint links to the nearest stored one before it in its text.
+bool NearestLinks(const Links& links) {
+  size_t last = 0;
+  for (const auto& [position, before] : links) {
+    if (before != last) return false;
+    last = position;
+  }
+  return true;
+}
+
+// Conversations of clients that share one slot. The state after a token depends on that token, so each restored
+// checkpoint also proves its content. A client sends its whole text again, with or without the last answer.
+struct Chats {
+  using Text = std::vector<int32_t>;
+  static constexpr size_t kLaunchRows = 16384;
+  Rig rig;
+  int32_t next_token = 1;
+  uint64_t request = 0;
+  explicit Chats(int checkpoints, int slots = 1) : rig(Options(checkpoints, slots)) {}
+  static QsaKvPoolOptions Options(int checkpoints, int slots) {
+    QsaKvPoolOptions opts = SmallPool(slots, 256, 16);
+    opts.cache_budget_bytes = uint64_t(checkpoints) * kStateBytes;
+    return opts;
+  }
+  void Add(Text& text, size_t tokens) {
+    for (const size_t end = text.size() + tokens; text.size() < end;) text.push_back(next_token++);
+  }
+  Text New(size_t tokens) {
+    Text text;
+    Add(text, tokens);
+    return text;
+  }
+  void Save(const Text& text, size_t tokens) {
+    const size_t end = tokens / kKvPageTokens * kKvPageTokens;
+    if (end == 0) return;
+    rig.slab.StampGdn(0, uint8_t(text[end - 1]));
+    rig.ctrl.SaveRecurrentCheckpointAt(0, end);
+  }
+  // Runs one request as the server does: a checkpoint at the end of each prefill launch, one near the end of the prompt
+  // and one near the end of the answer. Returns how many tokens of the prompt it computed.
+  size_t Ask(Text& text, size_t answer) {
+    const auto open = rig.Open(++request, 0, text);
+    CHECK(open.ok);
+    rig.ctrl.RestoreSlotRecurrentCheckpoint(0);
+    if (open.matched_tokens) CHECK(rig.slab.ReadGdn(0)[0] == uint8_t(text[open.matched_tokens - 1]));
+    const size_t computed = text.size() - open.matched_tokens;
+    const size_t cut = (text.size() - 1) / kKvPageTokens * kKvPageTokens;
+    for (size_t row = open.matched_tokens; row < cut;) {
+      row = std::min(row + kLaunchRows, cut);
+      rig.ctrl.CanonicalizeCompleted(0, row);
+      Save(text, row);
+    }
+    rig.ctrl.CanonicalizeCompleted(0, text.size());
+    Text reply;
+    Add(reply, answer);
+    text.insert(text.end(), reply.begin(), reply.end());
+    CHECK(rig.ctrl.CommitDecodeTokens(0, reply).outcome == QsaCommitOutcome::Ok);
+    Save(text, text.size());
+    rig.ctrl.ReleaseSlot(0, text.size(), /*keep_in_cache=*/true);
+    CHECK(rig.ctrl.CheckpointOrderSoundForTest());
+    return computed;
+  }
+};
+
+// One conversation waits while another one takes 40 messages. The store holds the checkpoints of 14 messages, and all
+// pages of both stay in the pool. The next message of the first conversation must not start again from its first token or
+// from an earlier launch, also when its client leaves out the last answer.
+void TestIdleConversationKeepsItsCheckpoint() {
+  for (const bool resends_answer : {true, false}) {
+    Chats chats(28);
+    const auto next = [&](Chats::Text& text, size_t tokens, size_t answer) {
+      if (!resends_answer) text.resize(text.size() - answer);
+      chats.Add(text, tokens);
+      return chats.Ask(text, answer);
+    };
+    auto idle = chats.New(88920), busy = chats.New(58152);
+    CHECK(chats.Ask(idle, 130) == 88920 && chats.Ask(busy, 130) == 58152);
+    for (int message = 0; message < 40; ++message) CHECK(next(busy, 1500, 130) <= 1500 + kKvPageTokens);
+    CHECK(chats.rig.ctrl.CheckpointStoreSizeForTest() == 28 && chats.rig.ctrl.Pool().Stats().cold_evictions == 0);
+    CHECK(next(idle, 50, 130) <= 50 + 130 + kKvPageTokens);
+    CHECK(next(busy, 1500, 130) <= 1500 + kKvPageTokens);
+    chats.rig.ctrl.Pool().CheckInvariants();
+  }
+}
+
+// Conversations start with the same tokens: a system prompt and tools. The checkpoint at the end of that start is far
+// before the end of each of them, but clients come back to it. A new conversation must not compute the start again.
+void TestSharedStartKeepsItsCheckpoint() {
+  Chats chats(12);
+  const auto start = chats.New(10240);
+  std::array<Chats::Text, 2> open_chats;
+  for (auto& text : open_chats) {
+    text = start;
+    chats.Ask(text, 10);
+    text.resize(start.size());
+    chats.Add(text, 30000);
+    chats.Ask(text, 130);
+  }
+  for (int message = 0; message < 60; ++message) {
+    chats.Add(open_chats[1], 300);
+    CHECK(chats.Ask(open_chats[1], 130) <= 300 + kKvPageTokens);
+  }
+  auto fresh = start;
+  chats.Add(fresh, 100);
+  CHECK(chats.Ask(fresh, 10) <= 100 + kKvPageTokens);
+}
+
+// The same, but a long conversation saves its checkpoints before a request ends at the shared start. The checkpoint of the
+// start then comes between stored ones, and the later ones must link to it. Without that, the store takes the start for
+// an early part of one conversation and drops it.
+void TestSharedStartSavedLateKeepsItsCheckpoint() {
+  Chats chats(12);
+  const auto start = chats.New(10240);
+  auto first = start;
+  chats.Add(first, 30000);
+  chats.Ask(first, 130);
+  auto second = start;
+  chats.Add(second, 1);
+  chats.Ask(second, 10);
+  CHECK(LinksOf(chats.rig.ctrl, first).at(16384) == 10240);
+  second.resize(start.size());
+  for (int message = 0; message < 60; ++message) {
+    chats.Add(second, 300);
+    CHECK(chats.Ask(second, 130) <= 300 + kKvPageTokens);
+    CHECK(LinksOf(chats.rig.ctrl, start).contains(10240));
+  }
+  auto fresh = start;
+  chats.Add(fresh, 100);
+  CHECK(chats.Ask(fresh, 10) <= 100 + kKvPageTokens);
+}
+
+// Short requests that no client continues fill the store. A long conversation saves more tokens than any of them.
+void TestShortRequestsKeepALongConversation() {
+  Chats chats(8);
+  auto chat = chats.New(20000);
+  chats.Ask(chat, 130);
+  for (int i = 0; i < 60; ++i) {
+    auto quick = chats.New(200);
+    CHECK(chats.Ask(quick, 70) == 200);
+  }
+  chats.Add(chat, 50);
+  CHECK(chats.Ask(chat, 130) <= 50 + 130 + kKvPageTokens);
+}
+
+// The age counts too. Three conversations take turns among older ones that save more tokens each. They compute less
+// than three of their own messages for each new one. Without the age, each message starts again from the first token.
+void TestOldConversationsLeaveTheStore() {
+  Chats chats(12);
+  for (int i = 0; i < 12; ++i) {
+    auto older = chats.New(4000 + 64 * size_t(i));
+    chats.Ask(older, 70);
+  }
+  std::array<Chats::Text, 3> turns;
+  for (auto& text : turns) {
+    text = chats.New(1000);
+    chats.Ask(text, 70);
+  }
+  size_t computed = 0;
+  for (int i = 0; i < 60; ++i) {
+    auto& text = turns[size_t(i) % turns.size()];
+    chats.Add(text, 100);
+    computed += chats.Ask(text, 70);
+  }
+  CHECK(computed < 60 * 3 * (100 + 70));
+}
+
+// When a checkpoint leaves, the next one of the same text saves its tokens too. Without that, the store would drop the
+// parts of a long text one by one.
+void TestTheNextCheckpointTakesOverTheTokens() {
+  Rig rig(SmallPool(1, 64, 1));
+  const auto text = MakeTokens(1, 640);
+  const auto matched = [&](std::vector<int32_t> ids) {
+    ids.push_back(7);
+    const size_t tokens = rig.Open(100, 0, ids).matched_tokens;
+    rig.ctrl.ReleaseSlot(0, tokens, /*keep_in_cache=*/true);
+    return tokens;
+  };
+  CHECK(rig.Open(1, 0, text).ok);
+  rig.Write(0, 320, 1);
+  rig.Write(0, 640, 2);
+  rig.ctrl.ReleaseSlot(0, 640, /*keep_in_cache=*/true);
+  for (int i = 0; i < 4; ++i) rig.Seed(uint64_t(2 + i), MakeTokens(1000 * (i + 1), 384), uint8_t(3 + i));
+  CHECK(rig.ctrl.CheckpointStoreSizeForTest() == 4 && rig.ctrl.CheckpointOrderSoundForTest());
+  CHECK(matched(MakeTokens(1, 320)) == 0 && matched(text) == 640);
+  CHECK(matched(MakeTokens(1000, 384)) == 0 && matched(MakeTokens(2000, 384)) == 384);
+}
+
+// A checkpoint can come back between two stored ones: a client computes its block again, or an open loads it from the SSD.
+// The later one then links to it, and saves only the tokens after it.
+void TestACheckpointThatComesBackGetsItsPlace() {
+  for (const bool from_disk : {false, true}) {
+    DiskRig disk(SmallPool(1, 64, 1), "qwen4-relink");
+    Rig& rig = disk.rig;
+    const auto text = MakeTokens(1, 192);
+    const auto matched = [&](size_t tokens) {
+      std::vector<int32_t> ids(text.begin(), text.begin() + long(tokens));
+      ids.push_back(7);
+      const size_t found = rig.Open(100, 0, ids).matched_tokens;
+      rig.ctrl.ReleaseSlot(0, found, /*keep_in_cache=*/true);
+      return found;
+    };
+    CHECK(rig.Open(1, 0, text).ok);
+    for (const size_t rows : {64, 128, 192}) rig.Write(0, rows, uint8_t(rows));
+    rig.ctrl.ReleaseSlot(0, 192, /*keep_in_cache=*/true);
+    CHECK((LinksOf(rig.ctrl, text) == Links{{64, 0}, {128, 64}, {192, 128}}));
+    if (from_disk) rig.ctrl.FlushSpills();
+    CHECK(matched(64) == 64 && matched(192) == 192);
+    rig.Seed(2, MakeTokens(1000, 64), 2);
+    rig.Seed(3, MakeTokens(2000, 640), 3);
+    CHECK((LinksOf(rig.ctrl, text) == Links{{64, 0}, {192, 64}}));
+
+    CHECK(matched(64) == 64 && matched(192) == 192);
+    if (from_disk) CHECK(matched(128) == 128);
+    else rig.Seed(4, {text.begin(), text.begin() + 128}, 128);
+    CHECK((LinksOf(rig.ctrl, text) == Links{{64, 0}, {128, 64}, {192, 128}}));
+    CHECK(rig.ctrl.CheckpointOrderSoundForTest());
+    rig.ctrl.Pool().CheckInvariants();
+  }
+}
+
+// Saves, matches, evictions and SSD reloads in random order. Two tenants use the same texts, and the texts share their
+// starts. After each step, each checkpoint links to the nearest stored one before it in its text and tenant.
+void TestLinksFollowTheTreeInEachOrder() {
+  constexpr size_t kBlocks = 5;
+  std::array<StateTenant, 2> tenants{kLocalTenant, kLocalTenant};
+  tenants[1][0] = 1;
+  std::vector<std::vector<int32_t>> texts;  // the first and the third block have two versions
+  for (int version = 0; version < 4; ++version) {
+    auto& text = texts.emplace_back();
+    for (size_t block = 0; block < kBlocks; ++block) {
+      const int kind = block < 1 ? version / 2 : block < 2 ? 0 : version % 2;
+      const auto ids = MakeTokens(1000 * int(block + 1) + 100 * kind, kKvPageTokens);
+      text.insert(text.end(), ids.begin(), ids.end());
+    }
+  }
+  size_t between = 0, reloads = 0;
+  for (uint32_t seed = 0; seed < 24; ++seed) {
+    std::mt19937 rng(seed);
+    const auto pick = [&](size_t n) { return size_t(rng()) % n; };
+    const bool with_disk = seed % 4 == 0;
+    auto opts = SmallPool(2, 24, 1);
+    opts.cache_budget_bytes = (4 + seed % 3) * kStateBytes;
+    DiskRig::Folder folder("qwen4-links");
+    Rig rig(with_disk ? DiskRig::WithDisk(opts, folder.path) : opts);
+    for (uint64_t step = 1; step <= 150; ++step) {
+      const int slot = int(pick(2));
+      if (pick(8) == 0) rig.ctrl.SpillColdPages(1 + pick(3));
+      if (with_disk && pick(4) == 0) rig.ctrl.FlushSpills();
+      if (rig.ctrl.SlotActive(slot)) {
+        rig.ctrl.ReleaseSlot(slot, 0, /*keep_in_cache=*/pick(8) != 0);
+      } else {
+        const StateTenant& tenant = tenants[pick(2)];
+        const auto& text = texts[pick(texts.size())];
+        std::vector<int32_t> ids(text.begin(), text.begin() + long((1 + pick(kBlocks)) * kKvPageTokens));
+        const auto stored = rig.ctrl.CheckpointLinksForTest().size();
+        const size_t limit = pick(3) ? ids.size() - 1 : pick(ids.size());
+        const auto open = rig.ctrl.OpenRequest(step, slot, step, tenant, ids, {}, "auto", limit);
+        reloads += rig.ctrl.CheckpointLinksForTest().size() > stored;
+        if (!open.ok) continue;
+        for (size_t rows = open.matched_tokens + kKvPageTokens; pick(4) && rows <= ids.size(); rows += kKvPageTokens) {
+          if (pick(2)) rig.Write(slot, rows, uint8_t(step));
+          const auto links = LinksOf(rig.ctrl, text, tenant);
+          between += links.contains(rows) && links.rbegin()->first > rows;
+        }
+      }
+      CHECK(rig.ctrl.CheckpointOrderSoundForTest());
+      for (const auto& tenant : tenants)
+        for (const auto& text : texts) CHECK(NearestLinks(LinksOf(rig.ctrl, text, tenant)));
+    }
+    rig.ctrl.Pool().CheckInvariants();
+  }
+  CHECK(between > 100 && reloads > 10);
+}
+
+// Equal checkpoints leave in the order of their last use. A match counts as a use.
+void TestEqualCheckpointsLeaveInOrderOfUse() {
+  Rig rig(SmallPool(1, 64, 1));
+  const auto ids = [](int i) { return MakeTokens(1000 * i, 128); };
+  const auto matched = [&](std::vector<int32_t> text) {
+    text.push_back(7);
+    const size_t tokens = rig.Open(100, 0, text).matched_tokens;
+    rig.ctrl.ReleaseSlot(0, tokens, /*keep_in_cache=*/true);
+    return tokens;
+  };
+  for (int i = 1; i <= 4; ++i) rig.Seed(uint64_t(i), ids(i), uint8_t(i));
+  CHECK(matched(ids(1)) == 128 && matched(ids(4)) == 128);
+  for (int i = 5; i <= 7; ++i) rig.Seed(uint64_t(i), MakeTokens(1000 * i, 640), uint8_t(i));
+  CHECK(matched(ids(4)) == 128);
+  for (int i = 1; i <= 3; ++i) CHECK(matched(ids(i)) == 0);
+}
+
+// A slot can load the checkpoint that its open matched until its first own row. That comes before tokens and age: here
+// each other checkpoint saves ten times as many tokens.
+void TestCheckpointInUseStaysWhateverItSaves() {
+  Rig rig(SmallPool(2, 128, 1));
+  auto small = MakeTokens(10, 64);
+  rig.Seed(1, small, 1);
+  small.push_back(7);
+  CHECK(rig.Open(2, 1, small).matched_tokens == 64);
+  for (int i = 0; i < 8; ++i) {
+    rig.Seed(uint64_t(10 + i), MakeTokens(1000 * (i + 1), 640), uint8_t(10 + i));
+    CHECK(rig.ctrl.CheckpointStoreSizeForTest() == size_t(std::min(i + 2, 4)));
+    CHECK(rig.ctrl.CheckpointOrderSoundForTest());
+  }
+  rig.ctrl.RestoreSlotRecurrentCheckpoint(1);
+  CHECK(rig.slab.ReadGdn(1)[0] == 1);
+  rig.ctrl.CanonicalizeCompleted(1, 65);
+  rig.Seed(20, MakeTokens(20000, 640), 20);
+  rig.ctrl.ReleaseSlot(1, 65, /*keep_in_cache=*/true);
+  CHECK(rig.Open(21, 1, small).matched_tokens == 0 && rig.ctrl.CheckpointStoreSizeForTest() == 4);
   rig.ctrl.Pool().CheckInvariants();
 }
 
@@ -346,12 +678,163 @@ void TestRetainedPrefixFieldsRoundTrip() {
     CHECK(!RetainedPrefix::FromFields(bad, untouched) && untouched.Clean());
 }
 
+// Issue #489: QsaUnifiedKvController shares the same reserve-deficit vs rate-limited PSI contraction policy.
+void TestPsiContractionPolicy() {
+  auto make_opts = [] {
+    auto opts = SmallPool(2, 4, 4);
+    opts.reserve_bytes = 1024;  // 4 segments (256 B each); headroom band ends at 2048 B
+    opts.idle_shrink_seconds = 0.0;
+    return opts;
+  };
+  auto fill_four_cold = [](Rig& rig) {
+    rig.Seed(1, MakeTokens(10, 16 * kKvPageTokens), 1);
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 4 && rig.ctrl.Pool().Counts().cold_cached_pages == 16);
+  };
+  auto sample = [](uint64_t avail, std::optional<double> psi_some, std::optional<double> psi_full = std::nullopt) {
+    auto s = HostWith(avail);
+    s.psi_some_avg10 = psi_some;
+    s.psi_full_avg10 = psi_full;
+    return s;
+  };
+
+  // MemAvailable deficit drains immediately until recovered, even while PSI some avg10 remains high.
+  {
+    const auto opts = make_opts();
+    Rig rig(opts);
+    fill_four_cold(rig);
+    rig.ctrl.SetHostPressureOverrideForTest(std::nullopt);
+    rig.ctrl.SetHostPressureProbeForTest([&] {
+      const uint32_t freed = 4 - rig.ctrl.Pool().AllocatedSegments();
+      return sample(opts.reserve_bytes - 512 + uint64_t(freed) * 256, 25.0);
+    });
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 2);
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 2);
+  }
+
+  // High psi_some_avg10 with plentiful MemAvailable does not evict; within headroom band it respects cooldown.
+  {
+    const auto opts = make_opts();
+    Rig rig(opts);
+    fill_four_cold(rig);
+    rig.ctrl.SetHostPressureOverrideForTest(sample(uint64_t(1) << 40, 35.0));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 4 && rig.ctrl.Pool().Stats().cold_evictions == 0);
+
+    rig.ctrl.SetHostPressureOverrideForTest(sample(opts.reserve_bytes + 512, 15.0));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 3);
+    rig.ctrl.AdvanceTimeForTest(std::chrono::seconds(5));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 3);
+    rig.ctrl.AdvanceTimeForTest(std::chrono::seconds(6));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 2);
+
+    // Host-wide psi_full_avg10 >= 10.0 contracts with plentiful MemAvailable once cooldown elapses.
+    rig.ctrl.SetHostPressureOverrideForTest(sample(uint64_t(1) << 40, 25.0, 10.0));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 2);
+    rig.ctrl.AdvanceTimeForTest(std::chrono::seconds(11));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 1);
+  }
+
+  // Idle contraction still proceeds during the 10s PSI cooldown when idle_shrink_seconds < 10.0,
+  // and manual shrinks do not arm the PSI cooldown.
+  {
+    auto opts = make_opts();
+    opts.idle_shrink_seconds = 2.0;
+    Rig rig(opts);
+    CHECK(rig.Open(1, 0, MakeTokens(10, 16 * kKvPageTokens)).ok);
+    rig.ctrl.ReleaseSlot(0, 16 * kKvPageTokens, /*keep_in_cache=*/false);
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 4);
+    rig.ctrl.SetHostPressureOverrideForTest(sample(opts.reserve_bytes + 512, 15.0));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 3);
+    rig.ctrl.AdvanceTimeForTest(std::chrono::seconds(3));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 2);
+  }
+  {
+    const auto opts = make_opts();
+    Rig rig(opts);
+    fill_four_cold(rig);
+    CHECK(rig.ctrl.ShrinkTailSegmentNow(/*allow_spill_cold=*/false));
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 3);
+    rig.ctrl.SetHostPressureOverrideForTest(sample(opts.reserve_bytes + 512, 15.0));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 2);
+  }
+
+  // Async retiring segment with an in-flight SSD spill arms the 10s PSI cooldown when finalization completes
+  // (both for PSI-only contraction and for a HostBelowReserve deficit that recovers to >= reserve_bytes).
+  {
+    auto opts = make_opts();
+    opts.state_disk_write_delay_ms = 120;
+    DiskRig disk(opts, "qwen4-psi-async");
+    Rig& rig = disk.rig;
+    rig.Seed(1, MakeTokens(10, 14 * kKvPageTokens), 1);
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 4 && rig.ctrl.Pool().Counts().cold_cached_pages == 14);
+    CHECK(rig.ctrl.SpillColdPages(1) == 1 && rig.ctrl.Pool().Counts().spilling_pages == 1);
+    rig.ctrl.SetHostPressureOverrideForTest(sample(opts.reserve_bytes + 512, 15.0));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().HasRetiringSegment() && rig.ctrl.Pool().AllocatedSegments() == 4);
+    rig.ctrl.SpillStore()->Flush();
+    rig.ctrl.TickMaintenance();
+    CHECK(!rig.ctrl.Pool().HasRetiringSegment() && rig.ctrl.Pool().AllocatedSegments() == 3);
+    // Immediate follow-up tick must respect the 10s cooldown armed on finalization.
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 3);
+    rig.ctrl.AdvanceTimeForTest(std::chrono::seconds(11));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 2);
+    rig.ctrl.FlushSpills();
+    rig.ctrl.Pool().CheckInvariants();
+  }
+  {
+    auto opts = make_opts();
+    opts.state_disk_write_delay_ms = 120;
+    DiskRig disk(opts, "qwen4-deficit-async");
+    Rig& rig = disk.rig;
+    rig.Seed(1, MakeTokens(10, 14 * kKvPageTokens), 1);
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 4 && rig.ctrl.Pool().Counts().cold_cached_pages == 14);
+    CHECK(rig.ctrl.SpillColdPages(1) == 1 && rig.ctrl.Pool().Counts().spilling_pages == 1);
+    rig.ctrl.SetHostPressureOverrideForTest(std::nullopt);
+    rig.ctrl.SetHostPressureProbeForTest([&] {
+      const uint64_t avail = rig.ctrl.Pool().AllocatedSegments() == 4 ? opts.reserve_bytes - 256 : opts.reserve_bytes;
+      return sample(avail, 25.0);
+    });
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().HasRetiringSegment() && rig.ctrl.Pool().AllocatedSegments() == 4);
+    rig.ctrl.SpillStore()->Flush();
+    rig.ctrl.TickMaintenance();
+    CHECK(!rig.ctrl.Pool().HasRetiringSegment() && rig.ctrl.Pool().AllocatedSegments() == 3);
+    // MemAvailable recovered on async finalize; decaying avg10 EWMA must not drop another segment immediately.
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 3);
+    rig.ctrl.FlushSpills();
+    rig.ctrl.Pool().CheckInvariants();
+  }
+}
+
 }  // namespace
 
 int main() {
   const std::pair<const char*, void (*)()> tests[] = {
       {"NoPromotionAfterAStop", TestNoPromotionAfterAStop},
       {"MatchedCheckpointStaysUntilTheFirstRow", TestMatchedCheckpointStaysUntilTheFirstRow},
+      {"IdleConversationKeepsItsCheckpoint", TestIdleConversationKeepsItsCheckpoint},
+      {"SharedStartKeepsItsCheckpoint", TestSharedStartKeepsItsCheckpoint},
+      {"SharedStartSavedLateKeepsItsCheckpoint", TestSharedStartSavedLateKeepsItsCheckpoint},
+      {"ShortRequestsKeepALongConversation", TestShortRequestsKeepALongConversation},
+      {"OldConversationsLeaveTheStore", TestOldConversationsLeaveTheStore},
+      {"TheNextCheckpointTakesOverTheTokens", TestTheNextCheckpointTakesOverTheTokens},
+      {"ACheckpointThatComesBackGetsItsPlace", TestACheckpointThatComesBackGetsItsPlace},
+      {"LinksFollowTheTreeInEachOrder", TestLinksFollowTheTreeInEachOrder},
+      {"EqualCheckpointsLeaveInOrderOfUse", TestEqualCheckpointsLeaveInOrderOfUse},
+      {"CheckpointInUseStaysWhateverItSaves", TestCheckpointInUseStaysWhateverItSaves},
       {"ReleaseUploadsNoPageTable", TestReleaseUploadsNoPageTable},
       {"FailedSegmentFreeCanRunAgain", TestFailedSegmentFreeCanRunAgain},
       {"AppendedPromptCountsItsTokensOnce", TestAppendedPromptCountsItsTokensOnce},
@@ -363,6 +846,7 @@ int main() {
       {"RefusedForkLeavesThePrefixUnproven", TestRefusedForkLeavesThePrefixUnproven},
       {"RepeatedPromptWritesItsCheckpointOnce", TestRepeatedPromptWritesItsCheckpointOnce},
       {"RetainedPrefixFieldsRoundTrip", TestRetainedPrefixFieldsRoundTrip},
+      {"PsiContractionPolicy", TestPsiContractionPolicy},
   };
   // With CRUCIBLE_TEST_ONLY, one test runs: a failed CHECK ends the process, so this shows each failure of an old tree.
   const char* const only = std::getenv("CRUCIBLE_TEST_ONLY");

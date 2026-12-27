@@ -133,11 +133,12 @@ impl Batch {
         entry.stepped = old.stepped;
         entry.initial_prefill_rows = Some(follow.ids_len() - cached);
         self.active.insert(id, entry);
+        follow.show_admitted(cached);
         self.slot_lru.record_progress(id, follow.ids_len().max(0) as u64, mono);
         follow.set_session_key(id);
         follow.set_wire_cache_control(follow.payload.fields.get("cache_control").and_then(Value::as_str));
         follow.with_turn(|turn| {
-            turn.insert("request_id".into(), id_value(id));
+            turn.insert("request_id".into(), id_value(old.shown_id(id)));
             turn.insert("t_admit".into(), Value::Float(start));
             turn.insert("t_first_gpu".into(), Value::Float(start));
             turn.insert("queued".into(), Value::Bool(false));
@@ -155,7 +156,8 @@ impl Batch {
         let start = self.now();
         let _guard = self.note_in_flight("append", started, |other| other == id);
         let mut line = format!(r#"{{"op":"append","request_id":{id}"#);
-        if let Some(prompt) = follow.and_then(|f| f.payload.prompt.as_ref()) {
+        let bare = follow.and_then(|f| f.bare_payload());
+        if let Some(prompt) = bare.as_ref().or(follow.map(|f| &f.payload)).and_then(|p| p.prompt.as_ref()) {
             line.push_str(r#","request":"#);
             line.push_str(prompt.line());
         }
@@ -200,7 +202,7 @@ impl Batch {
                     // A grammar that compiles and a full pool are normal: the usual path waits for them.
                     let text = error.and_then(Value::as_str);
                     if !constraint::pending(text) && !text.is_some_and(|t| t.starts_with("kv_pool_busy:")) {
-                        self.shared.emit(&lines::engine_error_line_now(&id_value(id), "append", error, true));
+                        self.shared.emit(&lines::engine_error_line_now(&self.logged_id(id), "append", error, true));
                     }
                 }
                 _ => return protocol("The engine rejected the batch command. Check its stderr log."),
@@ -306,6 +308,7 @@ mod tests {
         entry.generated_tokens = vec![10, 11];
         entry.count = 2;
         s.batch.active.insert(1, entry);
+        first.turn_set("request_id", id_value(5));
 
         let follow = follow_for(&first, &[1, 2, 10, 11, 99], 4);
         enqueue_append(&s.batch.shared, &follow).unwrap();
@@ -319,5 +322,42 @@ mod tests {
         let live = &s.batch.active[&1];
         assert!(live.stepped, "Batch::append must preserve old.stepped");
         assert!(live.last_step.is_none(), "Batch::append must leave last_step as None");
+        let shown = follow.turn_get("request_id");
+        assert_eq!(as_id(shown.as_ref()), Some(5), "the answer has the ID that the request shows");
+    }
+
+    /// The output so far has no grammar, so the rest of the reply goes without the implicit one.
+    #[test]
+    fn append_goes_without_a_grammar_that_the_first_job_dropped() {
+        let implicit = |ids: &[i64], after: Option<Arc<SchedJob>>| {
+            let fields = crate::dict! {"ids" => crate::pyval::ints(ids), "max_tokens" => 4_i64,
+                "constraint" => v(r#"{"kind": "structural_tag"}"#), "constraint_from" => 2_i64};
+            let (payload, _) = crate::sched::payload::Payload::prepare(fields, ids);
+            let mut parts = JobParts::new(payload.fields, 0.0);
+            (parts.after, parts.implicit_constraint) = (after, true);
+            SchedJob::with_prompt(parts, payload.prompt)
+        };
+        for dropped in [false, true] {
+            let mut s = scripted();
+            let first = implicit(&[1, 2], None);
+            assert!(!dropped || first.drop_implicit_constraint());
+            let mut entry = LiveRequest::new(first.clone());
+            (entry.generation, entry.slot_context, entry.count) = (7, 64, 2);
+            (entry.held, entry.generated_tokens) = (Some(0.0), vec![10, 11]);
+            s.batch.active.insert(1, entry);
+            enqueue_append(&s.batch.shared, &implicit(&[1, 2, 10, 11, 99], Some(first))).unwrap();
+            s.link.respond(|_| {
+                vec![
+                    v(r#"{"event":"opened","request_id":1,"slot_generation":7,"slot_context":64,"cached_tokens":3}"#),
+                    v(r#"{"event":"batch_end","op":"append"}"#),
+                ]
+            });
+            assert!(s.batch.serve_held().unwrap());
+            let commands = s.link.commands();
+            let request = commands.last().and_then(|c| c.get("request")).expect("an append with a request");
+            for field in ["constraint", "constraint_from"] {
+                assert_eq!(request.get(field).is_none(), dropped, "{field}");
+            }
+        }
     }
 }

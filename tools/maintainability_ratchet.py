@@ -101,7 +101,6 @@ FUNC_LOC_CEILINGS: dict[tuple[str, str], int] = {
     ('rust/crucible-server/src/cli/native_tokenizer.rs', 'load'): 221,
     ('rust/crucible-server/src/cli/self_update.rs', 'execute_update'): 157,
     ('rust/crucible-server/src/cli/self_update.rs', 'stage_and_swap'): 202,
-    ('rust/crucible-server/src/handler.rs', 'complete'): 162,
     ('rust/crucible-server/src/response.rs', 'conclude'): 157,
     ('rust/crucible-server/src/rpc.rs', 'control_op'): 163,
     ('rust/crucible-server/src/sched/batch_backend.rs', 'start_inner'): 167,
@@ -141,9 +140,9 @@ FFI_CLONE_PAIR_CEILINGS: dict[tuple[str, str], int] = {
     ('engine/ffi/glm5next_ffi.hip', 'engine/ffi/muse_glimmer_ffi.hip'): 81,
     ('engine/ffi/inkling2_backend.h', 'engine/ffi/inkling2_ffi.hip'): 116,
     ('engine/ffi/inkling2_backend.h', 'engine/ffi/muse_glimmer_backend.h'): 74,
-    ('engine/ffi/inkling2_backend.h', 'engine/ffi/muse_glimmer_ffi.hip'): 61,
+    ('engine/ffi/inkling2_backend.h', 'engine/ffi/muse_glimmer_ffi.hip'): 52,
     ('engine/ffi/inkling2_ffi.hip', 'engine/ffi/muse_glimmer_backend.h'): 46,
-    ('engine/ffi/inkling2_ffi.hip', 'engine/ffi/muse_glimmer_ffi.hip'): 248,
+    ('engine/ffi/inkling2_ffi.hip', 'engine/ffi/muse_glimmer_ffi.hip'): 239,
     ('engine/ffi/muse_glimmer_backend.h', 'engine/ffi/muse_glimmer_ffi.hip'): 60,
 }
 

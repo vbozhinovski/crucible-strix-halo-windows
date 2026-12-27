@@ -854,10 +854,42 @@ void Stage(Fixture& f, const Ids& starts, const Ids& counts, bool sparse, int ba
   Check(hipMemset(f.At(f.w.attention), 0xff, b.rows * f.w.attention.stride_bytes));
 }
 
+// Compare the merged latent, before W_V can hide a changed query. Give the
+// scalar F32 fallback exactly the same dense W_K as the F16 kernel.
+void TestAbsorbOrder(const Attention& model) {
+  constexpr int h = kHeadsSwa - 1, rows = 13, count = kHeadsSwa * kExpanded * kKvLora;
+  Fixture f(rows, 1, 1);
+  auto fast = model.swa, ref = model.swa;
+  auto* half = f.d.Alloc<uint16_t>(count, true);
+  auto* full = f.d.Alloc<float>(count, true);
+  fast.kvb.weight_f16 = half;
+  ref.kvb.weight_f16 = nullptr;
+  ref.kvb.weight_f32 = full;
+  Vec weights(kNope * kKvLora);
+  for (int i = 0; i < int(weights.size()); ++i) weights[i] = ((53 * i + 17) % 1021 - 510) / 8192.f;
+  // The first three products sum to zero in order. Reassociation can keep
+  // the second product. Fusing the third multiply and add leaves -0.25.
+  std::fill_n(weights.begin(), kKvLora, 8192.f);
+  std::fill_n(weights.begin() + 2 * kKvLora, kKvLora, -24576.f);
+  Words bits(weights.size());
+  std::transform(weights.begin(), weights.end(), bits.begin(), codec::F32ToHalfBits);
+  f.d.Upload(half + h * kExpanded * kKvLora, bits);
+  f.d.Upload(full + h * kExpanded * kKvLora, weights);
+  for (int n : {1, rows}) {  // Single row, full tile and partial tile.
+    Stage(f, {0}, {n}, false);
+    for (int r = 0; r < n; ++r)
+      f.d.Upload(f.At(f.w.query) + r * Stride(f.w.query) + h * kQkHead, std::array{1024.f, 1.f, 1024.f / 3});
+    RunHy4MlaAbsorbedTu(ref, 2, f.p);
+    const auto expected = f.Read(f.w.absorbed, kHeadsSwa * kKvLora, 0, n);
+    RunHy4MlaAbsorbedTu(fast, 2, f.p);
+    Same("dense query absorption", f.Read(f.w.absorbed, kHeadsSwa * kKvLora, 0, n), expected);
+  }
+}
+
 // The one-tap weights cannot detect a different reduction order. Use a dense
 // W_V on the last head and replay the wave's FP32 sums from the merged latent.
 void TestValueOrder(const Attention& model) {
-  constexpr int h = kHeadsSwa - 1, rows = 13;
+  constexpr int h = kHeadsSwa - 1, rows = 17;
   Fixture f(rows, 1, 1);
   auto w = model.swa;
   auto* kvb = f.d.Alloc<uint16_t>(kHeadsSwa * kExpanded * kKvLora, true);
@@ -869,7 +901,7 @@ void TestValueOrder(const Attention& model) {
     bits[i] = codec::F32ToHalfBits(weights[i]);
   }
   f.d.Upload(kvb + (h * kExpanded + kNope) * kKvLora, bits);
-  for (int n : {1, rows}) {  // Single row, full tile and partial tile.
+  for (int n : {1, 4, 8, rows}) {  // Single row, partial wave group and two complete tiles with a tail.
     Stage(f, {0}, {n}, false);
     Check(hipMemset(f.At(f.w.gate), 0, n * f.w.gate.stride_bytes));
     RunHy4MlaAbsorbedTu(w, 2, f.p);
@@ -885,6 +917,15 @@ void TestValueOrder(const Attention& model) {
       }
       const auto* out = f.At(f.w.attention) + r * Stride(f.w.attention) + h * kVHead;
       Same("dense value projection row " + std::to_string(r), f.d.Get(out, kVHead), expected);
+      if (n == 1) {
+        // An odd half offset requires scalar loads instead of a vector descriptor.
+        auto unaligned = w;
+        auto* shifted = f.d.Alloc<uint16_t>(kHeadsSwa * kExpanded * kKvLora + 1, true) + 1;
+        f.d.Upload(shifted + (h * kExpanded + kNope) * kKvLora, bits);
+        unaligned.kvb.weight_f16 = shifted;
+        RunHy4MlaAbsorbedTu(unaligned, 2, f.p);
+        Same("unaligned value projection", f.d.Get(out, kVHead), expected);
+      }
     }
   }
 }
@@ -998,6 +1039,26 @@ void TestStaleBucket(const Attention& model, const Indexer& index) {
   }
 }
 
+// The low three F16 bits change the BF16 result. Check both sides of the
+// 64-row boundary and the first and last channels of the final head slab.
+void TestExpandResidual(const Attention& model) {
+  Fixture f(65, 1, 2);
+  Stage(f, {0}, {65}, false);
+  auto w = model.swa;
+  constexpr float scale = 1.f + 7.f / 1024;
+  w.kvb = Linear(f.d, kKvLora, kHeadsSwa * kExpanded, [](int) { return Tap{0, scale}; });
+  Vec kv(65 * Stride(f.w.kv));
+  for (int i = 0; i < 65; ++i) kv[i * Stride(f.w.kv)] = 1.f + i / 64.f;
+  f.d.Upload(f.At(f.w.kv), kv);
+  RunHy4MlaFlashTu(w, 2, f.p);
+  for (int r : {0, 63, 64}) {
+    const auto expected = codec::F32ToBf16Bits(kv[r * Stride(f.w.kv)] * scale);
+    const auto* row = f.At<uint16_t>(f.w.expanded) + r * (f.w.expanded.stride_bytes / sizeof(uint16_t));
+    const auto got = f.d.Get(row, kExpanded);
+    Require(got.front() == expected && got.back() == expected, "F16 expansion residual");
+  }
+}
+
 void TestMlaGuards(const Attention& model) {
   Fixture f(2, 1, 1);
   Stage(f, {0}, {2}, false);
@@ -1057,6 +1118,38 @@ void TestPackedSelections(const Indexer& model) {
   Same("packed non-verify tail", f.Read<int>(f.w.index_groups, kGroups, 9), Selected(Vec(4), 17));
 }
 
+// Cause a nonfinite value in one column without changing any score.
+// Only rows that can see the key should receive a nonfinite result.
+void TestSwaValueMask(const Attention& model) {
+  constexpr int bad = 529, rows = kIdxTokens;
+  Fixture f(rows, 1, 32);
+  Stage(f, {0}, {rows}, false);
+  auto w = model.swa;
+  w.kvb = Linear(f.d, kKvLora, kHeadsSwa * kExpanded, [](int i) {
+    if (i == kExpanded - 1) return Tap{0, 256.f};
+    return i == kExpanded - 2 ? Tap{0, 2.f} : Tap{1, .25f};
+  });
+  // An overflow and its finite neighbor share a pack. Both channels
+  // must contribute the same zero as the reference for the prior query.
+  const auto* prior = f.At(f.w.attention) + (bad - 1) * Stride(f.w.attention);
+  f.d.Upload(f.At(f.w.kv) + bad * Stride(f.w.kv), std::array{0.f});
+  RunHy4MlaFlashTu(w, 2, f.p);
+  const auto baseline = f.d.Get(prior, kVHead);
+  f.d.Upload(f.At(f.w.kv) + bad * Stride(f.w.kv), std::array{0x1p125f});
+  Check(hipMemsetAsync(f.At(f.w.absorbed), 0xff, sizeof(float), f.d.stream));
+  RunHy4MlaFlashTu(w, 2, f.p);
+  Require(f.d.Get(f.At<uint16_t>(f.w.absorbed), 1)[0] != 0xffffu, "packed SWA was not dispatched");
+  Same("masked SWA overflow pack", f.d.Get(prior, kVHead), baseline);
+  // At row 1025 the visible key occupies bit 16 of the first tile.
+  for (int row : {bad - 1, bad, 1025, bad + kSwaWindow - 1, bad + kSwaWindow}) {
+    auto v = f.d.Get(f.At(f.w.attention) + row * Stride(f.w.attention), 2 * kVHead);
+    const bool visible = row >= bad && row < bad + kSwaWindow;
+    Require(visible ? std::isnan(v.front()) : std::isfinite(v.front()), "SWA value visibility");
+    if (!visible) Require(std::isfinite(v[kVHead - 1]), "masked SWA value entered WMMA");
+    Require(std::isfinite(v.back()), "SWA value crossed heads");
+  }
+}
+
 void TestWindows(const Attention& model) {
   const bool exact = crucible::NumericsExact();
   for (bool sparse : {false, true}) {
@@ -1089,6 +1182,14 @@ void TestWindows(const Attention& model) {
        Window(model, true, 1985, 64, 64, false, true, false));
   if (!exact) {
     auto large = Window(model, false, 0, 1540, 1540, true, false, false);
+    // The shorter launches use the original row-major flash path. Retain
+    // the same 16-row query boundaries, including the final partial tile.
+    Same("packed SWA tail", large, Window(model, false, 0, 1540, 512, true, false, false));
+    for (int start : {1, 511, 2049}) {
+      const int n = kIdxTokens - kSwaWindow + start % 32;
+      Same("packed SWA ring", Window(model, false, start, n, n, true, false, false),
+           Window(model, false, start, n, 512, true, false, false));
+    }
     auto suffix = Window(model, false, 1534, 6, 6, false, false, true);
     Near("SWA flash slab boundary", View(large).last(suffix.size()), suffix, 2e-3f);
   }
@@ -1417,6 +1518,9 @@ int main() try {
   if (crucible::NumericsExact()) {
     TestExactCanary(attention);
   } else {
+    TestExpandResidual(attention);
+    TestSwaValueMask(attention);
+    TestAbsorbOrder(attention);
     TestValueOrder(attention);
     for (auto tier : {Hy4KvTier::kFp8Latent, Hy4KvTier::kQ8Latent}) TestProjection(attention, true, tier);
   }

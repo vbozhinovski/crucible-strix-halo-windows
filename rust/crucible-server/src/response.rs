@@ -3,6 +3,7 @@ mod choices;
 mod inkling;
 mod muse_glimmer;
 mod retry;
+mod tool_loop;
 pub(crate) use choices::ChoiceEnd;
 use crate::dict;
 use crate::error::{ApiError, Fail, Res};
@@ -10,6 +11,7 @@ use crate::pyval::{ints, py_len, py_slice_from, uuid4_hex, wall_time};
 use crate::request::Request;
 use crate::service::Service;
 use crate::stop::StopSequences;
+use crate::structured::implicit::requested;
 use crate::traits::StreamState;
 use crate::wire::{OutView, Sink, Wire};
 use crucible_chat::thinking::{ThinkCap, ThinkSplitter, END as THINK_END};
@@ -141,6 +143,10 @@ pub struct CompletionResponse {
     place: Option<choices::Place>,
     /// True when the engine ended generation due to max_tokens (distinct from streamed tool fallback).
     upstream_truncated: bool,
+    /// The parts of the output that are complete or went out. A new part starts the tool loop guard again.
+    call_parts: usize,
+    /// The tool loop guard ended the generation inside a held call.
+    pub(crate) looped: bool,
 }
 
 /// A parsed reply that did not go out yet.
@@ -207,7 +213,7 @@ pub(crate) fn opens_thinking(request: &Request, glm5next: bool) -> bool {
 
 /// Keep stop strings active unless a forced-call or triggered_suffix grammar owns the stop boundary.
 fn stop_strings(request: &Request) -> Vec<String> {
-    let Some(constraint) = request.constraint.as_ref() else {
+    let Some(constraint) = requested(request) else {
         return request.stop.clone();
     };
     if crate::structured::nemochonk::is_tool_token_mask(constraint) {
@@ -228,13 +234,13 @@ fn tool_request(request: &Request) -> ToolRequest {
         tools: request.tools.clone(),
         tool_choice: request.tool_choice.clone(),
         parallel_tool_calls: request.parallel_tool_calls,
-        constraint: request.constraint.is_some(),
+        constraint: requested(request).is_some(),
     }
 }
 
 /// A call grammar keeps the form of the template, and so does a strict tool without one.
 fn call_forms(request: &Request) -> CallForms {
-    if request.constraint.is_some() {
+    if requested(request).is_some() {
         return CallForms::Template;
     }
     let strict = |tool: &&Value| matches!(tool.get("function").and_then(|f| f.get("strict")), Some(Value::Bool(true)));
@@ -346,6 +352,8 @@ impl CompletionResponse {
             retried: None,
             place: None,
             upstream_truncated: false,
+            call_parts: 0,
+            looped: false,
         })
     }
 
@@ -524,6 +532,7 @@ impl CompletionResponse {
 
     pub fn content(&mut self, wire: &mut Wire, text: &str, token: Option<i64>) -> Res<()> {
         self.answered |= !text.is_empty() && (self.nemochonk.is_none() || !text.trim().is_empty());
+        self.call_parts += usize::from(!text.is_empty());
         if !self.muted
             && self.request.stream && (!text.is_empty() || (token.is_some() && self.request.return_token_ids)) {
             self.text_chunk(wire, text, token, false)?;
@@ -544,6 +553,7 @@ impl CompletionResponse {
     ) -> Res<()> {
         let mut from = 0;
         self.answered |= !deltas.is_empty();
+        self.call_parts += deltas.len();
         for delta in deltas {
             let call = delta.get("tool_calls").and_then(Value::as_list).and_then(|calls| calls.first());
             let index = match call.and_then(|call| call.get("index")) {
@@ -579,6 +589,7 @@ impl CompletionResponse {
         let (thinking, raw) = (self.thinking(), self.raw_text.len());
         self.read_token(wire, service, token, server_time)?;
         self.mark_answer(token, thinking, raw);
+        self.mark_call_end(raw);
         Ok(())
     }
 
@@ -646,7 +657,7 @@ impl CompletionResponse {
         let mut request = tool_request(&self.request);
         request.constraint = false;
         let parser = ToolOutput::new(self.flavor, request, false, self.whole).map_err(tool_fail)?;
-        let mut parser = parser.for_reasoning(self.request.constraint.is_some());
+        let mut parser = parser.for_reasoning(requested(&self.request).is_some());
         parser.feed(text).map_err(tool_fail)?;
         Ok(parser)
     }
@@ -815,9 +826,9 @@ impl CompletionResponse {
             self.held_stop.feed(&last);
             if self.stopped() {
                 upstream = "stop";
-            } else if upstream == "length" && !native.eos_seen {
+            } else if upstream == "length" && !native.eos_seen && !self.looped {
                 // Text can follow a call, so a group that the token limit cuts is not the end of the content. It stays
-                // out.
+                // out. The end of a looped call is known: nothing follows it.
                 native.held.clear();
             }
             native.plain = std::mem::take(&mut self.held_prose);
@@ -836,7 +847,7 @@ impl CompletionResponse {
             self.held_stop.feed(&last);
             if self.stopped() {
                 upstream = "stop";
-            } else if upstream == "length" && !native.eos_seen {
+            } else if upstream == "length" && !native.eos_seen && !self.looped {
                 native.held.clear();
             }
             native.plain = std::mem::take(&mut self.held_prose);
@@ -921,6 +932,7 @@ impl CompletionResponse {
                 d.insert("reasoning_content".into(), Value::str(reasoning));
             }
         }
+        self.name_loop(&mut reason);
         let native_failed = self.native_invalid.map(|_| native_held);
         Ok(Conclusion { message, deltas, reason, reasoning_tail, full_text, native_cut, native_failed })
     }
@@ -989,9 +1001,11 @@ impl CompletionResponse {
             let invalid = self.native_invalid.or(tools.and_then(|t| t.invalid.as_deref()));
             usage.insert("tool_call_fallback".into(), Value::Bool(true));
             usage.insert("tool_call_invalid".into(), invalid.map(Value::str).unwrap_or(Value::Null));
-            // The token limit or a client stop string cuts a legal prefix. That is not a fault of the grammar.
+            // The token limit, the loop guard or a client stop string cuts a legal prefix. That is not a fault of the
+            // grammar.
             let violation = crate::structured::violation(&self.request)
                 && !native_cut
+                && !self.looped
                 && !self.stop_filter.stopped
                 && !tools.is_some_and(|t| t.free_text);
             service.emit(&crate::metrics::fallback_line(
@@ -1409,6 +1423,26 @@ mod tests {
         req.tools.clear();
         req.tool_choice = Value::str("auto");
         assert!(stop_strings(&req).is_empty());
+    }
+
+    /// The reply reader works as without a grammar, because the engine can open the request without it.
+    #[test]
+    fn an_implicit_call_syntax_does_not_change_the_reply_reader() {
+        let mut req = Request::new("chat", "nemochonk", 16, 0);
+        req.stop = vec!["END".into()];
+        req.tools = vec![Value::Dict(dict! {"type" => "function", "function" => dict! {"name" => "f"}})];
+        req.tool_choice = Value::str("auto");
+        let tag = dict! {"kind" => "structural_tag", "spec" => "{}"};
+        for (implicit, template) in [(true, false), (false, true)] {
+            let mut constraint = tag.clone();
+            if implicit {
+                constraint.insert("implicit".into(), Value::Int(1));
+            }
+            req.constraint = Some(Value::Dict(constraint));
+            assert_eq!(matches!(call_forms(&req), CallForms::Template), template);
+            assert_eq!(tool_request(&req).constraint, template);
+            assert_eq!(stop_strings(&req), vec!["END"]);
+        }
     }
 
     #[test]

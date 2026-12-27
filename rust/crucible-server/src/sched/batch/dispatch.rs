@@ -7,6 +7,7 @@ use crate::sched::backend::{error_event, Shared, OUTPUT_TIMED_OUT};
 use crate::sched::error::SchedResult;
 use crate::sched::job::SchedJob;
 use crate::sched::lines;
+use crate::sched::prefill_adapt;
 use crate::sched::scheduler::{
     choose_with, encoder_rows, interleave_passes, packed_mode, Action, ChooseOptions, PendingPrefill,
     BURST_SHORT_ROWS, ENCODER_SLICE_BAND,
@@ -158,7 +159,12 @@ impl Batch {
         let decoders = self.interleave_decoders(id, rows)?;
         if !decoders.is_empty() {
             payload.insert("request_ids".into(), ids_value(&decoders));
-            payload.insert("every".into(), Value::Int(self.prefill_interleave));
+            payload.insert("every".into(), Value::Int(self.interleave_every(prefilled)));
+            // Only an interleaved chunk can shrink: without decoders the engine keeps its own grid.
+            if let Some(cap) = self.adapted_chunk(prefilled) {
+                payload.insert("rows".into(), Value::Int(cap));
+                rows = rows.min(cap);
+            }
         }
         self.prefill_cursor = None;
         self.prefill_copied = 0;
@@ -202,7 +208,7 @@ impl Batch {
             }
         }
         if let Some(entry) = self.active.get_mut(&id) {
-            entry.prefilled += rows;
+            entry.set_prefilled(entry.prefilled + rows);
             entry.restored = false;
             let (job, done, eff_total) = (entry.job.clone(), entry.prefilled, entry.effective_prompt_len());
             // Without an engine cursor, rows are scheduled prompt rows: a restored tail's head chunk runs fewer.
@@ -243,6 +249,31 @@ impl Batch {
         clocks.into_iter().fold(f64::INFINITY, f64::min)
     }
 
+    /// The adaptive floor in rows, 0 when the setting is off or the family is not NemoChonk.
+    pub fn adapt_floor(&self) -> i64 {
+        if self.prefill_adapt == 0 || !self.shared.config().policy().validates_nano_ready_layout {
+            return 0;
+        }
+        self.prefill_adapt
+    }
+
+    fn interleave_every(&self, pos: i64) -> i64 {
+        match self.adapt_floor() {
+            0 => self.prefill_interleave,
+            _ => prefill_adapt::interleave_every(self.prefill_interleave, pos),
+        }
+    }
+
+    /// The smaller chunk for an interleaved prefill at prefix length `pos`, if the setting asks for one.
+    fn adapted_chunk(&self, pos: i64) -> Option<i64> {
+        let floor = self.adapt_floor();
+        let grid = self.prefill_rows?;
+        // Never below --interleave-min-rows: that would take the decoders out of the chunk.
+        let least = (self.interleave_min_rows + 127) / 128 * 128;
+        let rows = prefill_adapt::chunk_rows(grid, pos, floor).max(least).min(grid);
+        (floor != 0 && rows < grid).then_some(rows)
+    }
+
     /// server/batch_backend.py: _interleave_decoders. Ready decoders that can decode inside this chunk, each with
     /// output room for every pass of it.
     pub fn interleave_decoders(&mut self, id: u64, rows: i64) -> SchedResult<Vec<u64>> {
@@ -253,10 +284,11 @@ impl Batch {
         // Only the legacy 512-row exact/fallback Nano grid runs a single pre-chunk verify pass.
         let nano_single_pass = self.shared.config().policy().single_pass_interleave(self.prefill_rows);
         let per_pass = self.pass_event_budget();
+        let every = self.interleave_every(self.active.get(&id).map_or(0, |entry| entry.prefilled));
         let need = if nano_single_pass {
             per_pass
         } else {
-            per_pass * interleave_passes(self.prefill_interleave, self.model_layers)
+            per_pass * interleave_passes(every, self.model_layers)
         };
         let ready = self.ready()?;
         let decoders: Vec<u64> = ready
@@ -372,7 +404,7 @@ impl Batch {
         }
         for (id, rows) in planned {
             if let Some(entry) = self.active.get_mut(&id) {
-                entry.prefilled += rows;
+                entry.set_prefilled(entry.prefilled + rows);
                 entry.restored = false;
                 let (job, done, eff_total) = (entry.job.clone(), entry.prefilled, entry.effective_prompt_len());
                 let first_id = job.after.as_ref().map(|first| first.turn_get("request_id").unwrap_or(Value::Null));
@@ -426,7 +458,13 @@ impl Batch {
         let nano_tail = self.nano_tail(&ready, &pending);
         // A slow step can exceed the normal decode deadline. The interleaved chunk already gives
         // this decoder a pass, so do not let that deadline postpone the chunk past the burst limit.
-        let last_step = if nano_tail { now } else { self.step_clock(&ready) };
+        // Slow clients can read in turns, so each round leaves out a decoder that comes back with an old clock. After a
+        // round that a prompt waited for, the end of that round counts for all decoders: the prompt gets one chunk.
+        let last_step = match (nano_tail, self.prompt_waited) {
+            (true, _) => now,
+            (_, true) => self.last_step,
+            _ => self.step_clock(&ready),
+        };
         let action = choose_with(now, &ready, &pending, last_step, self.prefill_rate, options);
         let Some(mut action) = action else { return Ok(false) };
         if let Action::Prefill(target) = action {
@@ -444,6 +482,7 @@ impl Batch {
         match action {
             Action::Prefill(target) => {
                 self.nano_burst = None;
+                self.prompt_waited = false;
                 let batch = self.prefill_batch_candidates(target, &pending)?;
                 if batch.len() >= 2 {
                     self.prefill_batch(&batch)?;
@@ -472,6 +511,7 @@ impl Batch {
                     }
                 }
                 self.finish_decode_round(target);
+                self.prompt_waited = !pending.is_empty();
             }
         }
         self.sync_count();

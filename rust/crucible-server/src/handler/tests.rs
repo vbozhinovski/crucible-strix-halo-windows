@@ -20,8 +20,10 @@ mod models;
 mod native_calls;
 mod native_close;
 mod pd;
+mod requests;
 mod second_thought;
 mod thinking_loop_guard;
+mod tool_loop_guard;
 mod tool_retry;
 
 /// A piece that is the end-of-turn token.

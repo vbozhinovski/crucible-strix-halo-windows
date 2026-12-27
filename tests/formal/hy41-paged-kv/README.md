@@ -1,0 +1,238 @@
+# Formal record: Hy4.1-flash unified paged KV pool
+
+This folder holds a Quint model and a C++ conformance suite for the Hy4.1-flash unified paged KV pool.
+The model is `hy41PagedKv.qnt`.
+It covers the 12-source storage binding, page tables, reference counts, prefix sharing, turn checkpoints, multimodal image boundaries, tenant isolation, SSD spill and reload, dynamic segment resize, and LIFO preemption.
+It also covers `HostCheckpointStore`, the store that Hy4.1, DeepSeek-V4.1, GLM-5.3 and NemoChonk use for their checkpoints: one byte budget, the order in which checkpoints leave, and the links between them.
+TLC checks every reachable order of events inside the bounds of each configuration.
+A C++ harness replays the model traces on the real C++ headers under ASan and UBSan.
+
+**State:** The model matches commit `4ea1f8d` (#492), including fixes H1, H1b, M1, H2, and H3/H3b of #477 and the shared checkpoint budget of #491.
+Checked on 2026-12-27 with Quint 0.33.1 and TLC (CPU-only).
+TLC ran on this model when it matched the code of `b7698da`. After that, only comments and line numbers of the model changed.
+#492 limits how often memory pressure shrinks the pool. The model lets a shrink occur at any time, so its rules stay the same.
+
+| File | Content |
+| --- | --- |
+| `hy41PagedKv.qnt`, `fv.json` | The Quint model, its checks, its defects, its model mutants, and its covered source files |
+| `traces.itf.jsonl.gz` | Conformance traces generated from `traces-base` (random runs and witnesses) |
+| `check_traces.py` | Makes the traces again and checks every safety invariant on each of their states |
+| `replay.py`, `conformance.cpp` | Compiles and replays all traces against the real C++ headers under ASan and UBSan |
+| `store_guards.h` | Direct checks of the checkpoint store for cases that the traces seldom reach |
+| `code_mutants.py` | Applies single-guard mutations to a copy of `engine/` and verifies every mutant fails |
+| `engine_rules_probe.cpp` | Checks the layout, page-ID encoding, image-digest, and tenant-hash rules against the real headers |
+
+## Target choice and promise
+
+**Promise:** Each Hy4.1-flash request reads only KV rows and turn checkpoints that belong to its own prompt, image spans, exact-mode identity, policy, and tenant.
+This promise holds across prefix sharing, forks, decode growth, LIFO pauses, segment resize, SSD spill, disk corruption, and storage faults.
+Every physical page and host checkpoint returns to its budget after its last use.
+When the checkpoint store is full, the checkpoint that costs least to lose leaves first.
+
+**Harm:** A broken promise leaks another tenant's KV rows with zero error, points a device page table at a freed segment, drops a live checkpoint or page from the pool, or pauses healthy peers for a sequence that can never fit.
+
+**Why this target beats the next two candidates:**
+
+1. `engine/ffi/hy4flash_paged_kv.h` + `engine/runtime/paged_kv_coordinator.h` (chosen): Crosses five coupled state machines (slot bindings, refcounted prefix tree, grid and off-grid checkpoint budgets, async SSD spill/reload, and LIFO preemption). Shipped in v0.59.0 with zero TLC verification.
+2. `engine/layers/engram_prefetch.h`: Single-producer lock-free worker barrier with a small generation counter protocol, already exercised under ThreadSanitizer in `tests/hy4flash/test_hy4flash_engram_prefetch.cc` (passes).
+3. `engine/layers/engram_row_cache.h`: 77-line striped mutex hash table with fixed 4-way round-robin replacement and no cross-subsystem state.
+
+**Why Quint + TLC:** The risks are event-order bugs across admission, spill completion, FIFO wakeups, eviction, shrink relocation, and upload faults.
+TLC explores every reachable interleaving within bounds and produces shortest counterexamples.
+`quint run --mbt` exports ITF traces that replay step by step against the real C++ headers.
+
+## Properties
+
+| Property | Meaning |
+| --- | --- |
+| `tenantIsolation` | No slot or restored checkpoint reads pages or state from a different effective tenant, policy, exact mode, bypass nonce, or image digest |
+| `pageConservation` | `Free + Active + ColdCached + Spilling == allocSegs * PAGES_PER_SEG <= MAX_PAGES`, and storage/table segment sets agree |
+| `refcountExact` | Each physical page `active_ref` equals the exact number of active references to that page |
+| `noUseAfterFree` | No active slot pool table or device page table points to a non-Active page or an unallocated segment |
+| `bindingMatchesPageTable` | Host shadow cache `b.gpu_ids` always matches device `b.device.page_ids`, and bound slots match `EncodeHy4FlashGpuPageId` plus overflow sentinels |
+| `privatePartialTail` | Partial tail pages are never indexed in the prefix tree, and decode never writes a shared tail |
+| `noUnwrittenCanonicalPage` | Every canonicalized tree page holds 64 written rows of its own tenant and prompt, and `canonBlocks <= writtenTokens / 64` |
+| `checkpointSoundness` | Grid and off-grid checkpoints stay inside the shared budget, sit only at image-safe offsets, and match their written content. The page of a payload has the key of its text |
+| `budgetIsShared` | A checkpoint leaves only when the new one does not fit in the whole budget. A small budget still holds four grid payloads or two tails |
+| `cheapestCheckpointLeaves` | The checkpoint that leaves is one that no request can reach, or the one that costs least. Of equal ones, the oldest use leaves |
+| `keptCheckpointsStay` | A pinned payload and a protected tail stay while the store makes room |
+| `resumeCountsAsUse` | A resume makes its checkpoint the last used one |
+| `storedLinksLive` | Each stored link names a checkpoint that is in the store, in an earlier place of the same text |
+| `ranksFollowTexts` | The link that the store finds in the page tree is the nearest earlier checkpoint of the same text. While the page of a tail is on the disk, a save gives the tail no new link. When the checkpoint that it links to leaves, the tail takes over the link of that checkpoint |
+| `spillAndRetiringSound` | Every `Spilling` page has a pending write, no page allocates from `retiringSeg`, and `retiringSeg` can always finalize |
+| `treeAndEvictionSound` | Prefix tree links and `probation`/`protected` cold-leaf lists agree; only cold leaves evict |
+| `lifoPauseOrderValid` | Preemption selects the newest active slot, never pauses peers for a sequence that exceeds `MaxTotalPages`, and never gives `SingleSessionCeiling` while a fittable pause exists |
+
+All 17 properties are safety invariants. The model checks safety only, without temporal fairness rules.
+
+## The checkpoint store
+
+`host_checkpoint_store.h` ranks grid payloads and tails together.
+The cost of a checkpoint is the number of tokens that only it saves, for each byte, divided by its age.
+The age is the number of saves since its last use, plus two.
+A checkpoint far before the end of its text costs less: at 2048 tokens before the end it costs half.
+
+- The model has the steps of the code: `Collect`, `LinkToNearest`, `LinkWithoutPages`, `MeasureEnds`, `Rank`, `EvictFor`, `PassLinkOn` and `EndSave`. It compares costs as whole numbers.
+- `cheapestCheckpointLeaves` and `ranksFollowTexts` do not use these steps. They read the full text of each checkpoint and find the nearest earlier one by its tokens, so a wrong walk in the tree breaks them. A tail whose page is on the disk needs one more rule: when the checkpoint that it links to leaves, it takes over the link of that one. The two properties find this link in the texts too (`knownBefore`). They read the stored link only to know that the checkpoint that leaves is the one that the tail links to.
+- The action `storeOptional` makes the call of DeepSeek-V4.1 with pinned payloads and a protected tail (`deepseekv41_paged_kv.h:550-564`).
+- `ckpt-cap` and `ckpt-disk-tail` give a grid payload a floor of two payloads in place of four. With the floor of the code, two pinned payloads always leave room, so the store would refuse no optional payload in the model. `store_guards.h` checks the refusal with the floor of the code.
+- The checks use two bytes for a grid payload and three for a tail, because TLC has 32-bit numbers. The traces use the byte counts of the code.
+
+### Pages after an image
+
+A page key of the code has the hash of all blocks before the page, with their images (`kv_page_pool_types.h:206-219`).
+Two texts can have equal tokens in their third page, and only one of them has an image in the first.
+The key of the model has `prefixImg` for this, so the pages, payloads and disk files of these texts stay apart.
+`ckpt-image` checks two such texts with a payload from `storeOptional`. `reach-images-one-block` shows that it reaches both texts at the same time, one in the tree and one on the disk. `mutant-key-without-ancestors` and `mutant-payload-image-of-block` show what each part prevents.
+The committed traces do not reach both texts at the same time, so guard 3e of `conformance.cpp` checks them on the code. It opens one text without an image and two texts with different images.
+The replay stops when one key of the model names two pages of the code. It also stops when a step names a page or a file that the code does not have.
+
+### Issue #375 and the review of #491
+
+Before #491, a full store took a checkpoint from the kind that held more than one half of the budget, and in that kind the oldest use left first.
+`defect-375-split-lru` puts that order back into the model: a checkpoint leaves although another one costs less.
+`mutant-half-budget` gives each save only half of the budget, so a checkpoint leaves while the store has room.
+The review of #491 found that a tail lost its link while its page was on the disk, so the store counted all its tokens as saved.
+`defect-no-disk-link` and `defect-no-disk-link-eviction` show the wrong link and the wrong victim.
+`defect-no-link-pass` shows a link to a checkpoint that left.
+
+## Findings and fixes in #477
+
+All findings below reproduced as failing ASan+UBSan C++ unit tests before fixing, and each `defect-*` check fails TLC when its `FIX_*` switch is set to `false`.
+
+### H1 and H1b: Stale prefix match and shared pages on unmatched admit (`engine/runtime/paged_kv_coordinator.h`, `engine/ffi/hy4flash_paged_kv.h`)
+
+1. Tenant 1 caches full block `B0` and an off-grid tail checkpoint `E` at token 66 (or 2-block prefix `B0 -> B1` where slot 0 pins `B0` active and `B1` is cold protected with a checkpoint at 128 or 130 tokens).
+2. Tenant 2 fills remaining pages and starts async SSD spills; a queued Tenant 2 request sits in `FifoAdmissionController`.
+3. Tenant 1 calls `OpenSequence`. `Find` matches the prefix, and `AdmitAndBind` enters `WaitForAdmissionSpills`.
+4. `DrainSpillCompletions` completes spill 1 and calls `TryAdmitFront`, which admits the queued Tenant 2 request and evicts `B0` (or `B1` while `B0` stays active on slot 0).
+5. Without H1, `AdmitAndBind` reuses the stale `plan` and restores `E` over Tenant 2 KV bytes (or throws `std::logic_error` for a missing grid checkpoint). Without H1b, resetting `matched = 0` after `pool_.OpenSequence` pinned `B0` (or after `restore_checkpoint()` returned `false`) leaves shared canonical `B0` bound with `written_tokens = 0`, so prefill from token 0 writes directly into slot 0's live shared page.
+
+**Fix:** Recompute `plan` in a `while` loop around `WaitForAdmissionSpills` under one shared `steady_clock` deadline (M1). Before `open()` (both initially and after recomputing `plan`), if `plan.matched_nodes.size() < matched / kKvPageTokens`, set `matched = 0` and call `pool_.TruncatePrefixPlan(plan, 0, prompt_ids.size())`. If `restore_checkpoint()` returns `false` while `admit.matched_prefix_pages > 0`, release `seq_id` with `keep_in_cache = true`, detach the slot, set `matched = 0`, and reopen cleanly with private pages (or return `kv_pool_busy`).
+**Checks:** `defect-h1-admit-stale-match`, `defect-h1b-partial-prefix-shared`, `admit-wait`, `admit-partial`, `TestAdmitWaitEvictsMatchedPrefix`, `TestAdmitPartialPrefixEvictionAndRestoreFalse`, `TestRestoreFalseTightPoolRefusesCleanly`, `TestPartialPrefixEvictionOpensPrivate`, `TestAdmissionWaitTotalDeadline`, and `code_mutants.py`.
+
+### H2: Useless LIFO peer pause past `MaxTotalPages` (`engine/runtime/paged_kv_coordinator.h`)
+
+1. Sequence 1 (older) holds pages at or near `pool_.MaxTotalPages()`, while Sequence 2 (newer) is also active.
+2. Sequence 1 calls `EnsureCapacityForStep` or `CommitDecodeTokens` with a token delta whose `final_pages > pool_.MaxTotalPages()`.
+3. Neither method checks `MaxTotalPages()` before calling `AtCeiling`.
+4. `AtCeiling` pauses Sequence 2 (and every other newer peer), then returns `SingleSessionCeiling` anyway.
+
+**Fix:** Check `KvPagePool::PagesForTokens(cur_tokens + delta) > pool_.MaxTotalPages()` before `AtCeiling` in both `EnsureCapacityForStep` and `CommitDecodeTokens`, returning `SingleSessionCeiling` immediately while keeping OOM self-pause when the pool can still expand.
+**Checks:** `defect-h2-lifo-useless-pause`, `lifo-cap`, `TestNoUselessPausePastMaxPool`, `TestMaxPoolCeilingSkipsPeerPause`, `code_mutants.py` (`coord-ensure-drop-max-pool-cap`, `coord-commit-drop-max-pool-cap`).
+
+### H3 and H3b: Non-atomic host shadow cache in `BindSlotPages` and `SetSegment` (`engine/ffi/hy4flash_paged_kv.h`)
+
+1. `Hy4FlashPagedStorage::BindSlotPages` updates `b.gpu_ids[i]` and `b.used` in place before validating all `Gpu(pages[i])` IDs and before `Upload` completes.
+2. When `Gpu(pages[i])` throws or `Upload` throws (for example during `ShrinkTailSegmentNow` -> `RebindSequences`), `b.gpu_ids` holds the new IDs while device `b.device.page_ids` still holds the old IDs.
+3. A retry of `BindSlotPages` sees `b.gpu_ids[i] == id`, skips `Upload`, and leaves the device page table pointing at the overflow sentinel or a retiring segment about to be freed.
+4. Similarly, `SetSegment` mutates `host_.kv`/`host_.index` before `Upload(tables_, ...)`, so a failed upload during `FreeSegment` makes `HasSegment(id)` false while the segment remains allocated.
+
+**Fix:** Stage encoded page IDs in `BindSlotPages`, call `Upload` first, and commit `b.gpu_ids` and `b.used` only after `Upload` returns. In `SetSegment`, restore previous `host_` pointers on exception before rethrowing.
+**Checks:** `defect-h3-bind-diff-poison`, `defect-h3b-set-segment-poison`, `faults`, `TestBindAtomicityAndTableSafety`, `code_mutants.py` (`hy4-bind-mutate-before-upload`, `hy4-set-segment-no-rollback`).
+
+## Bounds and scope
+
+- Exact code constants: `PAGE_TOKENS = 64`, `SEG_SHIFT = 1024`, `OVERFLOW_SEG = 256`, multimodal image span `[60, 65)` straddling the 64-token block boundary.
+- The model uses 2 slots. `ckpt-cap`, `ckpt-cost`, `ckpt-disk`, `ckpt-disk-tail` and `ckpt-image` have small checkpoint budgets; the other checks have a budget that holds each checkpoint.
+- `ckpt-cost` and `ckpt-disk` use two prompts of 130 tokens that share their first block. `ckpt-cost` has checkpoints at 64, 66, 128 and 130 tokens, and `ckpt-disk` at 64, 128 and 130. `ckpt-disk-tail` uses one prompt, the disk, and all four places.
+- `ckpt-image` uses two prompts of 194 tokens, one with an image and one without. It has checkpoints at 128, 192 and 194 tokens, one optional payload, and the disk. The model has one image, and `engine_rules_probe.cpp` and guard 3e compare different images on the code.
+- The base configurations use 1 to 2 segments with 1 to 6 pages per segment (6 pages maximum). Prompts contain 64 to 192 tokens.
+- `admit-partial` uses 1 segment with 6 pages and prompts of 130 or 256 tokens.
+- The traces use up to 3 segments with 2 pages each, up to 8 requests, and three budgets: 512 MiB, zero (only the floors), and the bytes of three grid payloads and two tails of two rows. A trace with a small budget has one tenant and no images, so its checkpoints share texts and compete.
+- What the model leaves out:
+  - GPU HIP stream ordering and async kernel execution (`Hy4FlashGpuPagedStorage::Synchronize` is modeled as a synchronous barrier; HIP kernels are outside CPU scope).
+  - Real NVMe filesystem syscalls, sibling directory locks, and write-wear ledgers (covered by `tests/formal/state-spill/`).
+  - `RechargeOffGrid` (DeepSeek-V4.1, covered by `tests/paged_kv_coordinator_test.cpp`) and the reuse of checkpoint buffers (NemoChonk, covered by `tests/nemochonk/test_session.cc`).
+  - The rounding of the checkpoint cost. The model compares whole numbers and the code compares doubles. In the bounds of the model both give the same order. For two equal costs with different divisors, the doubles can differ in the last bit, and then the newer checkpoint can leave.
+  - The order in which a shrink evicts the branches of a cold fork. The code starts with the last added child (`kv_page_pool_segments.h:162-204`), and the model takes the deepest pages first. The order changes only which free page comes next.
+  - Wall-clock pressure backoff timers, the time between two pressure shrinks (#492), and `ExpireColdPages` idle timers (expand, shrink, and OOM transitions fire nondeterministically).
+  - `RuntimeSession` speculative draft proposal and verification arithmetic (covered by host unit tests in `tests/hy4flash/test_hy4flash_paged_kv.cc`).
+
+## Results
+
+All 60 checks in `fv.json` gave the expected results (Quint 0.33.1 and TLC, when the model matched `b7698da`): 11 `pass` checks, 9 `defect-*` checks, 38 `mutant-*` checks, `reach-images-one-block`, and `traces-base`.
+Every safety invariant is broken by at least one model mutant or defect check.
+
+| Check | Expected | Result | Distinct states | Depth | Time (s) |
+| --- | --- | --- | ---: | ---: | ---: |
+| `core` | pass | pass | 67320 | 21 | 235.0 |
+| `admit-wait` | pass | pass | 25474 | 21 | 94.4 |
+| `admit-partial` | pass | pass | 626106 | 25 | 417.9 |
+| `lifo-cap` | pass | pass | 22088 | 18 | 218.5 |
+| `faults` | pass | pass | 92078 | 20 | 234.4 |
+| `spill-reload` | pass | pass | 36679 | 22 | 208.4 |
+| `ckpt-cap` | pass | pass | 295190 | 21 | 410.4 |
+| `ckpt-cost` | pass | pass | 279657 | 36 | 630.7 |
+| `ckpt-disk` | pass | pass | 496804 | 28 | 432.7 |
+| `ckpt-disk-tail` | pass | pass | 137149 | 33 | 251.5 |
+| `ckpt-image` | pass | pass | 693863 | 23 | 677.2 |
+| `defect-h1-admit-stale-match` | violates `tenantIsolation` | violates `tenantIsolation` | 760 | 7 | 184.5 |
+| `defect-h1b-partial-prefix-shared` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 641 | 7 | 202.0 |
+| `defect-h2-lifo-useless-pause` | violates `lifoPauseOrderValid` | violates `lifoPauseOrderValid` | 170 | 5 | 169.4 |
+| `defect-h3-bind-diff-poison` | violates `bindingMatchesPageTable` | violates `bindingMatchesPageTable` | 146 | 5 | 185.3 |
+| `defect-h3b-set-segment-poison` | violates `pageConservation` | violates `pageConservation` | 17 | 3 | 182.0 |
+| `defect-375-split-lru` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 1598 | 10 | 121.5 |
+| `defect-no-link-pass` | violates `storedLinksLive` | violates `storedLinksLive` | 540 | 8 | 109.9 |
+| `defect-no-disk-link` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 445 | 8 | 116.2 |
+| `defect-no-disk-link-eviction` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 6414 | 11 | 124.9 |
+| `mutant-drop-tenant-check` | violates `tenantIsolation` | violates `tenantIsolation` | 95 | 5 | 106.9 |
+| `mutant-drop-policy-in-tenant` | violates `tenantIsolation` | violates `tenantIsolation` | 95 | 5 | 71.2 |
+| `mutant-drop-alloc-seg-sync` | violates `pageConservation` | violates `pageConservation` | 3 | 2 | 67.6 |
+| `mutant-fork-drop-ref-inc` | violates `refcountExact` | violates `refcountExact` | 36 | 4 | 71.1 |
+| `mutant-shrink-skip-rebind` | violates `noUseAfterFree` | violates `noUseAfterFree` | 144 | 5 | 68.9 |
+| `mutant-decode-skip-rebind` | violates `bindingMatchesPageTable` | violates `bindingMatchesPageTable` | 30 | 4 | 71.8 |
+| `mutant-decode-skip-make-tail-private` | violates `privatePartialTail` | violates `privatePartialTail` | 129 | 5 | 79.5 |
+| `mutant-canon-unwritten-blocks` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 14 | 3 | 87.0 |
+| `mutant-drop-image-safe-guard` | violates `checkpointSoundness` | violates `checkpointSoundness` | 45 | 4 | 141.2 |
+| `mutant-drop-ckpt-budget-evict` | violates `checkpointSoundness` | violates `checkpointSoundness` | 11790 | 9 | 95.6 |
+| `mutant-tail-skips-evict` | violates `checkpointSoundness` | violates `checkpointSoundness` | 8118 | 9 | 92.8 |
+| `mutant-optional-over-budget` | violates `budgetIsShared` | violates `budgetIsShared` | 1885 | 7 | 97.1 |
+| `reach-images-one-block` | violates `witnessImagesOneBlock` | violates `witnessImagesOneBlock` | 1568 | 9 | 166.9 |
+| `mutant-key-without-ancestors` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 1358 | 8 | 251.9 |
+| `mutant-tail-ignores-images` | violates `tenantIsolation` | violates `tenantIsolation` | 5264 | 13 | 88.0 |
+| `mutant-payload-image-of-block` | violates `checkpointSoundness` | violates `checkpointSoundness` | 32 | 4 | 143.1 |
+| `mutant-half-budget` | violates `budgetIsShared` | violates `budgetIsShared` | 76 | 6 | 85.5 |
+| `mutant-grid-floor` | violates `budgetIsShared` | violates `budgetIsShared` | 1962 | 10 | 85.8 |
+| `mutant-tail-floor` | violates `budgetIsShared` | violates `budgetIsShared` | 4787 | 8 | 93.7 |
+| `mutant-pinned-ignored` | violates `keptCheckpointsStay` | violates `keptCheckpointsStay` | 1884 | 7 | 90.2 |
+| `mutant-protected-ignored` | violates `keptCheckpointsStay` | violates `keptCheckpointsStay` | 1885 | 7 | 107.6 |
+| `mutant-reload-drops-tail` | violates `keptCheckpointsStay` | violates `keptCheckpointsStay` | 14752 | 14 | 120.9 |
+| `mutant-tie-newest` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 6331 | 12 | 115.2 |
+| `mutant-cost-ignores-age` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 2012 | 10 | 100.3 |
+| `mutant-cost-ignores-bytes` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 1671 | 10 | 93.0 |
+| `mutant-cost-ignores-end` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 7681 | 12 | 157.0 |
+| `mutant-cost-ignores-link` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 373 | 8 | 140.0 |
+| `mutant-rank-without-incoming` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 7681 | 12 | 151.8 |
+| `mutant-link-own-page-only` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 78 | 6 | 153.9 |
+| `mutant-link-farthest` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 371 | 8 | 125.5 |
+| `mutant-fork-is-no-end` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 1620 | 10 | 168.0 |
+| `mutant-touch-grid-dropped` | violates `resumeCountsAsUse` | violates `resumeCountsAsUse` | 740 | 7 | 188.9 |
+| `mutant-touch-tail-dropped` | violates `resumeCountsAsUse` | violates `resumeCountsAsUse` | 460 | 8 | 164.9 |
+| `mutant-save-keeps-old-links` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 30548 | 13 | 240.8 |
+| `mutant-disk-link-drops-chain` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 2609 | 10 | 166.4 |
+| `mutant-spill-read-fail-leaks-page` | violates `spillAndRetiringSound` | violates `spillAndRetiringSound` | 156 | 5 | 159.5 |
+| `mutant-drop-child-detach` | violates `treeAndEvictionSound` | violates `treeAndEvictionSound` | 130 | 5 | 157.5 |
+| `mutant-lifo-pick-oldest` | violates `lifoPauseOrderValid` | violates `lifoPauseOrderValid` | 66 | 5 | 132.3 |
+| `mutant-corrupt-kvp-accepted` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 2130 | 9 | 163.9 |
+| `traces-base` | violates `witnessCapturedTail` | violates `witnessCapturedTail` | 51874 | 4 | 456.0 |
+
+- **Conformance replay (`replay.py`, ASan+UBSan):** 225 ITF traces (200 random runs and 25 witness traces, 10780 steps total) plus 11 direct guard suites all matched the real C++ headers. After each step the harness compares the canonical blocks (`SequenceBlockKey`), the set of checkpoints in the store, their bytes and last uses, their links and costs, and the payloads that must replace a file.
+- **Trace invariants (`check_traces.py`):** All 17 invariants hold in all 11005 states of the 225 traces, and the committed file is the one that the model makes.
+- **Code mutants (`code_mutants.py`):** 63 of 63 single-guard C++ mutations across `hy4flash_paged_kv.h`, `paged_kv_coordinator.h`, `host_checkpoint_store.h`, `kv_page_pool.h`, `kv_page_pool_types.h`, `kv_page_pool_segments.h`, and `kv_spill_policy.h` failed as expected (100% caught, zero survivors).
+- **Platform rules (`engine_rules_probe.cpp`, ASan+UBSan):** All layout, GPU page-ID encoding, image-digest, and tenant-hash checks passed against the real C++ headers.
+- **Model drift (`fv.mjs drift`):** In sync with commit `4ea1f8d`.
+
+## How to run
+
+`fv.mjs` is the script of the `formal-verification` skill.
+
+```bash
+node <skill>/scripts/fv.mjs check tests/formal/hy41-paged-kv/fv.json
+python3 tests/formal/hy41-paged-kv/check_traces.py
+python3 tests/formal/hy41-paged-kv/replay.py
+python3 tests/formal/hy41-paged-kv/code_mutants.py
+g++ -std=c++20 -O2 -UNDEBUG -fsanitize=address,undefined -pthread tests/formal/hy41-paged-kv/engine_rules_probe.cpp -o /tmp/hy41_probe && /tmp/hy41_probe
+```
+
+Run only one `fv.mjs` command at a time on a machine because Quint's Apalache compiler binds local port `8822`.

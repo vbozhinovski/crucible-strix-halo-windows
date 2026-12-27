@@ -158,6 +158,19 @@ pub struct LiveRequest {
 }
 
 impl LiveRequest {
+    /// The ID of the request in the list, in its log lines and in the pool snapshot. The engine knows the request by
+    /// another ID after a second open.
+    pub(super) fn shown_id(&self, engine_id: u64) -> u64 {
+        let turn_id = || as_id(self.job.turn_get("request_id").as_ref());
+        self.original_request_id.or_else(turn_id).unwrap_or(engine_id)
+    }
+
+    /// Move the prompt cursor, here and in the list of the active requests.
+    pub(super) fn set_prefilled(&mut self, rows: i64) {
+        self.prefilled = rows;
+        self.job.show_prefilled(rows);
+    }
+
     pub fn effective_prompt_len(&self) -> i64 {
         self.resumed_prompt_len.unwrap_or_else(|| self.job.ids_len())
     }
@@ -313,6 +326,8 @@ pub struct Batch {
     pub staging: HashMap<usize, StageRecord>,
     /// id(job) -> (first refusal, next open)
     pub compile_waits: HashMap<usize, (f64, f64)>,
+    /// An implicit grammar did not compile in IMPLICIT_WAIT_SECONDS, and no grammar opened since then.
+    pub(super) grammars_are_slow: bool,
     pub kv_pool_blocked: bool,
     pub queued_polls: HashMap<usize, f64>,
     pub next_id: u128,
@@ -326,12 +341,17 @@ pub struct Batch {
     pub prefill_cursor: Option<i64>,
     pub prefill_copied: i64,
     pub last_step: f64,
+    /// The last decode round ran while a prompt waited, and no prefill ran since: the end of that round
+    /// counts for all decoders.
+    pub(super) prompt_waited: bool,
     last_prefill_id: Option<u64>,
     nano_burst: Option<(f64, u8)>,
     pub pack_enter: usize,
     pub packed: bool,
     pub packed_op: String,
     pub prefill_interleave: i64,
+    /// Smallest adaptive contended chunk in rows (`CRUCIBLE_PREFILL_ADAPT`). 0 is off.
+    pub prefill_adapt: i64,
     pub interleave_min_rows: i64,
     pub encoder_slice_seconds: f64,
     pub spec_span: usize,
@@ -399,6 +419,7 @@ impl Batch {
             kept: IndexMap::new(),
             staging: HashMap::new(),
             compile_waits: HashMap::new(),
+            grammars_are_slow: false,
             kv_pool_blocked: false,
             queued_polls: HashMap::new(),
             next_id: 1,
@@ -412,12 +433,14 @@ impl Batch {
             prefill_cursor: None,
             prefill_copied: 0,
             last_step: f64::NEG_INFINITY,
+            prompt_waited: false,
             last_prefill_id: None,
             nano_burst: None,
             pack_enter: PACK_ENTER,
             packed: false,
             packed_op: "verify_step".into(),
             prefill_interleave: 0,
+            prefill_adapt: 0,
             interleave_min_rows: INTERLEAVE_MIN_ROWS,
             encoder_slice_seconds: ENCODER_SLICE_SECONDS,
             spec_span: PASS_ROWS as usize,

@@ -1,6 +1,6 @@
 //! Queueing, arrival ordering, slot selection, request admission, pause/resume, cancellation, and PD retry.
 use super::{
-    id_value, key_error, protocol, Batch, LiveRequest, PausedAdmit, PausedJob, PdRetry, STAGE_POLL_SECONDS,
+    as_id, id_value, key_error, protocol, Batch, LiveRequest, PausedAdmit, PausedJob, PdRetry, STAGE_POLL_SECONDS,
     WAITING_LIMIT,
 };
 use crate::sched::backend::{error_event, QUEUED_SECONDS};
@@ -155,6 +155,7 @@ impl Batch {
         job: &Arc<SchedJob>,
         snapshot: &[Arc<SchedJob>],
         looped_blocked: &mut bool,
+        held_slots: &mut usize,
     ) -> SchedResult<CandidateOutcome> {
         // continue_job queues the continuation before it cancels the first job: wait for that close.
         if let Some(after) = &job.after {
@@ -174,10 +175,19 @@ impl Batch {
             let keeps = job.after.as_ref().is_some_and(|first| {
                 self.kept.contains_key(&first.key()) && first.successor().is_some_and(|newest| Arc::ptr_eq(&newest, job))
             });
-            if keeps || self.mono() < wait.1 {
+            // An implicit grammar takes milliseconds, and a later turn can keep the slot for minutes: a slot stays free
+            // for each such turn, and later turns can take only the other ones.
+            let compiles = self.mono() < wait.1;
+            if keeps || compiles && !job.has_implicit_constraint() {
                 return Ok(CandidateOutcome::Skip);
             }
             return Ok(match self.try_select_slot(job, looped_blocked) {
+                Some(_) if compiles => {
+                    *held_slots += 1;
+                    let need = tokens_needed(job);
+                    let free = self.free_contexts.iter().filter(|context| **context >= need).count();
+                    if free > *held_slots { CandidateOutcome::Skip } else { CandidateOutcome::Wait }
+                }
                 Some(slot) => CandidateOutcome::Open { slot_context: Some(slot), prepared: None },
                 None => CandidateOutcome::Skip,
             });
@@ -235,9 +245,10 @@ impl Batch {
         }
         self.kv_pool_blocked = false;
         let mut looped_blocked = false;
+        let mut held_slots = 0;
         let snapshot: Vec<Arc<SchedJob>> = self.waiting.iter().cloned().collect();
         for (idx, job) in snapshot.iter().enumerate() {
-            match self.evaluate_waiting_candidate(idx, job, &snapshot, &mut looped_blocked)? {
+            match self.evaluate_waiting_candidate(idx, job, &snapshot, &mut looped_blocked, &mut held_slots)? {
                 CandidateOutcome::Skip => continue,
                 CandidateOutcome::Wait => return Ok(false),
                 CandidateOutcome::Done(result) => return Ok(result),
@@ -298,19 +309,22 @@ impl Batch {
     }
 
     /// True if any resumable paused job can use `slot` (anti-starvation without blocking smaller slots or
-    /// unrelated jobs behind a paused job waiting at its cap or in grammar compilation backoff).
+    /// unrelated jobs behind a paused job waiting at its cap or in grammar compilation backoff). The backoff of an
+    /// implicit grammar is short, so its job keeps its place.
     pub(in crate::sched) fn paused_blocks_slot(&self, slot: i64) -> bool {
         let now = self.mono();
         self.paused.iter().any(|pj| {
             !pj.job.is_cancelled()
                 && !self.waits_at_cap(pj)
-                && !self.compile_waits.get(&pj.job.key()).is_some_and(|w| now < w.1)
+                && (pj.job.has_implicit_constraint()
+                    || !self.compile_waits.get(&pj.job.key()).is_some_and(|w| now < w.1))
                 && pj.original_prompt_len + pj.original_max_tokens - 1 <= slot
         })
     }
 
     /// Ascending by original_request_id: the strict arrival order of the resumes (M4).
-    pub(super) fn insert_paused(&mut self, pj: PausedJob) {
+    pub(in crate::sched) fn insert_paused(&mut self, pj: PausedJob) {
+        pj.job.show_waiting();
         let later = |other: &PausedJob| other.original_request_id > pj.original_request_id;
         let pos = self.paused.iter().position(later).unwrap_or(self.paused.len());
         self.paused.insert(pos, pj);
@@ -333,11 +347,14 @@ impl Batch {
             if self.waits_at_cap(pj) {
                 continue;
             }
+            let need = pj.original_prompt_len + pj.original_max_tokens - 1;
             // Respect grammar compilation backoff if a resumed constrained job hit compile_pending (M1).
             if self.compile_waits.get(&pj.job.key()).is_some_and(|w| now < w.1) {
+                if pj.job.has_implicit_constraint() {
+                    blocked_min_need = Some(blocked_min_need.map_or(need, |m| m.min(need)));
+                }
                 continue;
             }
-            let need = pj.original_prompt_len + pj.original_max_tokens - 1;
             let Some(slot_context) = self.slot_for_need(need) else {
                 continue;
             };
@@ -400,15 +417,23 @@ impl Batch {
             )
             .with_pause_id(pj.paused_generation, &config);
         drop(config);
+        let dropped = pj.job.constraint_dropped();
+        let resumed_payload = if dropped { resumed_payload.without_constraint() } else { resumed_payload };
         self.open_resumed(pj, slot_context, resumed_payload)
     }
 
-    fn open_resumed(&mut self, pj: PausedJob, slot_context: i64, resumed_payload: Payload) -> SchedResult<PausedAdmit> {
+    /// The engine ID of the next open: the reserved one of the request, or a new one.
+    fn next_engine_id(&mut self, reserved: Option<u64>) -> SchedResult<u64> {
         if self.next_id >= 1u128 << 64 {
             return protocol("The request ID limit was reached. Restart the worker.");
         }
-        let id = self.next_id as u64;
-        self.next_id += 1;
+        let id = reserved.unwrap_or_else(|| self.shared.claim_request_id(self.next_id as u64));
+        self.next_id = self.next_id.max(u128::from(id) + 1);
+        Ok(id)
+    }
+
+    fn open_resumed(&mut self, pj: PausedJob, slot_context: i64, resumed_payload: Payload) -> SchedResult<PausedAdmit> {
+        let id = self.next_engine_id(None)?;
         let index = self.free_contexts.iter().position(|c| *c == slot_context).ok_or_else(|| SchedError::Other {
             kind: "ValueError".into(),
             at: "batch_backend.py: free_contexts.remove".into(),
@@ -431,6 +456,7 @@ impl Batch {
         entry.slot_context = slot_context;
         pj.job.set_wire_cache_control(resumed_payload.fields.get("cache_control").and_then(Value::as_str));
         self.active.insert(id, entry);
+        pj.job.show_admitted(0);
         self.resuming_job = Some(pj);
         self.sync_count();
         let mut payload = crate::dict! {"op" => "open", "request_id" => id_value(id)};
@@ -454,13 +480,26 @@ impl Batch {
     /// server/batch_backend.py: _compile_pending. The engine refused the open because the grammar still compiles:
     /// the turn holds no slot meanwhile, goes back to its place in the line and opens again after
     /// COMPILE_POLL_SECONDS. Other turns may take the free slot. After COMPILE_WAIT_SECONDS it ends with
-    /// COMPILE_TIMEOUT.
-    pub(super) fn compile_pending(&mut self, entry: LiveRequest, resumed: Option<PausedJob>) -> SchedResult<()> {
+    /// COMPILE_TIMEOUT. A turn whose implicit grammar the engine refused, or did not compile in
+    /// IMPLICIT_WAIT_SECONDS, opens again at once without it. So do the next such turns, until a grammar opens.
+    pub(super) fn compile_pending(
+        &mut self,
+        id: u64,
+        entry: LiveRequest,
+        resumed: Option<PausedJob>,
+    ) -> SchedResult<()> {
         let job = entry.job.clone();
         self.free_contexts.push(entry.slot_context);
         let now = self.mono();
         let first = self.compile_waits.get(&job.key()).map_or(now, |w| w.0);
-        if now - first > constraint::COMPILE_WAIT_SECONDS {
+        let slow = self.grammars_are_slow || now - first > constraint::IMPLICIT_WAIT_SECONDS;
+        if slow && job.drop_implicit_constraint() {
+            self.grammars_are_slow = true;
+            let error = Value::str(constraint::PENDING_CODE);
+            self.shared.emit(&lines::engine_error_line_now(&id_value(entry.shown_id(id)), "open", Some(&error), true));
+        }
+        let dropped = job.constraint_dropped();
+        if now - first > constraint::COMPILE_WAIT_SECONDS && !dropped {
             self.deliver(&job, error_event(constraint::COMPILE_TIMEOUT))?;
             self.forget_job(&job);
             // As in release(): a request ended, and the slot can come from a closed first job.
@@ -468,7 +507,8 @@ impl Batch {
             self.completion_epoch = self.completion_epoch.saturating_add(1);
             return Ok(());
         }
-        self.compile_waits.insert(job.key(), (first, now + constraint::COMPILE_POLL_SECONDS));
+        let again = if dropped { now } else { now + constraint::COMPILE_POLL_SECONDS };
+        self.compile_waits.insert(job.key(), (first, again));
         if let Some(pj) = resumed {
             // M1: Preserve paused resume state (already_emitted + generated_tokens) instead of downgrading to waiting.
             self.insert_paused(pj);
@@ -570,11 +610,7 @@ impl Batch {
         if let Some(stub) = self.open_stub.as_mut() {
             return Ok(stub(job, slot_context));
         }
-        if self.next_id >= 1u128 << 64 {
-            return protocol("The request ID limit was reached. Restart the worker.");
-        }
-        let id = self.next_id as u64;
-        self.next_id += 1;
+        let id = self.next_engine_id(job.take_unused_id())?;
         let index = self.free_contexts.iter().position(|c| *c == slot_context).ok_or_else(|| SchedError::Other {
             kind: "ValueError".into(),
             at: "batch_backend.py: free_contexts.remove".into(),
@@ -589,9 +625,12 @@ impl Batch {
         entry.slot_context = slot_context;
         self.apply_pending_slot_outcomes();
         self.active.insert(id, entry);
+        job.show_admitted(0);
         let now = self.now();
         job.with_turn(|turn| {
-            turn.insert("request_id".into(), id_value(id));
+            // A second open has another engine ID. The log lines keep the reserved ID, or else the ID of the first open.
+            let request_id = job.request_id().or_else(|| as_id(turn.get("request_id"))).unwrap_or(id);
+            turn.insert("request_id".into(), id_value(request_id));
             turn.insert("t_admit".into(), Value::Float(now));
             turn.insert("t_first_gpu".into(), Value::Float(now));
             let submit = turn.get("t_submit").and_then(|v| {
@@ -613,6 +652,8 @@ impl Batch {
         }
         let upgraded = if prepared.is_none() { upgraded_shared.map(|n| job.payload.with_shared_prefix(n)) } else { None };
         let request = prepared.as_ref().or(upgraded.as_ref()).unwrap_or(&job.payload);
+        let bare = job.constraint_dropped().then(|| request.without_constraint());
+        let request = bare.as_ref().unwrap_or(request);
         job.set_wire_cache_control(request.fields.get("cache_control").and_then(Value::as_str));
         let prompt = request.prompt.as_ref().filter(|_| self.command_stub.is_none());
         if prompt.is_none() {

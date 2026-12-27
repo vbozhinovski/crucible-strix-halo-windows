@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <new>
 #include <random>
@@ -40,6 +41,11 @@ struct OffGrid {
   std::optional<PageKey> last_full_key{};
   size_t charge = 0;
   int tag = 0;
+  size_t tokens = 0;
+  std::vector<int> suffix{};
+  CheckpointRecord record{};
+  size_t TokenCount() const noexcept { return tokens; }
+  std::span<const int> Suffix() const noexcept { return suffix; }
 };
 using Store = HostCheckpointStore<OffGrid>;
 
@@ -115,11 +121,12 @@ struct TestPolicy : PagedStoragePolicy<Storage> {
 static_assert(PagedKvFamilyPolicy<TestPolicy<false>>);
 static_assert(!std::is_polymorphic_v<PagedKvCoordinator<TestPolicy<false>>>);
 
-HostPressureSample Host(uint64_t available, std::optional<double> psi = {}) {
+HostPressureSample Host(uint64_t available, std::optional<double> psi = {}, std::optional<double> psi_full = {}) {
   HostPressureSample s;
   s.valid = true;
   s.host_available_bytes = available;
   s.psi_some_avg10 = psi;
+  s.psi_full_avg10 = psi_full;
   return s;
 }
 
@@ -135,6 +142,7 @@ struct Kv : PagedKvCoordinator<TestPolicy<BindOnGrowthOnly>> {
   using Base::CheapClock;
   using Base::Checkpoints;
   using Base::NowClock;
+  using Base::SetAdmissionWaitBudgetForTest;
   // Opens a cold sequence and marks its prompt as written, as a finished prefill does.
   bool Open(int slot, uint64_t seq, const std::vector<int>& prompt) {
     std::string error;
@@ -176,100 +184,551 @@ void CheckStore(const Store& s) {
   size_t charges = 0;
   for (const auto& e : s.OffGrid()) charges += e.charge;
   assert(s.OffGridBytes() == charges);
-  assert(s.GridCount() == s.GridLruSize());
-  assert(s.TotalBytes() == s.GridCount() * kGridBytes + charges);
+  assert(s.TotalBytes() == s.GridCount() * s.GridEntryBytes() + charges);
+  std::vector<uint64_t> ids{0}, links;
+  for (const auto& [cid, e] : s.Grid()) ids.push_back(e.record.id), links.push_back(e.record.before);
+  for (const auto& e : s.OffGrid()) ids.push_back(e.record.id), links.push_back(e.record.before);
+  std::ranges::sort(ids);
+  assert(std::ranges::adjacent_find(ids) == ids.end());
+  for (const uint64_t id : links) assert(std::ranges::binary_search(ids, id));  // each link names a stored checkpoint
+}
+
+// A pool and its store, with the calls that a family makes. The pages of each text stay in the pool.
+struct CheckpointRig {
+  KvPagePool pool;
+  Store store;
+  uint64_t seq = 0;
+  int tag = 0;
+
+  CheckpointRig(uint32_t pages, size_t grid_bytes, size_t budget)
+      : pool({.total_pages = pages, .page_bytes = kPageBytes, .max_active_sequences = 2}),
+        store(pool, grid_bytes, budget) {}
+
+  void Open(std::span<const int> text, const StateTenant& tenant = kLocalTenant) {
+    ++seq;
+    assert(pool.OpenSequence(seq, tenant, text, {}, {}, seq));
+    store.ReclaimEvicted(pool);
+  }
+  void Close() { pool.ReleaseSequence(seq, /*keep_in_cache=*/true); }
+  // Saves the state after text, which ends at a page end.
+  uint64_t SaveGrid(std::span<const int> text) {
+    Open(text);
+    const size_t block = text.size() / kKvPageTokens - 1;
+    const uint64_t cid = store.NextGridId();
+    assert(pool.AttachGdpCheckpoint(seq, block, cid, kGridBytes));
+    assert(store.StoreGrid(cid, {}, pool.SequenceBlockNode(seq, block), text.size()));
+    Close();
+    return cid;
+  }
+  // Saves the state after text, which ends inside a page.
+  Store::OffGridIterator SaveTail(std::span<const int> text, size_t charge) {
+    Open(text);
+    OffGrid entry = Tail(text, charge);
+    store.EvictForOffGrid(charge, entry.last_full_key, text);
+    store.InsertOffGrid(std::move(entry));
+    Close();
+    return store.OffGrid().begin();
+  }
+  OffGrid Tail(std::span<const int> text, size_t charge) {
+    const size_t blocks = text.size() / kKvPageTokens;
+    const auto suffix = text.last(text.size() % kKvPageTokens);
+    return {.last_full_key = blocks ? pool.SequenceBlockKey(seq, blocks - 1) : std::nullopt, .charge = charge,
+            .tag = ++tag, .tokens = text.size(), .suffix = {suffix.begin(), suffix.end()}};
+  }
+  // The tokens of a prompt that the best stored checkpoint saves.
+  size_t Match(std::span<const int> prompt) {
+    const auto plan = pool.PlanPrefix(kLocalTenant, prompt);
+    size_t best = 0;
+    for (size_t b = 0; b < plan.matched_nodes.size(); ++b) {
+      const auto meta = pool.GetNodeGdpCheckpoint(plan.matched_nodes[b]);
+      if (meta && store.FindGrid(meta->checkpoint_id)) best = (b + 1) * kKvPageTokens;
+    }
+    for (const auto& e : store.OffGrid()) {
+      const size_t blocks = e.tokens / kKvPageTokens;
+      if (e.tokens > prompt.size() || blocks > plan.matched_nodes.size()) continue;
+      if (blocks && e.last_full_key->prefix_block_hash != plan.matched_hashes[blocks - 1]) continue;
+      if (std::ranges::equal(e.suffix, prompt.subspan(blocks * kKvPageTokens, e.suffix.size()))) best = std::max(best, e.tokens);
+    }
+    return best;
+  }
+  // The rank of a stored grid checkpoint, or of a tail by its tag.
+  Store::Ranked RankOf(uint64_t cid) {
+    for (const auto& c : store.Rank()) if (c.grid_id == cid) return c;
+    throw std::logic_error("not stored");
+  }
+  Store::Ranked RankOf(Store::OffGridIterator tail) {
+    for (const auto& c : store.Rank()) if (c.off_grid == tail) return c;
+    throw std::logic_error("not stored");
+  }
+};
+
+std::vector<int> Joined(std::span<const int> start, const std::vector<int>& more) {
+  std::vector<int> text(start.begin(), start.end());
+  text.insert(text.end(), more.begin(), more.end());
+  return text;
 }
 
 void TestStoreEvictionOrder() {
-  Store s(kGridBytes, 400);
-  for (uint64_t id = 1; id <= 4; ++id) assert(s.StoreGrid(id, std::vector<uint8_t>(kGridBytes)));
-  s.TouchGrid(1);  // A resume is a use, so 2 is now the oldest.
-  assert(s.StoreGrid(5, std::vector<uint8_t>(kGridBytes)));
-  assert(s.FindGrid(1) && !s.FindGrid(2) && s.GridCount() == 4);
+  CheckpointRig rig(64, kGridBytes, 400);
+  Store& s = rig.store;
+  std::vector<uint64_t> ids;
+  for (int i = 1; i <= 4; ++i) ids.push_back(rig.SaveGrid(Tokens(64, i)));
+  s.TouchGrid(ids[0]);  // A resume is a use, so the second one is now the oldest.
+  ids.push_back(rig.SaveGrid(Tokens(64, 5)));
+  assert(s.FindGrid(ids[0]) && !s.FindGrid(ids[1]) && s.GridCount() == 4);
 
   // A pinned payload stays, and an optional store gives up when only pinned payloads remain.
-  const uint64_t pinned[] = {3, 4, 1, 5};
-  assert(!s.StoreGrid(6, std::vector<uint8_t>(kGridBytes), pinned, /*optional=*/true));
-  assert(s.GridCount() == 4 && !s.FindGrid(6));
-  assert(s.StoreGrid(7, std::vector<uint8_t>(kGridBytes), std::span(pinned, 1)));
-  assert(s.FindGrid(3) && !s.FindGrid(4));
+  const uint64_t pinned[] = {ids[2], ids[3], ids[0], ids[4]};
+  rig.Open(Tokens(64, 6));
+  const uint32_t node = rig.pool.SequenceBlockNode(rig.seq, 0);
+  assert(!s.StoreGrid(100, {}, node, 64, pinned, /*optional=*/true));
+  assert(s.GridCount() == 4 && !s.FindGrid(100));
+  assert(s.StoreGrid(101, {}, node, 64, std::span(pinned, 1)));
+  assert(s.FindGrid(ids[2]) && !s.FindGrid(ids[3]));
   CheckStore(s);
 }
 
-void TestStoreSharesBudget() {
-  // A grid insert takes from off-grid entries above half of the budget first, and an off-grid insert the reverse.
-  Store s(kGridBytes, 400);
-  for (int i = 0; i < 3; ++i) s.InsertOffGrid({.charge = 100, .tag = i});
-  assert(s.StoreGrid(1, std::vector<uint8_t>(kGridBytes)));
-  assert(s.StoreGrid(2, std::vector<uint8_t>(kGridBytes)));
-  assert(s.OffGridCount() == 2 && s.GridCount() == 2);
-  assert(s.OffGrid().front().tag == 2 && s.OffGrid().back().tag == 1);  // the oldest entry left
+// Issue #375: grid checkpoints could use only the half of the budget that the off-grid ones did not hold, so the start that
+// all requests share left the store at the 68th grid save. Old tails of prompts that no client continues held the rest.
+void TestGridCheckpointsUseTheWholeBudget() {
+  constexpr size_t kBudget = size_t(4096) << 20, kState = kNemoGdpCheckpointBytes;
+  for (const int tails : {0, 5, 67}) {
+    CheckpointRig rig(4096, kState, kBudget);
+    for (int i = 0; i < tails; ++i) rig.SaveTail(Tokens(100, 1000 + i), kState + 100000);
+    const auto start = Tokens(1024, 1);
+    rig.SaveGrid(start);
+    for (int i = 1; i < 90; ++i) rig.SaveGrid(Tokens(1024, 1 + i * 2));
+    assert(rig.store.GridCount() == 90 && rig.Match(start) == 1024);
+    assert(rig.store.OffGridCount() == std::min<size_t>(size_t(tails), 45));
+    for (int i = 90; i < 200; ++i) rig.SaveGrid(Tokens(1024, 1 + i * 2));
+    assert(rig.store.GridCount() >= 130 && rig.store.TotalBytes() <= kBudget);
+    CheckStore(rig.store);
+  }
+}
 
+// Issue #375: one stream saves many checkpoints of a long conversation. Its early ones leave first. An idle conversation and
+// a system prompt that two conversations share keep theirs.
+void TestBusyStreamKeepsIdleAndSharedCheckpoints() {
+  for (const size_t step : {size_t(512), size_t(8192)}) {
+    CheckpointRig rig(16384, kGridBytes, 12 * kGridBytes);
+    const auto idle = Tokens(9000, 1), start = Tokens(32768, 100);
+    rig.SaveTail(idle, kGridBytes);
+    rig.SaveGrid(start);
+    for (const int seed : {200, 300}) rig.SaveTail(Joined(start, Tokens(100, seed)), kGridBytes);
+    rig.store.TouchGrid(rig.pool.GetNodeGdpCheckpoint(rig.pool.PlanPrefix(kLocalTenant, start).matched_nodes.back())->checkpoint_id);
+    const auto busy = Tokens(64 * step, 5000);
+    for (size_t turn = 1; turn <= 64; ++turn) {
+      const auto text = std::span(busy).first(turn * step);
+      if (turn % 4 == 0) rig.SaveTail(text.first(text.size() - 30), kGridBytes);
+      rig.SaveGrid(text);
+      assert(rig.Match(text) == text.size());
+      assert(rig.store.TotalBytes() <= 12 * kGridBytes);
+    }
+    assert(rig.pool.Stats().cold_evictions == 0);
+    assert(rig.Match(idle) == 9000);
+    assert(rig.Match(Joined(start, Tokens(500, 400))) == 32768);
+    CheckStore(rig.store);
+  }
+}
+
+// The start that conversations share gets its checkpoint after a long conversation saved later ones. The later ones must link
+// to it: the store would otherwise take it for an early part of one conversation.
+void TestSharedStartSavedLateStays() {
+  CheckpointRig rig(4096, kGridBytes, 12 * kGridBytes);
+  const auto start = Tokens(10240, 1), first = Joined(start, Tokens(30720, 100)), second = Joined(start, Tokens(12800, 200));
+  for (const size_t tokens : {4096, 16384, 28672, 40960}) rig.SaveGrid(std::span(first).first(tokens));
+  rig.SaveGrid(start);
+  for (size_t turn = 1; turn <= 50; ++turn) {
+    rig.SaveGrid(std::span(second).first(start.size() + turn * 256));
+    assert(rig.Match(start) == start.size());
+  }
+  assert(rig.Match(Joined(start, Tokens(100, 300))) == start.size());
+}
+
+// A checkpoint between two stored ones takes over a part of the tokens that the later one saves.
+void TestInteriorSaveLinksLaterCheckpoints() {
+  CheckpointRig rig(1024, kGridBytes, 100 * kGridBytes);
+  const auto text = Tokens(33000, 1);
+  const auto first = [&](size_t tokens) { return std::span(text).first(tokens); };
+  rig.SaveGrid(first(8192));
+  const uint64_t late = rig.SaveGrid(first(32768));
+  const auto tail = rig.SaveTail(first(33000), kGridBytes);
+  assert(rig.RankOf(late).saved_tokens == 24576 && rig.RankOf(tail).saved_tokens == 232);
+  const double alone = rig.RankOf(late).cost;
+
+  const uint64_t between = rig.SaveGrid(first(16384));
+  assert(rig.RankOf(between).saved_tokens == 8192 && rig.RankOf(between).to_end == 33000 - 16384);
+  assert(rig.RankOf(late).saved_tokens == 16384 && rig.RankOf(late).cost < alone);
+  const auto off_grid = rig.SaveTail(first(20010), kGridBytes);  // also in the page that a later checkpoint continues
+  assert(rig.RankOf(off_grid).saved_tokens == 20010 - 16384 && rig.RankOf(late).saved_tokens == 32768 - 20010);
+
+  // Another text that leaves this one inside that page does not continue the tail, and its start is now a fork.
+  const uint64_t other = rig.SaveGrid(Joined(first(20000), Tokens(32, 7)));
+  assert(rig.RankOf(other).saved_tokens == 20032 - 16384 && rig.RankOf(between).to_end == 0);
+  rig.store.EraseGrid(other);
+
+  // The next stored one takes over the tokens of one that leaves.
+  rig.store.EraseOffGrid(off_grid);
+  rig.store.EraseGrid(between);
+  assert(rig.RankOf(late).saved_tokens == 24576 && rig.RankOf(tail).saved_tokens == 232);
+}
+
+// A page of an idle conversation can leave the pool for the disk and come back as another tree node. Its tail stays, and
+// then has its place again.
+void TestTailFindsItsPageAgain() {
+  CheckpointRig rig(16, kGridBytes, 100 * kGridBytes);
+  const auto text = Tokens(200, 1);
+  const uint64_t grid = rig.SaveGrid(std::span(text).first(64));
+  const auto tail = rig.SaveTail(text, kGridBytes);
+  const uint32_t node = rig.pool.FindNode(*tail->last_full_key);
+  assert(rig.RankOf(tail).saved_tokens == 136);
+  for (int i = 0; i < 2; ++i) assert(rig.pool.EvictOneColdLeaf({}, /*allow_spill=*/false).evicted);
+  rig.store.ReclaimEvicted(rig.pool);
+  assert(rig.RankOf(tail).at.node == kInvalidTreeNode && rig.RankOf(tail).saved_tokens == 136);
+  rig.SaveGrid(Tokens(128, 9));  // takes the free nodes
+  rig.SaveGrid(std::span(text).first(192));
+  assert(rig.pool.FindNode(*tail->last_full_key) != node && rig.RankOf(tail).saved_tokens == 8);
+  assert(rig.RankOf(grid).saved_tokens == 64);
+}
+
+// With a state folder, the pages of an idle conversation go to disk and its tails stay. They must keep their links: 20 turn
+// ends of one conversation would otherwise each count as its only checkpoint, and push out the only one of another.
+void TestTailsWithoutPagesKeepTheirLinks() {
+  CheckpointRig rig(4096, kGridBytes, 24 * kGridBytes);
+  const auto turns = Tokens(8001, 1), single = Tokens(4010, 20);
+  for (size_t turn = 1; turn <= 20; ++turn) rig.SaveTail(std::span(turns).first(6001 + 100 * turn), kGridBytes);
+  const auto last = rig.store.OffGrid().begin();
+  const int tag = rig.SaveTail(single, kGridBytes)->tag;
+  while (rig.pool.EvictOneColdLeaf({}, /*allow_spill=*/false).evicted) {}
+  rig.store.ReclaimEvicted(rig.pool);
+  assert(rig.RankOf(last).at.node == kInvalidTreeNode && rig.RankOf(last).saved_tokens == 100);
+  assert(rig.RankOf(std::next(last)).to_end == 100);
+  for (int i = 0; i < 22; ++i) rig.SaveTail(Tokens(3001, 100 + 5 * i), kGridBytes);
+  assert(std::ranges::count(rig.store.OffGrid(), tag, &OffGrid::tag) == 1);
+  CheckStore(rig.store);
+
+  // While a new checkpoint replaces the one that a kept link names, the link goes to the one before that.
+  CheckpointRig replacing(16, kGridBytes, 100 * kGridBytes);
+  const auto text = Tokens(200, 1);
+  for (const size_t tokens : {64, 128}) replacing.SaveGrid(std::span(text).first(tokens));
+  const auto tail = replacing.SaveTail(text, kGridBytes);
+  assert(replacing.pool.EvictOneColdLeaf({}, /*allow_spill=*/false).evicted);
+  const uint32_t page = replacing.pool.PlanPrefix(kLocalTenant, text).matched_nodes.at(1);
+  assert(replacing.RankOf(tail).saved_tokens == 72);
+  for (const auto& c : replacing.store.Rank({page, 128})) assert(c.off_grid != tail || c.saved_tokens == 136);
+}
+
+// A page can get another checkpoint while the store still holds the old payload. No match can reach that payload, so it
+// leaves first.
+void TestUnreachablePayloadLeavesFirst() {
+  CheckpointRig rig(64, kGridBytes, 400);
+  const auto text = Tokens(1280, 1);
+  const uint64_t old = rig.SaveGrid(text), other = rig.SaveGrid(Tokens(64, 9));
+  assert(rig.RankOf(old).cost > rig.RankOf(other).cost);
+  rig.Open(text);
+  assert(rig.pool.AttachGdpCheckpoint(rig.seq, 19, rig.store.NextGridId(), kGridBytes));
+  rig.Close();
+  assert(rig.RankOf(old).cost == 0 && rig.RankOf(old).at.node == kInvalidTreeNode);
+  rig.store.EvictFor(kGridBytes, 2 * kGridBytes, {});
+  assert(!rig.store.FindGrid(old) && rig.store.FindGrid(other));
+}
+
+void TestStoreRechargesAndProtects() {
+  CheckpointRig rig(64, kGridBytes, 400);
+  Store& s = rig.store;
+  for (int i = 0; i < 3; ++i) rig.SaveTail(Tokens(70, i + 1), 100);
+  const uint64_t grid = rig.SaveGrid(Tokens(128, 9));
   const OffGrid* oldest = &s.OffGrid().back();
-  s.EvictFor(200, 400, /*prefer_evict_off_grid=*/true, {}, oldest);
-  assert(s.OffGridCount() == 2 && s.GridCount() == 0);  // half of the budget is not above half
-  s.EvictFor(300, 400, /*prefer_evict_off_grid=*/true, {}, oldest);
-  assert(s.OffGridCount() == 1 && &s.OffGrid().back() == oldest);
-  CheckStore(s);
-
+  s.EvictFor(200, 400, {}, {}, oldest);
+  assert(s.OffGridCount() == 1 && &s.OffGrid().back() == oldest && s.FindGrid(grid));
+  s.EvictFor(400, 400, {}, {}, oldest);
+  assert(s.OffGridCount() == 1 && s.GridCount() == 0);
   s.RechargeOffGrid(s.OffGrid().begin(), 40);
   assert(s.OffGridBytes() == 40);
   CheckStore(s);
 }
 
 void TestStoreMinimumBudget() {
-  Store s(kGridBytes, 0);  // A store without a configured cache still holds four states.
-  for (uint64_t id = 1; id <= 6; ++id) assert(s.StoreGrid(id, std::vector<uint8_t>(kGridBytes)));
-  assert(s.GridCount() == 4 && s.FindGrid(3) && !s.FindGrid(2));
+  CheckpointRig rig(64, kGridBytes, 0);  // A store without a configured cache still holds four states.
+  std::vector<uint64_t> ids;
+  for (int i = 1; i <= 6; ++i) ids.push_back(rig.SaveGrid(Tokens(64, i)));
+  assert(rig.store.GridCount() == 4 && rig.store.FindGrid(ids[2]) && !rig.store.FindGrid(ids[1]));
+  CheckpointRig tails(64, kGridBytes, 0);
+  for (int i = 1; i <= 6; ++i) tails.SaveTail(Tokens(70, i), kGridBytes);
+  assert(tails.store.OffGridCount() == 2);
 }
 
-void TestStoreFuzzWithFailedAllocations() {
-  std::mt19937 rng(7);
-  Store s(kGridBytes, 1200);
-  uint64_t next = 0;
-  int failures = 0;
-  for (int step = 0; step < 20000; ++step) {
-    const uint64_t id = next ? 1 + rng() % next : 1;
-    std::vector<uint8_t> payload(kGridBytes);
-    OffGrid entry{.charge = 1 + rng() % 300, .tag = step};
-    const size_t before = s.TotalBytes();
-    try {
-      switch (rng() % 6) {
-        case 0:
-        case 1: {
-          const uint64_t cid = rng() % 4 ? ++next : id;  // Some stores replace a resident ID.
-          s.EraseGrid(cid);
-          g_fail_after = rng() % 5;
-          (void)s.StoreGrid(cid, std::move(payload));
-          g_fail_after = -1;
-          assert(s.FindGrid(cid));
-          break;
-        }
-        case 2:
-          s.EvictFor(entry.charge, 1200, /*prefer_evict_off_grid=*/false);
-          g_fail_after = rng() % 2;
-          s.InsertOffGrid(std::move(entry));
-          g_fail_after = -1;
-          break;
-        case 3: s.TouchGrid(id); break;
-        case 4: s.EraseGrid(id); break;
-        case 5:
-          if (s.OffGridCount()) {
-            auto it = std::next(s.OffGrid().begin(), long(rng() % s.OffGridCount()));
-            if (rng() % 2) s.TouchOffGrid(it);
-            else s.EraseOffGrid(it);
-          }
-          break;
-      }
-    } catch (const std::bad_alloc&) {
-      g_fail_after = -1;
-      ++failures;
-      assert(s.TotalBytes() <= before);  // A failed insert can evict, but it adds nothing.
-    }
-    CheckStore(s);
-    assert(s.TotalBytes() <= 1200);
+// The rules of the store, written again over whole texts. It knows no tree: a checkpoint comes before another one when its
+// text starts the other text. One whose page left the pool keeps the link of the last save.
+struct StoreModel {
+  struct Saved {
+    StateTenant tenant;
+    std::vector<int> text;
+    size_t bytes;
+    CheckpointUse use;
+    bool placed = true;  // its last full page is in the pool
+    bool replaced = false;
+    int64_t before = 0;  // 0: none
+  };
+  static constexpr int64_t kIncoming = std::numeric_limits<int64_t>::max();
+  struct Cost {
+    size_t tokens, saved, to_end;
+    double cost;
+    bool operator==(const Cost&) const = default;
+  };
+  std::map<int64_t, Saved> saved;  // Positive keys are grid IDs, negative ones the tags of tails.
+  uint64_t saves = 0, uses = 0;
+
+  static bool Before(const Saved& a, const Saved& b) {
+    return a.placed && b.placed && !a.replaced && !b.replaced && a.tenant == b.tenant && a.text.size() < b.text.size() &&
+           std::equal(a.text.begin(), a.text.end(), b.text.begin());
   }
-  assert(failures > 500);
+  static std::map<int64_t, int64_t> Links(const std::map<int64_t, Saved>& all) {
+    std::map<int64_t, int64_t> before;
+    for (const auto& [id, c] : all) {
+      if (!c.placed) {
+        int64_t kept = c.before;
+        while (kept && all.at(kept).replaced) kept = all.at(kept).before;
+        if (kept) before[id] = kept;
+        continue;
+      }
+      const Saved* nearest = nullptr;
+      for (const auto& [other, p] : all) {
+        if (!Before(p, c) || (nearest && p.text.size() <= nearest->text.size())) continue;
+        nearest = &p;
+        before[id] = other;
+      }
+    }
+    return before;
+  }
+  static void Remove(std::map<int64_t, Saved>& all, int64_t id) {
+    const auto gone = all.extract(id);
+    if (gone.empty()) return;
+    for (auto& [other, c] : all) if (c.before == id) c.before = gone.mapped().before;
+  }
+  std::map<int64_t, Saved> With(const Saved& incoming) const {
+    auto all = saved;
+    for (auto& [id, c] : all) c.replaced = id > 0 && incoming.text.size() % kKvPageTokens == 0 &&
+                                           c.tenant == incoming.tenant && c.text == incoming.text;
+    all.emplace(kIncoming, incoming);
+    return all;
+  }
+  void Save(int64_t id, const Saved& incoming) {
+    const auto all = With(incoming);
+    auto links = Links(all);
+    saved.emplace(id, incoming);
+    for (const auto& [other, c] : all) {
+      if (c.replaced) continue;
+      const int64_t before = links[other];
+      saved.at(other == kIncoming ? id : other).before = before == kIncoming ? id : before;
+    }
+    ++saves, ++uses;
+  }
+  std::map<int64_t, Cost> Costs(const std::map<int64_t, Saved>& all) const {
+    const auto before = Links(all);
+    std::map<int64_t, std::vector<int64_t>> after;
+    for (const auto& [id, other] : before) after[other].push_back(id);
+    std::map<int64_t, Cost> costs;
+    for (const auto& [id, c] : all) {
+      const size_t tokens = c.replaced ? 0 : c.text.size();
+      const size_t only = tokens - (before.contains(id) ? all.at(before.at(id)).text.size() : 0);
+      int64_t end = id;
+      while (after[end].size() == 1) end = after[end].front();
+      const size_t to_end = all.at(end).text.size() - c.text.size();
+      costs[id] = {tokens, only, to_end, double(only) * 2048 / double(2048 + to_end) / double(saves + 2 - c.use.save) /
+                                             double(c.bytes)};
+    }
+    return costs;
+  }
+  size_t Bytes() const {
+    size_t bytes = 0;
+    for (const auto& [id, c] : saved) bytes += c.bytes;
+    return bytes;
+  }
+  // The checkpoints that leave for `bytes`, in order.
+  std::vector<int64_t> Victims(size_t bytes, size_t budget, const std::optional<Saved>& incoming,
+                               std::span<const uint64_t> pinned = {}) const {
+    auto all = incoming ? With(*incoming) : saved;
+    std::vector<int64_t> out;
+    for (size_t total = Bytes(); total + bytes > budget;) {
+      const auto costs = Costs(all);
+      int64_t victim = 0;
+      for (const auto& [id, cost] : costs) {
+        if (id == kIncoming || (id > 0 && std::ranges::count(pinned, uint64_t(id)))) continue;
+        const auto order = [&](int64_t key) { return std::pair(costs.at(key).cost, all.at(key).use.order); };
+        if (!victim || order(id) < order(victim)) victim = id;
+      }
+      if (!victim) break;
+      total -= all.at(victim).bytes;
+      Remove(all, victim);
+      out.push_back(victim);
+    }
+    return out;
+  }
+};
+
+// Saves, matches, interior saves, second saves of one place, page evictions, smaller budgets and failed allocations in
+// random order, for two tenants whose texts share their starts. After each step the store has the bytes, the links, the costs
+// and the checkpoints of the model.
+void FuzzStoreAgainstModel(uint32_t seed, std::array<int, 7>& seen) {
+  constexpr size_t kBlocks = 5;
+  std::mt19937 rng(seed);
+  const auto pick = [&](size_t n) { return size_t(rng()) % n; };
+  const size_t budget = (4 + seed % 5) * kGridBytes;
+  std::array<StateTenant, 2> tenants{kLocalTenant, kLocalTenant};
+  tenants[1][0] = 1;
+  std::vector<std::vector<int>> texts;  // The first and the third block have two versions. The tails can leave inside a page.
+  for (int version = 0; version < 8; ++version) {
+    auto& text = texts.emplace_back();
+    for (size_t block = 0; block <= kBlocks; ++block) {
+      const int kind = block < 1 ? version / 4 : block < 2 ? 0 : version / 2 % 2;
+      const auto ids = Tokens(kKvPageTokens, 10 * int(block + 1) + kind);
+      text.insert(text.end(), ids.begin(), ids.end());
+    }
+    if (version % 2) for (size_t i = 4 * kKvPageTokens + 20; i < text.size(); ++i) text[i] += 500000;
+  }
+  CheckpointRig rig(24, kGridBytes, budget);
+  Store& s = rig.store;
+  StoreModel model;
+  using Saved = StoreModel::Saved;
+
+  const auto resident = [&](const Saved& c) {
+    const size_t blocks = c.text.size() / kKvPageTokens;
+    return blocks > 0 && rig.pool.PlanPrefix(c.tenant, c.text).matched_nodes.size() == blocks;
+  };
+  const auto sync_pages = [&] {
+    for (auto it = model.saved.begin(); it != model.saved.end();) {
+      auto& [id, c] = *it++;
+      c.placed = resident(c);
+      if (id > 0 && !c.placed) StoreModel::Remove(model.saved, id);
+    }
+  };
+  const auto check = [&] {
+    CheckStore(s);
+    assert(s.TotalBytes() == model.Bytes() && s.TotalBytes() <= budget);
+    const auto ranked = s.Rank();
+    const auto costs = model.Costs(model.saved);
+    assert(ranked.size() == costs.size() && s.GridCount() + s.OffGridCount() == costs.size());
+    for (const auto& c : ranked) {
+      const auto want = costs.find(c.off_grid ? -int64_t((*c.off_grid)->tag) : int64_t(c.grid_id));
+      assert(want != costs.end());
+      assert((want->second == StoreModel::Cost{c.at.tokens, c.saved_tokens, c.to_end, c.cost}));
+      seen[0] += c.before != Store::kNone;
+      seen[1] += c.off_grid && c.before != Store::kNone && c.to_end > 0;
+      seen[6] += c.before != Store::kNone && c.at.node == kInvalidTreeNode;
+    }
+  };
+  // Runs one call of the store that can evict, sometimes with a failed allocation. Returns whether it ended.
+  const auto evicting = [&](const std::vector<int64_t>& victims, bool can_fail, auto call) {
+    bool ended = true;
+    if (can_fail && pick(4) == 0) g_fail_after = long(pick(40));
+    try {
+      call();
+    } catch (const std::bad_alloc&) {
+      ended = false;
+      ++seen[2];
+    }
+    g_fail_after = -1;
+    // A failed call removed the first victims and added nothing.
+    bool gone = true;
+    for (const int64_t id : victims) {
+      const bool stored = id > 0 ? s.FindGrid(uint64_t(id)) != nullptr
+                                 : std::ranges::any_of(s.OffGrid(), [&](const OffGrid& e) { return e.tag == -id; });
+      assert(gone || stored);
+      gone = !stored;
+      assert(gone || !ended);
+      if (gone) StoreModel::Remove(model.saved, id);
+      seen[3] += gone;
+    }
+    return ended;
+  };
+
+  for (int step = 0; step < 250; ++step) {
+    const size_t op = pick(10);
+    if (op < 6) {
+      const auto& whole = texts[pick(texts.size())];
+      const size_t tokens = pick(2) ? (1 + pick(kBlocks)) * kKvPageTokens : 1 + pick(whole.size() - 1);
+      const StateTenant& tenant = tenants[pick(2)];
+      const std::vector<int> text(whole.begin(), whole.begin() + long(tokens));
+      rig.Open(text, tenant);
+      sync_pages();
+      const auto same = std::ranges::find_if(model.saved, [&](const auto& item) {
+        return item.second.tenant == tenant && item.second.text == text;
+      });
+      seen[4] += std::ranges::any_of(model.saved, [&](const auto& item) {
+        return item.second.tenant == tenant && item.second.text.size() > tokens &&
+               std::equal(text.begin(), text.end(), item.second.text.begin());
+      });
+      Saved incoming{tenant, text, kGridBytes, {model.saves + 1, model.uses + 1}, tokens >= kKvPageTokens};
+      if (tokens % kKvPageTokens == 0) {
+        const size_t block = tokens / kKvPageTokens - 1;
+        const uint64_t cid = s.NextGridId(), old = same == model.saved.end() ? 0 : uint64_t(same->first);
+        const bool attach_first = pick(2);  // Hy4.1 stores the payload before it attaches the ID, the others after.
+        const auto replace_id = [&] {
+          assert(rig.pool.AttachGdpCheckpoint(rig.seq, block, cid, kGridBytes));
+          s.EraseGrid(old);
+          StoreModel::Remove(model.saved, int64_t(old));
+        };
+        if (attach_first) replace_id();
+        std::vector<uint64_t> pinned;
+        for (const auto& [id, c] : model.saved) if (id > 0 && pick(8) == 0) pinned.push_back(uint64_t(id));
+        const auto victims = model.Victims(kGridBytes, budget, incoming, pinned);
+        const uint32_t node = rig.pool.SequenceBlockNode(rig.seq, block);
+        bool stored = false;
+        evicting(victims, true, [&] { stored = s.StoreGrid(cid, {}, node, tokens, pinned, /*optional=*/true); });
+        if (stored) model.Save(int64_t(cid), incoming);
+        if (!attach_first && stored) {
+          if (pick(4) == 0) {  // The attach failed.
+            s.EraseGrid(cid);
+            StoreModel::Remove(model.saved, int64_t(cid));
+          } else {
+            replace_id();
+          }
+        }
+      } else if (same != model.saved.end()) {
+        s.TouchOffGrid(std::ranges::find(s.OffGrid(), int(-same->first), &OffGrid::tag));
+        same->second.use = {model.saves, ++model.uses};
+      } else {
+        incoming.bytes = 60 + pick(100);
+        OffGrid entry = rig.Tail(text, incoming.bytes);
+        const int tag = entry.tag;
+        const auto victims = model.Victims(entry.charge, budget, incoming);
+        if (evicting(victims, true, [&] { s.EvictForOffGrid(entry.charge, entry.last_full_key, text); }) &&
+            evicting({}, true, [&] { s.InsertOffGrid(std::move(entry)); })) {
+          model.Save(-tag, incoming);
+        }
+      }
+      rig.Close();
+    } else if (op == 6 && !model.saved.empty()) {
+      auto& [id, c] = *std::next(model.saved.begin(), long(pick(model.saved.size())));
+      if (id > 0) s.TouchGrid(uint64_t(id));
+      else s.TouchOffGrid(std::ranges::find(s.OffGrid(), int(-id), &OffGrid::tag));
+      c.use = {model.saves, ++model.uses};
+    } else if (op == 7) {
+      for (size_t n = 1 + pick(6); n > 0; --n) seen[5] += rig.pool.EvictOneColdLeaf({}, /*allow_spill=*/false).evicted;
+      s.ReclaimEvicted(rig.pool);
+      sync_pages();
+    } else if (op == 8) {
+      s.PruneOrphans(rig.pool, nullptr);
+      for (auto it = model.saved.begin(); it != model.saved.end();) {
+        const auto& [id, c] = *it++;
+        if (!c.placed && c.text.size() >= kKvPageTokens) StoreModel::Remove(model.saved, id);
+      }
+    } else if (op == 9 && pick(4) == 0) {
+      const size_t smaller = pick(budget + 1);
+      evicting(model.Victims(0, smaller, {}), false, [&] { s.EvictFor(0, smaller, {}); });
+      assert(s.TotalBytes() <= smaller);
+    }
+    check();
+  }
+  rig.pool.CheckInvariants();
+}
+
+void TestStoreFuzzAgainstModel() {
+  // Links, tails with links on both sides, failures, evictions, interior saves, page evictions, links without a page.
+  std::array<int, 7> seen{};
+  for (uint32_t seed = 0; seed < 32; ++seed) FuzzStoreAgainstModel(seed, seen);
+  assert(seen[0] > 5000 && seen[1] > 200 && seen[2] > 200 && seen[3] > 1000 && seen[4] > 500 && seen[5] > 500 && seen[6] > 200);
 }
 
 // ---- KvSegmentController ----
@@ -306,6 +765,186 @@ void TestExpandStopsAtCeiling() {
   assert(storage.segments == std::set<uint32_t>{0});
 }
 
+// Issue #489: MemAvailable below reserve drains immediately until recovered, while PSI-only contraction
+// rate-limits to one segment per 10s avg10 window and ignores some-only spikes when host RAM is plentiful.
+void TestPressureContractionPolicy() {
+  auto make_four_cold = [](Storage& storage) {
+    storage = WithSegments(1);
+    KvSegmentControllerConfig cfg = Config(4, 1, 4, 2);
+    cfg.reserve_bytes = 4096;  // 4 segments (1024 B each); headroom band ends at 8192 B
+    cfg.idle_shrink_seconds = 0.0;
+    return cfg;
+  };
+  auto fill_four_cold = [](Kv<>& kv) {
+    assert(kv.Open(0, 1, Tokens(16 * kKvPageTokens, 1)));
+    kv.CanonicalizeCompletedBlocks(0, 1, 16);
+    kv.ReleaseSequence(0, 1, /*keep_in_cache=*/true);
+    assert(kv.Pool().AllocatedSegments() == 4 && kv.Pool().Counts().cold_cached_pages == 16);
+  };
+
+  // (a) Real MemAvailable deficit drains multiple segments in one call and stops once MemAvailable recovers,
+  // even while the 10s PSI EWMA remains high; immediate follow-up respects the PSI cooldown.
+  {
+    Storage storage;
+    const auto cfg = make_four_cold(storage);
+    Kv<> kv(storage, cfg);
+    fill_four_cold(kv);
+    kv.SetHostPressureOverrideForTest(std::nullopt);
+    kv.SetHostPressureProbeForTest([&] {
+      const uint32_t freed = 4 - kv.Pool().AllocatedSegments();
+      return Host(cfg.reserve_bytes - 2048 + uint64_t(freed) * kv.SegmentBytes(), 25.0);
+    });
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 2 && storage.segments.size() == 2);
+    // Still at reserve_bytes with high PSI some avg10, but inside the 10s cooldown from the deficit shrink.
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 2);
+    // A renewed MemAvailable deficit bypasses the PSI cooldown immediately.
+    kv.SetHostPressureOverrideForTest(Host(cfg.reserve_bytes - 1, 0.0));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 1 && storage.segments.size() == 1);
+  }
+  {
+    Storage storage;
+    const auto cfg = make_four_cold(storage);
+    Kv<> kv(storage, cfg);
+    fill_four_cold(kv);
+    kv.SetHostPressureOverrideForTest(Host(cfg.reserve_bytes - 1, 0.0));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 1 && storage.segments.size() == 1);
+  }
+
+  // (b) High psi_some_avg10 with plentiful MemAvailable (e.g., capped sibling cgroup) does not evict cold KV,
+  // and (c) within the headroom band above reserve_bytes it shrinks at most one segment per 10s cooldown.
+  {
+    Storage storage;
+    const auto cfg = make_four_cold(storage);
+    Kv<> kv(storage, cfg);
+    fill_four_cold(kv);
+    const uint64_t headroom_end = cfg.reserve_bytes + nemochonk::kPsiHeadroomSegments * kv.SegmentBytes();
+    kv.SetHostPressureOverrideForTest(Host(headroom_end, 35.0));
+    kv.MaybeContractSegments();
+    kv.AdvanceTimeForTest(std::chrono::seconds(20));
+    kv.MaybeContractSegments();
+    kv.SetHostPressureOverrideForTest(Host(uint64_t(1) << 40, 35.0, 9.9));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 4 && kv.Pool().Stats().cold_evictions == 0);
+
+    kv.SetHostPressureOverrideForTest(Host(headroom_end - 1, 15.0));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 3);
+    kv.MaybeContractSegments();
+    kv.AdvanceTimeForTest(std::chrono::seconds(5));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 3);
+    kv.AdvanceTimeForTest(std::chrono::seconds(6));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 2);
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 2);
+  }
+
+  // (d) Host-wide psi_full_avg10 >= 10.0 contracts even with plentiful MemAvailable, rate-limited by cooldown.
+  {
+    Storage storage;
+    const auto cfg = make_four_cold(storage);
+    Kv<> kv(storage, cfg);
+    fill_four_cold(kv);
+    kv.SetHostPressureOverrideForTest(Host(uint64_t(1) << 40, 25.0, 10.0));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 3);
+    kv.AdvanceTimeForTest(std::chrono::seconds(5));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 3);
+    kv.AdvanceTimeForTest(std::chrono::seconds(6));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 2);
+  }
+
+  // (e) Unknown MemAvailable (valid=false) with high psi_some_avg10 still shrinks safely, one segment per cooldown.
+  {
+    Storage storage;
+    const auto cfg = make_four_cold(storage);
+    Kv<> kv(storage, cfg);
+    fill_four_cold(kv);
+    HostPressureSample no_meminfo{};
+    no_meminfo.psi_some_avg10 = 15.0;
+    kv.SetHostPressureOverrideForTest(no_meminfo);
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 3);
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 3);
+  }
+
+  // (f) Direct PsiContractionEligible checks: NaN/Inf, saturated headroom, reserve_bytes == 0, and LXC GPU counters.
+  {
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    const uint64_t umax = std::numeric_limits<uint64_t>::max();
+
+    assert(!nemochonk::PsiContractionEligible(Host(0, qnan, qnan), 4096, 1024));
+    assert(!nemochonk::PsiContractionEligible(Host(0, inf, inf), 4096, 1024));
+    assert(!nemochonk::PsiContractionEligible(Host(0, -inf, -inf), 4096, 1024));
+    assert(nemochonk::PsiContractionEligible(Host(umax, qnan, 10.0), 4096, 1024));
+    assert(nemochonk::PsiContractionEligible(Host(0, 15.0, qnan), 4096, 1024));
+
+    // Saturated headroom and reserve_bytes == 0.
+    assert(nemochonk::PsiContractionEligible(Host(umax - 1, 15.0), 4096, umax));
+    assert(nemochonk::PsiContractionEligible(Host(umax - 1, 15.0), umax, 1024));
+    assert(nemochonk::PsiContractionEligible(Host(4095, 15.0), 0, 1024));
+    assert(!nemochonk::PsiContractionEligible(Host(4096, 15.0), 0, 1024));
+    assert(!nemochonk::PsiContractionEligible(Host(0, 15.0), 0, 0));
+    assert(nemochonk::PsiContractionEligible(Host(0, 15.0, 10.0), 0, 0));
+
+    // LXC containers: gpu_stale acts as unknown headroom, and low GPU free memory triggers despite plentiful host RAM.
+    HostPressureSample stale = Host(uint64_t(1) << 40, 15.0, 0.0);
+    stale.gpu_stale = true;
+    assert(nemochonk::PsiContractionEligible(stale, 4096, 1024));
+    stale.psi_some_avg10 = 9.9;
+    assert(!nemochonk::PsiContractionEligible(stale, 4096, 1024));
+
+    HostPressureSample lxc = Host(uint64_t(1) << 40, 15.0, 0.0);
+    nemochonk::GpuMemCounters gpu{};
+    gpu.gtt_total = 16384;
+    gpu.gtt_used = 8192;  // gpu_free = 8192 == reserve(4096) + 4*1024
+    lxc.gpu = gpu;
+    assert(!nemochonk::PsiContractionEligible(lxc, 4096, 1024));
+    lxc.gpu->gtt_used = 8193;  // gpu_free = 8191 < 8192
+    assert(nemochonk::PsiContractionEligible(lxc, 4096, 1024));
+    lxc.gpu->gtt_used = 20000;  // used > capacity clamps gpu_free to 0
+    assert(nemochonk::PsiContractionEligible(lxc, 4096, 1024));
+  }
+
+  // (g) Idle contraction proceeds during the 10s PSI cooldown when idle_shrink_seconds < 10.0,
+  // and manual shrinks leave last_psi_shrink_s_ unchanged.
+  {
+    Storage storage;
+    auto cfg = make_four_cold(storage);
+    cfg.idle_shrink_seconds = 2.0;
+    Kv<> kv(storage, cfg);
+    assert(kv.Open(0, 1, Tokens(16 * kKvPageTokens, 1)));
+    kv.ReleaseSequence(0, 1, /*keep_in_cache=*/false);
+    assert(kv.Pool().AllocatedSegments() == 4);
+    kv.SetHostPressureOverrideForTest(Host(cfg.reserve_bytes + 512, 15.0));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 3);
+    kv.AdvanceTimeForTest(std::chrono::seconds(3));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 2);
+  }
+  {
+    Storage storage;
+    const auto cfg = make_four_cold(storage);
+    Kv<> kv(storage, cfg);
+    fill_four_cold(kv);
+    assert(kv.ShrinkTailSegmentNow(/*allow_spill_cold=*/false));
+    assert(kv.Pool().AllocatedSegments() == 3);
+    kv.SetHostPressureOverrideForTest(Host(cfg.reserve_bytes + 512, 15.0));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 2);
+  }
+}
+
 void TestEvictColdPagesWithoutDisk() {
   // The coordinator only spills, so without a disk it keeps its cold pages. The segment controller can also drop them.
   Storage storage = WithSegments(1);
@@ -334,6 +973,72 @@ struct DiskFolder {
     return cfg;
   }
 };
+
+// Issue #489: async retiring segments with an in-flight SSD spill must still arm the 10s PSI cooldown
+// when TryFinalizeRetiringSegment finishes, for both PSI-only contraction and recovered reserve deficits.
+void TestAsyncPressureContractionCooldown() {
+  auto make_cfg = [](const DiskFolder& disk) {
+    auto cfg = disk.Use(Config(4, 1, 4, 2));
+    cfg.reserve_bytes = 4096;  // 4 segments (1024 B each); headroom band ends at 8192 B
+    cfg.idle_shrink_seconds = 0.0;
+    cfg.state_disk_write_delay_ms = 120;
+    return cfg;
+  };
+  auto seed_with_tail_spill = [](Kv<>& kv) {
+    // 14 of 16 pages leaves 2 free pages (== low_water), so ReleaseSequence keeps pages cold until SpillColdPages.
+    assert(kv.Open(0, 1, Tokens(14 * kKvPageTokens, 1)));
+    kv.CanonicalizeCompletedBlocks(0, 1, 14);
+    kv.ReleaseSequence(0, 1, /*keep_in_cache=*/true);
+    assert(kv.Pool().AllocatedSegments() == 4 && kv.Pool().Counts().cold_cached_pages == 14);
+    assert(kv.SpillColdPages(1) == 1 && kv.Pool().Counts().spilling_pages == 1);
+  };
+
+  // PSI-only async retire arms cooldown when the spill completes and TryFinalizeRetiringSegment frees the segment.
+  {
+    const DiskFolder disk("crucible-coord-psi-async");
+    Storage storage = WithSegments(1);
+    const auto cfg = make_cfg(disk);
+    Kv<> kv(storage, cfg);
+    seed_with_tail_spill(kv);
+    kv.SetHostPressureOverrideForTest(Host(cfg.reserve_bytes + 512, 15.0));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().HasRetiringSegment() && kv.Pool().AllocatedSegments() == 4);
+    kv.SpillStore()->Flush();
+    kv.MaybeContractSegments();
+    assert(!kv.Pool().HasRetiringSegment() && kv.Pool().AllocatedSegments() == 3);
+    // Immediate follow-up tick must respect the 10s cooldown armed on finalization.
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 3);
+    kv.AdvanceTimeForTest(std::chrono::seconds(11));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 2);
+    kv.FlushSpills();
+    kv.Pool().CheckInvariants();
+  }
+
+  // HostBelowReserve async retire that recovers MemAvailable >= reserve_bytes must also arm the PSI cooldown.
+  {
+    const DiskFolder disk("crucible-coord-deficit-async");
+    Storage storage = WithSegments(1);
+    const auto cfg = make_cfg(disk);
+    Kv<> kv(storage, cfg);
+    seed_with_tail_spill(kv);
+    kv.SetHostPressureOverrideForTest(std::nullopt);
+    kv.SetHostPressureProbeForTest([&] {
+      const uint64_t avail = kv.Pool().AllocatedSegments() == 4 ? cfg.reserve_bytes - 1024 : cfg.reserve_bytes;
+      return Host(avail, 25.0);
+    });
+    kv.MaybeContractSegments();
+    assert(kv.Pool().HasRetiringSegment() && kv.Pool().AllocatedSegments() == 4);
+    kv.SpillStore()->Flush();
+    kv.MaybeContractSegments();
+    assert(!kv.Pool().HasRetiringSegment() && kv.Pool().AllocatedSegments() == 3);
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 3);
+    kv.FlushSpills();
+    kv.Pool().CheckInvariants();
+  }
+}
 
 template <class F>
 bool Throws(F f) {
@@ -412,8 +1117,8 @@ void TestFailedShrinkKeepsMovedPages() {
     assert(kv.Open(0, 1, Tokens(256, 1)) && kv.Open(1, 2, text) && kv.Open(2, 3, Tokens(128, 3)));
     storage.Forward(1, 0, text);
     kv.CanonicalizeCompletedBlocks(2, 3, 2);
-    assert(kv.Checkpoints().StoreGrid(9, std::vector<uint8_t>(kGridBytes)));
     assert(kv.Pool().AttachGdpCheckpoint(3, 1, 9, kGridBytes));
+    assert(kv.Checkpoints().StoreGrid(9, std::vector<uint8_t>(kGridBytes), kv.Pool().SequenceBlockNode(3, 1), 128));
     kv.ReleaseSequence(2, 3, /*keep_in_cache=*/true);
     kv.ReleaseSequence(0, 1, /*keep_in_cache=*/false);
     assert(kv.PageSpan(2).front() >= 4 && kv.Pool().Counts().cold_cached_pages == 2);
@@ -688,9 +1393,10 @@ void TestAdmitRollsBack() {
   } catch (const std::runtime_error&) {
   }
   assert(storage.bound[1].empty() && kv.Pool().ActiveSequenceCount() == 1 && kv.SequenceAdmitOrder(2) == 0);
-  // The slot is free again. A lost checkpoint admits the sequence with no matched tokens.
+  // The slot is free again. A lost checkpoint admits the sequence with no matched tokens and private pages.
   assert(kv.AdmitAndBind(1, 2, 2, kLocalTenant, prompt, {}, matched, error, [] { return false; }));
   assert(matched == 0 && kv.WrittenTokens(2) == 0);
+  assert(kv.PageSpan(2)[0] != kv.PageSpan(1)[0] && !kv.Pool().SequenceBlockKey(2, 0).has_value());
 
   // Refusals name the reason and leave no state.
   matched = 0;
@@ -768,15 +1474,189 @@ void FuzzCoordinator(uint32_t seed) {
   assert(pauses > 50 && expands > 10 && shared > 50);
 }
 
+void TestMaxPoolCeilingSkipsPeerPause() {
+  // A sequence that exceeds MaxTotalPages() returns SingleSessionCeiling without pausing peers.
+  Storage storage = WithSegments(1);
+  Kv<> kv(storage, Config(4, 1, 1, 2));
+  assert(kv.Open(0, 1, Tokens(192, 1)));
+  assert(kv.Open(1, 2, Tokens(64, 2)));
+  std::vector<uint64_t> paused;
+  const auto record = [&](uint64_t v) { paused.push_back(v); };
+  assert(kv.EnsureCapacityForStep(1, 65, true, record) == PagedCommitOutcome::SingleSessionCeiling);
+  assert(paused.empty() && kv.IsSequenceActive(2));
+  kv.ReleaseSequence(1, 2, false);
+  kv.ReleaseSequence(0, 1, false);
+
+  // While the pool can still grow later, OOM pauses the newest slot instead of ending it.
+  Storage storage2 = WithSegments(1);
+  Kv<> kv2(storage2, Config(2, 1, 2, 2));
+  storage2.oom = true;
+  assert(kv2.Open(0, 1, Tokens(64, 1)));
+  assert(kv2.Open(1, 2, Tokens(64, 2)));
+  assert(kv2.Pool().AllocatedSegments() == 1);
+  assert(kv2.EnsureCapacityForStep(2, 1, true, record) == PagedCommitOutcome::SelfPaused);
+  assert((paused == std::vector<uint64_t>{2}) && kv2.IsSequenceActive(1));
+  kv2.ReleaseSequence(0, 1, false);
+  kv2.Pool().CheckInvariants();
+}
+
+void TestRestoreFalseTightPoolRefusesCleanly() {
+  // Pool has 3 pages: slot 0 holds 2 pages (B0 canonical + private B1). Slot 1 opens 2 pages matching B0
+  // (needs 1 new page, fits). restore_checkpoint() returns false, and reopening unmatched needs 2 private pages
+  // (2 + 2 = 4 > 3), so AdmitAndBind must release seq 2, detach slot 1, and return kv_pool_busy.
+  Storage storage = WithSegments(1);
+  Kv<> kv(storage, Config(3, 1, 1, 2));
+  const auto prompt = Tokens(128, 11);
+  assert(kv.Open(0, 1, prompt));
+  kv.CanonicalizeCompletedBlocks(0, 1, 1);
+  size_t matched = 64;
+  std::string error;
+  assert(!kv.AdmitAndBind(1, 2, 2, kLocalTenant, prompt, {}, matched, error, [] { return false; }));
+  assert(error.find("kv_pool_busy") != std::string::npos);
+  assert(!kv.IsSequenceActive(2) && storage.bound[1].empty());
+  assert(kv.IsSequenceActive(1) && kv.Pool().SequenceBlockKey(1, 0).has_value());
+  kv.ReleaseSequence(0, 1, false);
+  kv.Pool().CheckInvariants();
+}
+
+void TestPartialPrefixEvictionOpensPrivate() {
+  // 2-block prefix B0 -> B1: slot 0 pins B0 active; B1 is cold protected; 4 Tenant-2 pages spill while
+  // a 2-page Tenant-2 request waits in FIFO. When spill 1 completes, TryAdmitFront evicts B1 while B0 stays
+  // active on slot 0. AdmitAndBind must drop matched to 0 and allocate private pages (not share B0).
+  const auto dir = std::filesystem::temp_directory_path() / "crucible_coord_partial_evict_test";
+  std::filesystem::remove_all(dir);
+  Storage storage = WithSegments(1);
+  auto cfg = Config(6, 1, 1, 4);
+  cfg.state_dir = dir.string();
+  cfg.spill_identity = "coord-partial-evict-v1";
+  cfg.state_disk_write_delay_ms = 30;
+  Kv<> kv(storage, cfg);
+  kv.SetAdmissionWaitBudgetForTest(std::chrono::seconds(5));  // Under TSan on a busy host the writes took over 1 s.
+
+  const auto b0_toks = Tokens(64, 1);
+  auto b01_toks = b0_toks;
+  const auto b1_part = Tokens(64, 2);
+  b01_toks.insert(b01_toks.end(), b1_part.begin(), b1_part.end());
+  auto p_toks = b01_toks;
+  p_toks.push_back(999);
+  p_toks.push_back(1000);  // 130 tokens = 3 pages
+
+  // Slot 0 pins B0 active throughout.
+  assert(kv.Open(0, 1, b0_toks));
+  kv.CanonicalizeCompletedBlocks(0, 1, 1);
+  const int32_t slot0_b0_page = kv.PageSpan(1)[0];
+
+  // Slot 1 creates B1 under B0, promotes B1 to Protected, then pauses.
+  assert(kv.Open(1, 2, b01_toks));
+  kv.CanonicalizeCompletedBlocks(1, 2, 2);
+  kv.PauseSequence(1, 2, true);
+  size_t m_prom = 128;
+  std::string err;
+  assert(kv.AdmitAndBind(1, 3, 3, kLocalTenant, b01_toks, {}, m_prom, err, [] { return true; }));
+  kv.PauseSequence(1, 3, true);
+
+  // Tenant 2 fills the remaining 4 pages and spills them.
+  auto t2 = kLocalTenant;
+  t2[0] ^= 0x55;
+  size_t m_t2 = 0;
+  assert(kv.AdmitAndBind(1, 4, 4, t2, Tokens(256, 7), {}, m_t2, err, [] { return false; }));
+  kv.MarkWrittenTokens(4, 256);
+  kv.CanonicalizeCompletedBlocks(1, 4, 4);
+  kv.PauseSequence(1, 4, true);
+  assert(kv.SpillColdPages(4) == 4);
+  assert(kv.Pool().Counts().spilling_pages == 4 && kv.Pool().Counts().cold_cached_pages == 1);
+
+  SequenceRequest queued;
+  queued.request_id = 50;
+  queued.tenant = t2;
+  queued.prompt_tokens = Tokens(128, 8);
+  assert(kv.Admission().Submit(queued, kv.NowClock()).status == AdmitStatus::Queued);
+
+  size_t matched = 128;
+  assert(kv.AdmitAndBind(1, 10, 10, kLocalTenant, p_toks, {}, matched, err, [] { return true; }));
+  assert(matched == 0 && kv.WrittenTokens(10) == 0);
+  assert(kv.PageSpan(10)[0] != slot0_b0_page);
+  assert(!kv.Pool().SequenceBlockKey(10, 0).has_value());
+
+  kv.ReleaseSequence(1, 10, false);
+  if (kv.Pool().HasSequence(50)) kv.Pool().ReleaseSequence(50, false);
+  kv.ReleaseSequence(0, 1, false);
+  kv.FlushSpills();
+  kv.Pool().CheckInvariants();
+  std::filesystem::remove_all(dir);
+}
+
+void TestAdmissionWaitTotalDeadline() {
+  // Verifies M1: the while loop around WaitForAdmissionSpills shares one steady_clock deadline across
+  // drained completions instead of resetting the wait budget on every iteration.
+  // Setup: 4-page pool, 1 protected cold page (B0), 3 spilling pages (50 ms delay each = 150 ms total),
+  // 2-page queued FIFO request, and 115 ms total admission budget.
+  // Spill 1 (~50 ms) admits FIFO req (evicting B0); spill 2 (~100 ms) satisfies stale plan (new_pages_needed=1)
+  // so iteration 1 returns true; iteration 2 recomputes plan (new_pages_needed=2) and needs spill 3 (~150 ms).
+  // With one shared 115 ms deadline, iteration 2 times out cleanly; a reset deadline would wait to 150 ms and succeed.
+  const auto dir = std::filesystem::temp_directory_path() / "crucible_coord_deadline_test";
+  std::filesystem::remove_all(dir);
+  Storage storage = WithSegments(1);
+  auto cfg = Config(4, 1, 1, 3);
+  cfg.state_dir = dir.string();
+  cfg.spill_identity = "coord-deadline-v1";
+  cfg.state_disk_write_delay_ms = 100;
+  Kv<> kv(storage, cfg);
+  kv.SetAdmissionWaitBudgetForTest(std::chrono::milliseconds(250));
+
+  const auto p = Tokens(67, 1);
+  assert(kv.Open(0, 1, p));
+  kv.CanonicalizeCompletedBlocks(0, 1, 1);
+  kv.PauseSequence(0, 1, true);
+  size_t mp = 64;
+  std::string err;
+  assert(kv.AdmitAndBind(0, 2, 2, kLocalTenant, p, {}, mp, err, [] { return true; }));
+  kv.PauseSequence(0, 2, true);
+
+  auto t2 = kLocalTenant;
+  t2[0] ^= 0x55;
+  size_t m2 = 0;
+  assert(kv.AdmitAndBind(0, 3, 3, t2, Tokens(192, 9), {}, m2, err, [] { return false; }));
+  kv.MarkWrittenTokens(3, 192);
+  kv.CanonicalizeCompletedBlocks(0, 3, 3);
+  kv.PauseSequence(0, 3, true);
+  assert(kv.SpillColdPages(3) == 3);
+
+  SequenceRequest queued;
+  queued.request_id = 50;
+  queued.tenant = t2;
+  queued.prompt_tokens = Tokens(128, 7);
+  assert(kv.Admission().Submit(queued, kv.NowClock()).status == AdmitStatus::Queued);
+
+  size_t matched = 64;
+  const bool ok = kv.AdmitAndBind(1, 10, 10, kLocalTenant, p, {}, matched, err, [] { return true; });
+  assert(!ok && err.find("kv_pool_busy") != std::string::npos);
+  assert(!kv.IsSequenceActive(10) && storage.bound[1].empty());
+
+  if (kv.Pool().HasSequence(50)) kv.Pool().ReleaseSequence(50, false);
+  kv.FlushSpills();
+  kv.Pool().CheckInvariants();
+  std::filesystem::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
   TestStoreEvictionOrder();
-  TestStoreSharesBudget();
+  TestGridCheckpointsUseTheWholeBudget();
+  TestBusyStreamKeepsIdleAndSharedCheckpoints();
+  TestSharedStartSavedLateStays();
+  TestInteriorSaveLinksLaterCheckpoints();
+  TestTailFindsItsPageAgain();
+  TestTailsWithoutPagesKeepTheirLinks();
+  TestUnreachablePayloadLeavesFirst();
+  TestStoreRechargesAndProtects();
   TestStoreMinimumBudget();
-  TestStoreFuzzWithFailedAllocations();
+  TestStoreFuzzAgainstModel();
   TestBypassTenantBytes();
   TestExpandStopsAtCeiling();
+  TestPressureContractionPolicy();
+  TestAsyncPressureContractionCooldown();
   TestEvictColdPagesWithoutDisk();
   TestFailedSpillReturnsItsPage();
   TestFailedSpillInAReleaseFreesTheSlot();
@@ -794,6 +1674,10 @@ int main() {
   TestLateCloseKeepsNextOwner();
   TestDiscardDropsOrphanedCheckpoint();
   TestAdmitRollsBack();
+  TestMaxPoolCeilingSkipsPeerPause();
+  TestRestoreFalseTightPoolRefusesCleanly();
+  TestPartialPrefixEvictionOpensPrivate();
+  TestAdmissionWaitTotalDeadline();
   for (uint32_t seed = 1; seed <= 4; ++seed) {
     FuzzCoordinator<false>(seed);
     FuzzCoordinator<true>(seed);

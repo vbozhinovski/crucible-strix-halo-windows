@@ -41,12 +41,84 @@ void ProjectionPolicy() {
   assert(Hy4LinearSplits(down, 64, 4 * plane - 1, false) == 1);
   assert(Hy4LinearSplits(down, 64, 4 * plane, false) == 4);
   assert(Hy4LinearSplits(down, 64, 4 * plane, true) == 1);
+  for (const auto& invalid : {Hy4DeviceLinear{kHidden, 64, 64, 6}, Hy4DeviceLinear{129, 128, 128, 8}})
+    assert(!Hy4CanPairDecode(invalid, 1 << 20, 1 << 20));
+  // The two groups must use the original eight-row split count. A single
+  // plane for sixteen rows can fit fewer splits and change the reduction.
+  for (int k : {6, 8}) {
+    const auto w = Hy4Exl3Shape(kHidden, kKvLora + kRope, k);
+    const int splits = Hy4LinearSplits(w, kVerifyRows, 1ull << 30, false);
+    const uint64_t input = 16 * w.in_dim * sizeof(uint16_t);
+    const uint64_t output = 16 * w.out_dim * splits * sizeof(float);
+    assert(splits > 1 && Hy4CanPairDecode(w, input, output));
+    assert(!Hy4CanPairDecode(w, input - 1, output));
+    assert(!Hy4CanPairDecode(w, input, output - 1));
+    assert(!Hy4CanPairDecode(Hy4Exl3Shape(kHidden, kVocab, k), input, 1ull << 30));
+  }
+  // In this tight arena a single tail row fits five splits but eight
+  // rows fit only two. A merged launch must not change the tail sum.
+  const auto uneven = Hy4Exl3Shape(1280, 128, 6);
+  constexpr uint64_t budget = 16 * 2 * 128 * sizeof(float);
+  assert(Hy4LinearSplits(uneven, 8, budget, false) == 2);
+  assert(Hy4LinearSplits(uneven, 1, budget, false) == 5);
+  assert(!Hy4CanPairDecode(uneven, 1 << 20, budget));
   assert(PlanPrefill(63, 512, false, false).ihc_splits == 4);
   assert(PlanPrefill(64, 2048, true, false).expanded_flash);
   assert(!PlanPrefill(64, 2049, true, false).expanded_flash);
   assert(!PlanPrefill(64, 2048, true, true).expanded_flash);
   assert(PlanPrefill(1024, kMaxContext, true, false).route_height == 128);
   assert(PlanPrefill(1023, kMaxContext, true, false).route_height == 32);
+}
+
+void SwaSlabLimits() {
+  for (int rows = 1; rows <= kMaxPrefillRows; ++rows) {
+    const int keys = Hy4SwaTailKeys(rows);
+    if (rows <= kIdxTokens - kSwaWindow) {
+      assert(!keys);
+      continue;
+    }
+    // The last 16-query tile consumes complete 32-key fragments, even
+    // with a single live row and a masked final fragment.
+    const int tail = rows - kSwaWindow;
+    const int last = (tail - 1) / 16 * 16;
+    assert(keys % 64 == 0 && keys >= last + kSwaWindow + 32);
+    assert(keys - 64 < last + kSwaWindow + 32);
+    const auto w = arena_detail::Workspace(rows, 1, false, false);
+    assert(uint64_t(keys / 16) * 8 * (16 * (kQkHead + kVHead) + 16) * 2 <= w.absorbed.bytes);
+  }
+}
+
+void ResidentInput() {
+  auto w = Hy4Exl3Shape(kLatentMoe, kMoeInter, 4);
+  assert(Hy4ResidentExpert(w, 0));
+  assert(!Hy4ResidentExpert(w, 8));
+  // A fixed 1536-wide weight strip would overread the last tile by 1 KiB.
+  w.in_dim -= 128;
+  assert(!Hy4ResidentExpert(w, 0));
+  w.in_dim = kLatentMoe;
+  w.out_dim -= 128;
+  assert(!Hy4ResidentExpert(w, 0));
+  for (int chunks = 1; chunks <= 64; ++chunks) {
+    const int width = chunks * 128;
+    for (int splits : {1, 2, 3, 4}) {
+      if (chunks % splits) continue;
+      const int span = chunks / splits;
+      assert(Hy4CacheInput(width, splits, 0) == (span <= 32 && span % 2 == 0));
+      assert(!Hy4CacheInput(width, splits, 8));
+    }
+  }
+}
+
+void StagedPrefill() {
+  for (int width = 3; width <= 8; ++width) {
+    auto w = Hy4Exl3Shape(8192, kHidden, width);
+    assert(!Hy4StagePrefill(w, 127, 4));
+    assert(Hy4StagePrefill(w, 128, 4) == (width == 6 || width == 8));
+    assert(!Hy4StagePrefill(w, 4096, 1));
+    w.front_s = 1;
+    assert(!Hy4StagePrefill(w, 4096, 1));
+    assert(!Hy4StagePrefill(w, 4096, 4));
+  }
 }
 
 void ScratchPitch() {
@@ -98,6 +170,24 @@ void RotaryAndGraph() {
   assert(key == old);
 }
 
+void ExpertWidths() {
+  const auto k4 = Hy4Exl3Shape(kLatentMoe, kMoeInter, 4);
+  auto k5 = k4;
+  k5.exl3_k = 5;
+  std::array<Hy4DeviceMlp, kExperts> bank;
+  bank.fill({k4, k4, k5});
+  assert(Hy4UniformExpertK(bank, &Hy4DeviceMlp::gate) == 4);
+  assert(Hy4UniformExpertK(bank, &Hy4DeviceMlp::down) == 5);
+  bank.back().gate = k5;
+  bank[0].down.front_s = 1;
+  assert(Hy4UniformExpertK(bank, &Hy4DeviceMlp::gate) == 0);
+  assert(Hy4UniformExpertK(bank, &Hy4DeviceMlp::up) == 4);
+  assert(Hy4UniformExpertK(bank, &Hy4DeviceMlp::down) == 0);
+  bank[0].down.front_s = 0;
+  for (auto& e : bank) e.down.exl3_k = 6;
+  assert(Hy4UniformExpertK(bank, &Hy4DeviceMlp::down) == 0);
+}
+
 void RouteOrder() {
   constexpr float nan = std::numeric_limits<float>::quiet_NaN();
   constexpr float inf = std::numeric_limits<float>::infinity();
@@ -113,13 +203,16 @@ void RouteOrder() {
   }
   constexpr std::array choices{nan, nan, -inf, -0.f, 0.f, 0.125f, 1.f, inf};
   std::mt19937 gen(417);
+  // Zero marks an expert that was already selected. Even NaNs must beat it.
+  for (auto value : choices) assert(Hy4RouteKey(value) > 0);
   Vec scores(kExperts, nan);
   std::array<int, kExperts> ids;
   for (int i = 0; i < 400; ++i) {
     for (int j = 0; j < i % 37; ++j) scores[gen() % kExperts] = choices[gen() % choices.size()];
     std::iota(ids.begin(), ids.end(), 0);
     std::partial_sort(ids.begin(), ids.begin() + kTopK, ids.end(), [&](int a, int b) {
-      return Hy4RouteBefore(scores[a], a, scores[b], b);
+      const auto ka = Hy4RouteKey(scores[a]), kb = Hy4RouteKey(scores[b]);
+      return ka == kb ? a < b : ka > kb;
     });
     const auto expected = TopIds(scores, kTopK);
     assert(std::equal(expected.begin(), expected.end(), ids.begin()));
@@ -129,7 +222,11 @@ void RouteOrder() {
 
 int main() {
   ProjectionPolicy();
+  SwaSlabLimits();
+  StagedPrefill();
+  ResidentInput();
   ScratchPitch();
   RotaryAndGraph();
+  ExpertWidths();
   RouteOrder();
 }

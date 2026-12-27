@@ -76,7 +76,9 @@ if ($ExtraArgs) {
   foreach ($a in $ExtraArgs) { $cli.Add($a) }
 }
 
-Write-Host "Starting Crucible v0.59.0 (NemoChonk) on http://${BindHost}:${Port}" -ForegroundColor Cyan
+$verFile = Join-Path $root "VERSION"
+$ver = if (Test-Path -LiteralPath $verFile) { (Get-Content -LiteralPath $verFile -Raw).Trim() } else { "0.61.0" }
+Write-Host "Starting Crucible v${ver} (NemoChonk) on http://${BindHost}:${Port}" -ForegroundColor Cyan
 Write-Host "  Binary : $exe"
 Write-Host "  Plugin : $dll"
 Write-Host "  Model  : $Ckpt"

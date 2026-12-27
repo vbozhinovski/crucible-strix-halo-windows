@@ -27,14 +27,15 @@ inline bool TouchCheckpointLru(std::list<uint64_t>& lru, IndexMap& index, uint64
 
 // Drops off-grid checkpoints whose last full page left both the pool and the spill tier.
 // Sets prune_recheck when a page stays alive only on disk or in flight, because disk eviction
-// does not increment pool.Stats().cold_evictions.
-template <class OffGridList>
+// does not increment pool.Stats().cold_evictions. on_drop gets each entry just before it leaves.
+template <class OffGridList, class OnDrop = decltype([](const auto&) {})>
 inline size_t PruneOrphanedOffGridCheckpoints(const KvPagePool& pool,
                                               nemochonk::KvPageSpillStore* spill_store,
                                               OffGridList& off_grid_ckpts,
                                               size_t& off_grid_used_bytes,
                                               uint64_t& pruned_at_evictions,
-                                              bool& prune_recheck) {
+                                              bool& prune_recheck,
+                                              OnDrop on_drop = {}) {
   const uint64_t evictions = pool.Stats().cold_evictions;
   if (evictions == pruned_at_evictions && !prune_recheck) return 0;
   pruned_at_evictions = evictions;
@@ -48,6 +49,7 @@ inline size_t PruneOrphanedOffGridCheckpoints(const KvPagePool& pool,
       prune_recheck = true;
       ++it;
     } else {
+      on_drop(*it);
       off_grid_used_bytes -= it->charge;
       it = off_grid_ckpts.erase(it);
       ++removed;
@@ -93,7 +95,7 @@ struct KvSpillWriter {
     if (!replace && (store.HasPendingGdp(item.key) || store.HasGdpCheckpoint(item.key))) return Result::Unneeded;
     const auto it = checkpoints.find(id);
     if (it == checkpoints.end()) return Result::Unneeded;  // The host cache can evict state independently.
-    const auto& bytes = Payload(it->second);
+    const auto& bytes = it->second.data;
     SpillTicket ticket;
     if (pool.TryReserveAuxiliarySpill(bytes.size(), clock, ticket) != SpillDecision::Enqueue) return Result::Blocked;
     try {
@@ -170,24 +172,18 @@ struct KvSpillWriter {
     if (RecordedDeviceFailures() != failures) return std::nullopt;
     return bytes;
   }
-
-  // Qwen stores the state with its LRU metadata. The other controllers store byte vectors.
-  static const std::vector<uint8_t>& Payload(const typename Checkpoints::mapped_type& entry) {
-    if constexpr (requires { entry.data; }) return entry.data;
-    else return entry;
-  }
 };
+
+inline constexpr auto kAdmissionSpillWait = std::chrono::seconds(1);
 
 // A busy open can defer the FIFO head until another session finishes. If spills alone
 // can supply the missing pages, drain those completions instead of waiting for unrelated
 // writes or preempting an active decoder. The controller must recheck the prefix after I/O.
 template<class Drain>
 bool WaitForAdmissionSpills(KvPagePool& pool, nemochonk::KvPageSpillStore& store,
-                            const PrefixPlan& plan, Drain drain) {
+                            const PrefixPlan& plan, Drain drain,
+                            std::chrono::steady_clock::time_point deadline) {
   if (pool.CanAdmitPlan(plan) || !pool.Counts().spilling_pages) return false;
-  // Bound the whole admission, not each write. A stalled SSD must not stop active decoders.
-  constexpr auto kAdmissionWait = std::chrono::seconds(1);
-  const auto deadline = std::chrono::steady_clock::now() + kAdmissionWait;
   bool drained = false;
   while (!pool.CanAdmitPlan(plan)) {
     const auto counts = pool.Counts();
@@ -196,11 +192,19 @@ bool WaitForAdmissionSpills(KvPagePool& pool, nemochonk::KvPageSpillStore& store
     const uint64_t capacity = pool.HasRetiringSegment() ? pool.MaxTotalPages() : counts.total_pages;
     const uint64_t required = uint64_t(plan.new_pages_needed) + plan.cold_matched_pages;
     if (!counts.spilling_pages || capacity - counts.active_unique_pages < required ||
-        !store.WaitForCompletion(deadline)) break;
+        std::chrono::steady_clock::now() >= deadline || !store.WaitForCompletion(deadline)) break;
     drain();
     drained = true;
   }
   return drained;
+}
+
+template<class Drain>
+bool WaitForAdmissionSpills(KvPagePool& pool, nemochonk::KvPageSpillStore& store,
+                            const PrefixPlan& plan, Drain drain) {
+  // Bound the whole admission, not each write. A stalled SSD must not stop active decoders.
+  return WaitForAdmissionSpills(pool, store, plan, std::move(drain),
+                                std::chrono::steady_clock::now() + kAdmissionSpillWait);
 }
 
 // Gives each finished write back to the pool. The ledger then raises the daily count to the count of all engines on the

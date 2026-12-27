@@ -151,6 +151,7 @@ void TestConstraintSpec() {
   const auto spec = parse(R"({"kind":"json_schema","spec":"{}","require_answer":1,"reasoning":0})");
   CHECK(spec.kind == "json_schema" && spec.spec == "{}" && spec.require_answer && !spec.reasoning);
   CHECK(parse(R"({"kind":"structural_tag","reasoning":1})").reasoning);
+  CHECK(!spec.implicit && parse(R"({"kind":"structural_tag","implicit":1})").implicit);
   CHECK_TEXT(ErrorOf([&] { parse(R"({"kind":"json_object","kind":"json_object"})"); }), "duplicate constraint field");
   CHECK_TEXT(ErrorOf([&] { parse(R"({"kind":"regex"})"); }),
              "constraint kind must be json_schema, json_object or structural_tag");
@@ -158,6 +159,7 @@ void TestConstraintSpec() {
              "constraint require_answer must be 0 or 1");
   CHECK_TEXT(ErrorOf([&] { parse(R"({"kind":"json_object","reasoning":4294967296})"); }),
              "constraint reasoning must be 0 or 1");
+  CHECK_TEXT(ErrorOf([&] { parse(R"({"kind":"json_object","implicit":2})"); }), "constraint implicit must be 0 or 1");
   CHECK_TEXT(ErrorOf([&] { parse(R"({"grammar":"x"})"); }),
              "unknown constraint field; check the serve protocol documentation");
 }
@@ -192,6 +194,34 @@ void TestHostSampling() {
     keyed.seed = uint64_t(round);
     CHECK(crucible::SampleHostToken("fam", row.data(), int(row.size()), keyed, none, 11) ==
           crucible::sampling::Draw(row, keyed, none, 11));
+  }
+}
+
+void TestMuseFilteredVerification() {
+  // Check both the draft and the bonus draw against serial sampling at the request's absolute positions.
+  constexpr int vocab = 4;
+  const float rows[] = {0, 0.3f, 0.1f, 0.2f, 0.1f, 0.3f, 0.2f, 0};
+  for (int k : {0, 2}) {
+    ffi::OpenRequest req;
+    req.ids = {1, 2, 3};
+    req.temperature = 1;
+    req.top_k = k;
+    req.top_p = 0.8;
+    req.seed = 42;
+    ffi::muse_glimmer::MuseRequest<int> r(1, 1, req, vocab);
+    for (int i = 0; i < 16; ++i) {
+      r.Commit(1);
+      const auto draw = [&](int row) {
+        return crucible::sampling::Draw({rows + row * vocab, vocab}, r.sampling_opts, r.penalties,
+                                         req.ids.size() + r.generated + row);
+      };
+      const int first = draw(0);
+      const auto result = r.VerifyHostDraftRows({first}, rows, vocab, 2, [](int) { return false; });
+      CHECK(result.verified_tokens == std::vector<int>({first, draw(1)}));
+      CHECK(result.done && result.committed_rows == 2 && result.accepted_drafts == 1);
+      const auto miss = r.VerifyHostDraftRows({(first + 1) % vocab}, rows, vocab, 2, [](int) { return false; });
+      CHECK(!miss.done && miss.committed_rows == 1 && miss.verified_tokens == std::vector<int>{first});
+    }
   }
 }
 
@@ -791,6 +821,7 @@ int main() {
   TestOpenFields();
   TestConstraintSpec();
   TestHostSampling();
+  TestMuseFilteredVerification();
   TestEnvelope();
   TestLineFormats();
   TestEventLines();

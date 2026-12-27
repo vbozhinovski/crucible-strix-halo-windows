@@ -2,7 +2,7 @@
 //! server/tests/test_batch_backend.py, test_batch_scheduler.py, test_sched_l2.py, test_spec_span_server.py and
 //! test_ready_model.py). Each test names the Python test that it mirrors.
 use super::backend::{batch_submit_for_test, build_job, EngineConfig, Shared, SubmitOptions, MAX_KV_POOL_RELEASES};
-use super::batch::{Batch, LiveRequest, StageReply, SPEC_SPAN_MAX, STAGE_MIN_TOKENS};
+use super::batch::{as_id, Batch, LiveRequest, StageReply, SPEC_SPAN_MAX, STAGE_MIN_TOKENS};
 use super::batch_backend::{plan, BatchOptions, ReadyCheck};
 use super::error::SchedError;
 use super::job::SchedJob;
@@ -14,6 +14,8 @@ use crucible_chat::{Dict, Value};
 use indexmap::IndexMap;
 use std::sync::{Arc, Mutex};
 
+mod fairness_model;
+mod implicit_constraint_tests;
 mod state_order_tests;
 
 fn err_is_runtime<T>(r: Result<T, SchedError>) -> bool {
@@ -1594,6 +1596,36 @@ proptest::proptest! {
             proptest::prop_assert!(commands.windows(5).all(|w| w.iter().any(|op| op == decode)), "{:?}", ops);
         }
     }
+}
+
+/// The clients of two decoders read slowly and in turns, so each round has the decoder that the last one left out. Its old
+/// clock must not take the turn of the prompt.
+#[test]
+fn decoders_that_take_turns_yield_to_pending_prefill() {
+    let mut s = pending_prefill_with_decoders(2);
+    s.batch.prefill_rows = Some(32);
+    let clock = s.clock.clone();
+    s.link.respond(move |cmd| {
+        let op = cmd.get("op").and_then(Value::as_str).unwrap();
+        if op == "prefill" {
+            return vec![batch_end(op)];
+        }
+        clock.advance(0.370);
+        let ids = cmd.get("request_ids").and_then(Value::as_list).unwrap().iter().filter_map(|id| as_id(Some(id)));
+        ids.map(|id| token(id, id, 6)).chain([batch_end(op)]).collect()
+    });
+    s.clock.advance(0.3);
+    let clients = [2, 3].map(|id| s.batch.active[&id].job.clone());
+    for turn in 0..8 {
+        while clients[turn % 2].events.get_nowait().is_some() {}
+        let full = &clients[(turn + 1) % 2].events;
+        while full.qsize() + 3 <= full.maxsize() {
+            assert!(full.put_nowait(v(r#"{"event": "token"}"#)).is_ok());
+        }
+        assert!(s.batch.schedule().unwrap());
+    }
+    let ops = s.link.ops();
+    assert!(ops[1..].windows(2).all(|w| w.iter().any(|op| op == "prefill")), "{ops:?}");
 }
 
 #[test]
@@ -4384,4 +4416,39 @@ fn nemochonk_dflash_count_rounds_validates_pass_rows_and_preserves_telemetry() {
     }
     assert!(s.batch.count_rounds(&toks4, "verify_step", Some(&Value::Int(32))).is_ok());
     assert!(s.batch.count_rounds(&toks4, "verify_step", Some(&Value::Int(33))).is_err());
+}
+
+#[test]
+fn nano_prefill_adapt_is_opt_in_and_sends_the_chunk_rows() {
+    for (setting, arch_is_nano, every, rows) in
+        [(0, true, 8, None), (512, true, 2, Some(512)), (768, true, 2, Some(768)), (512, false, 8, None)]
+    {
+        let mut s = scripted();
+        if arch_is_nano {
+            s.batch.shared.config_mut().model.arch = "nemochonk".into();
+        }
+        s.batch.model_layers = 72;
+        s.batch.prefill_rows = Some(2048);
+        s.batch.prefill_interleave = 8;
+        s.batch.interleave_min_rows = 256;
+        s.batch.prefill_adapt = setting;
+        let decoder = job_with(d(r#"{"ids":[1],"max_tokens":64}"#), 4096);
+        let prefiller = job_with(d(&format!(r#"{{"ids":{},"max_tokens":8}}"#, range_ids(4096))), 4096);
+        let mut ready = live(decoder);
+        ready.ready = true;
+        s.batch.active.insert(2, ready);
+        let mut long = live(prefiller);
+        // A prefix past the adaptive start, with prompt left to run.
+        long.prefilled = 400_000;
+        long.resumed_prompt_len = Some(500_000);
+        s.batch.active.insert(3, long);
+        assert_eq!(s.batch.adapt_floor(), if arch_is_nano { setting } else { 0 });
+        s.link.push([v(r#"{"event":"batch_end","op":"prefill","cursor":400512}"#)]);
+        s.batch.prefill(3).unwrap();
+        let sent = lock(&s.link.sent);
+        let command = v(sent.last().unwrap());
+        let command = command.as_dict().unwrap();
+        assert_eq!(int_of(command.get("every")), Some(every), "setting={setting} nano={arch_is_nano}");
+        assert_eq!(command.get("rows").and_then(|r| int_of(Some(r))), rows, "setting={setting} nano={arch_is_nano}");
+    }
 }

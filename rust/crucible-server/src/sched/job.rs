@@ -4,8 +4,9 @@ use super::lines;
 use super::payload::{Payload, Prompt};
 use super::sync::{lock, BoundedQueue, Event};
 use crate::error::Res;
+use crate::traits::{JobPhase, JobProgress};
 use crucible_chat::{Dict, Value};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 /// The pixel files of one image request (server/pixel_files.py PixelFiles). remove() is idempotent.
@@ -93,8 +94,18 @@ pub struct SchedJob {
     /// Nonzero only for a warm estimate that can be corrected once at open.
     pub(super) pd_threshold: AtomicUsize,
     pub(super) pd_lease: Mutex<Option<Box<super::pd::Lease>>>,
+    /// The ID of the request in the list, in the log lines and in a cancel (SubmitOptions::request_id).
+    request_id: Option<u64>,
+    /// The first open of the job uses request_id as the engine ID too. 0: that open is done.
+    unused_id: AtomicU64,
+    /// What GET /v1/requests shows. The worker writes these two, and the HTTP threads read them without a lock.
+    phase: AtomicU8,
+    prefilled: AtomicI64,
     /// Effective wire `cache_control` sent on the latest open (captures PD `"refresh"` overrides across resume).
     wire_cache_control: Mutex<Option<String>>,
+    /// The client did not ask for the constraint of the payload, so the job can open without it.
+    implicit_constraint: bool,
+    constraint_dropped: AtomicBool,
 }
 
 /// Options of a new job (the dataclass fields that a caller sets).
@@ -111,6 +122,8 @@ pub struct JobParts {
     pub tool_seqs: Option<(Vec<i64>, Vec<i64>)>,
     pub native_think_prefill: bool,
     pub(super) fork_of: Option<Weak<SchedJob>>,
+    pub request_id: Option<u64>,
+    pub(super) implicit_constraint: bool,
 }
 
 impl JobParts {
@@ -128,6 +141,8 @@ impl JobParts {
             tool_seqs: None,
             native_think_prefill: false,
             fork_of: None,
+            request_id: None,
+            implicit_constraint: false,
         }
     }
 }
@@ -167,12 +182,39 @@ impl SchedJob {
             session_key: AtomicU64::new(0),
             pd_threshold: AtomicUsize::new(0),
             pd_lease: Mutex::new(None),
+            request_id: parts.request_id,
+            unused_id: AtomicU64::new(parts.request_id.unwrap_or(0)),
+            phase: AtomicU8::new(JobPhase::Waiting as u8),
+            prefilled: AtomicI64::new(0),
             wire_cache_control: Mutex::new(None),
+            implicit_constraint: parts.implicit_constraint,
+            constraint_dropped: AtomicBool::new(false),
         });
         if let Some(first) = &job.after {
             *lock(&first.successor) = Some(Arc::downgrade(&job));
         }
         job
+    }
+
+    pub(super) fn has_implicit_constraint(&self) -> bool {
+        self.implicit_constraint && !self.constraint_dropped()
+    }
+
+    /// Each later open goes without the implicit constraint. False: the job has none, so a refusal is final.
+    pub(super) fn drop_implicit_constraint(&self) -> bool {
+        self.implicit_constraint && !self.constraint_dropped.swap(true, Ordering::Relaxed)
+    }
+
+    /// A continuation and a sibling go without the implicit constraint too. Their first job wrote output without it.
+    pub(super) fn constraint_dropped(&self) -> bool {
+        self.constraint_dropped.load(Ordering::Relaxed)
+            || self.implicit_constraint
+                && [self.after.clone(), self.leader()].iter().flatten().any(|first| first.constraint_dropped())
+    }
+
+    /// The payload of the next open or append, if it differs from the payload of the job.
+    pub(super) fn bare_payload(&self) -> Option<Payload> {
+        self.constraint_dropped().then(|| self.payload.without_constraint())
     }
 
     /// Job(payload) with the defaults (a test job).
@@ -227,6 +269,44 @@ impl SchedJob {
 
     pub fn set_think_cap(&self, cap: Option<i64>) {
         *lock(&self.think_cap) = cap;
+    }
+
+    pub(super) fn request_id(&self) -> Option<u64> {
+        self.request_id
+    }
+
+    pub(super) fn take_unused_id(&self) -> Option<u64> {
+        match self.unused_id.swap(0, Ordering::Relaxed) {
+            0 => None,
+            id => Some(id),
+        }
+    }
+
+    fn show(&self, phase: JobPhase) {
+        self.phase.store(phase as u8, Ordering::Relaxed);
+    }
+
+    /// The job has no engine slot, or no longer has one. Its next slot starts the prompt again.
+    pub(super) fn show_waiting(&self) {
+        self.show_prefilled(0);
+        self.show(JobPhase::Waiting);
+    }
+
+    pub(super) fn show_admitted(&self, prefilled: i64) {
+        self.show_prefilled(prefilled);
+        self.show(JobPhase::Prefilling);
+    }
+
+    pub(super) fn show_prefilled(&self, rows: i64) {
+        self.prefilled.store(rows, Ordering::Relaxed);
+    }
+
+    pub(super) fn show_decoding(&self) {
+        self.show(JobPhase::Decoding);
+    }
+
+    pub(super) fn show_ended(&self) {
+        self.show(JobPhase::Ended);
     }
 
     pub(super) fn is_held(&self) -> bool {
@@ -377,6 +457,11 @@ impl crate::traits::Job for SchedJob {
     }
     fn session_key(&self) -> Option<u64> {
         self.get_session_key()
+    }
+    fn progress(&self) -> Option<JobProgress> {
+        const PHASES: [JobPhase; 4] = [JobPhase::Waiting, JobPhase::Prefilling, JobPhase::Decoding, JobPhase::Ended];
+        let phase = PHASES[usize::from(self.phase.load(Ordering::Relaxed))];
+        Some(JobProgress { phase, prefilled: self.prefilled.load(Ordering::Relaxed) })
     }
 }
 

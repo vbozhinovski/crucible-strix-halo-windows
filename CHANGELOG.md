@@ -3,6 +3,187 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.61.0 (2026-12-27)
+
+### Tool call loops
+
+The server now stops exact token loops in tool call arguments that it holds before transmission (#490, closes #481).
+The guard applies to `/v1/chat/completions`, `/v1/messages` and `/v1/responses`.
+It uses at most 6 KiB per detector and leaves the logits unchanged.
+
+- `--tool-loop-guard on|off` defaults to `on`. The server disables the guard with `CRUCIBLE_EXACT=1` or `ignore_eos`.
+- The guard checks for a cycle of 1 to 256 tokens. It requires at least 16 consecutive copies and at least 2,048 tokens in total.
+- For cycles with fewer than 8 distinct tokens, the minimum increases to 8,192 tokens. Use `--tool-loop-guard off` for arguments that need this much repetition.
+- The server immediately cancels the job to free the engine slot. It logs `crucible_tool_loop_guard` and returns the call as text with `tool_call_invalid: "tool_call_loop"`.
+- With `--tool-call-retry`, the server can retry once without the repeated tokens. If the retry fails, the client gets the original fallback.
+
+### Host checkpoints
+
+NemoChonk, GLM-5.3, DeepSeek-V4.1 and Hy4.1-flash now use one budget for page-aligned checkpoints and off-grid tails (#491, addresses #375).
+Either type can use the full budget instead of half.
+
+- We moved `HostCheckpointStore` to `engine/runtime/host_checkpoint_store.h`. It evicts the checkpoint that costs the least to lose, as in Qwen4 (#471, #474).
+- The cost depends on unique token savings, distance from the end of the text, age and size in bytes. The store measures age in saves since the last use.
+- The store reads the current prefix tree links from `KvPagePool` each time it ranks checkpoints. If the last full page of a tail is on disk, the store uses the link from the last save.
+- NemoChonk removes obsolete tails before it makes room for a new page-aligned checkpoint. DeepSeek-V4.1 counts the extra bytes of a growing tail before eviction.
+
+### KV cache under memory pressure
+
+`KvSegmentController` and `QsaUnifiedKvController` now distinguish a host memory deficit from a pressure stall information (PSI) signal (#492, fixes #489).
+
+- `HostBelowReserve` checks whether `MemAvailable` is below `reserve_bytes`. If so, the controllers immediately release segments until available memory recovers.
+- At or above the reserve, `PsiContractionEligible` checks whether PSI warrants a release. The controllers release at most one tail segment per 10 seconds for PSI. They use `retiring_from_pressure_` to start this interval when the release finishes, even if a disk write delays it. Idle contraction can continue during this interval.
+- The controllers check both `full avg10` and `some avg10` in `/proc/pressure/memory`. They ignore isolated `some avg10` spikes from sibling cgroups when the host and GPU have ample free memory.
+- In LXC containers, the controllers also check GPU memory counters (`ps.gpu`) and whether the readings are stale (`ps.gpu_stale`).
+
+### GLM-5.3-Flash prefill
+
+We calibrated the cost table for adaptive multi-token prediction (MTP) and accelerated the mHC, MLA, KDA, indexer and MoE router kernels (#486).
+In paired A/B/B/A tests on a Radeon 8060S with ROCm 10.2, cold prefill throughput rose by **2.56% at 4K** and **2.12% at 16K**.
+
+- All 282 plugin kernels had zero register spills and used zero scratch bytes.
+- Raw prefill logits matched `v0.60.0` byte for byte in default and exact modes. With `CRUCIBLE_EXACT=1`, all 628 greedy token IDs matched.
+
+### Muse token counts
+
+The scheduler counts `<|start|>` tokens in the active frame until it matches the full `<|start|>assistant` marker (#493, follow-up to #462).
+This also applies when the marker spans multiple tokens.
+Turn counts now agree with `MuseGlimmerStreamParser` for literal, repeated, split and truncated markers.
+
+### Formal verification
+
+The verification records now match the code for all nine active suites (#488, #494).
+
+- TLC gave the expected results for `sched-fork-pd` (100/100), the new `sched-fairness` suite (7/7) and `pd-usb4-lease` (31/31).
+- The `hy41-paged-kv` model now covers the shared checkpoint budget and eviction by cost. All 60 TLC checks gave the expected results. The tests detected all 63 code mutants.
+- We replayed 225 traces with ASan and UBSan. `check_traces.py` confirmed all 17 invariants in all 11,005 states.
+- We updated the `qsa-kv-slab` and `state-spill` records to match `4ea1f8d`.
+
+### Installation
+
+We pinned the SHA-256 digest of `SHA256SUMS` for `v0.60.0` in `install.sh` (#487).
+
+## v0.60.0 (2026-12-26)
+
+### List and cancel requests
+
+You can now stop a generation request from another connection (#480, #478).
+
+- `GET /v1/requests` lists active requests with their IDs, states and token counts. It omits prompt and reply text.
+- `POST /v1/requests/{id}/cancel` stops all choices of a request in the queue, during prefill or during decode.
+- If the server has not sent reply headers, the original caller gets HTTP 499. For an open stream, the server sends an SSE error event instead.
+- The server writes one `crucible_cancel` log entry with `"reason": "api"`.
+
+The server reserves request IDs before scheduling.
+Both routes check `Host` and require a Bearer token when you set an API key.
+The server rejects cross-origin cancellation with HTTP 403.
+
+### NemoChonk tool calls
+
+NemoChonk now checks tool call syntax by default when a chat request declares tools (#482).
+This includes `tool_choice: "auto"` with non-strict tools.
+The lazy `xgrammar` constraint applies only to calls (`"implicit": 1`, `Constraint::OnlyCalls`).
+The model can still write thoughts and prose freely.
+
+- Non-strict tools share one `{"type": "object"}` node. A loose schema does not cause HTTP 400. Tools with `strict: true` keep full JSON Schema checks.
+- The server skips the implicit constraint if the grammar is unavailable or compilation takes more than one second. It also skips it with `logprobs` or `ignore_eos`.
+- The helper precomputes shared JSON object masks and sends them as bit sets. Compilation for 64 tools took 21 to 24 ms instead of 43 ms. Cache hits took 5 to 7 µs.
+
+We ran paired tests on a Radeon 8060S with sampling and `--lookup 7`.
+The throughput ratio (grammar on versus off) was 0.9999 for prose and tool calls, and 0.9988 for short agent prompts.
+All 32 pairs produced identical output.
+In a separate test with difficult quotation marks, all 61 complete calls contained valid JSON (zero `invalid_json` errors).
+
+### Hy4.1-flash prefill and decode
+
+Hy4.1-flash throughput rose by **6.39%** across eight workloads (geometric mean, #483).
+The smallest gain was 2.20%.
+We ran paired A/B/B/A tests against `v0.59.1` on a Radeon 8060S with ROCm 10.2, 4.0 bpw EXL3 and K4 Engram.
+The four-stream rows show total throughput.
+
+| Workload | v0.59.1 (tok/s) | With #483 (tok/s) | Gain |
+|---|---:|---:|---:|
+| One stream, plain decode | 16.57 | 18.24 | 10.07% |
+| One stream, speculative decode, EXL3 | 44.84 | 46.30 | 3.27% |
+| One stream, speculative decode, official BF16 | 51.94 | 53.68 | 3.35% |
+| Four streams, plain decode | 50.61 | 51.77 | 2.29% |
+| Four streams, speculative decode | 65.40 | 66.84 | 2.20% |
+| Cold prefill, 4K | 707.57 | 785.02 | 10.95% |
+| Cold prefill, 16K | 674.62 | 741.47 | 9.91% |
+| Cold prefill, 32K | 647.54 | 709.72 | 9.60% |
+
+The KV cache still used 15 GiB. All 200 plugin kernels had zero register spills and used zero scratch bytes.
+
+- Four waves share packed activations in LDS during prefill. The plugin applies direct output transforms to eligible K8 projections.
+- Above 1,536 rows, the plugin packs sliding-window attention values after row 512 into the existing absorbed workspace. It pads the last fragment with zeros and masks nonfinite values in groups of eight channels.
+- Eight waves share dense and routed inputs during decode.
+
+### Request IDs and prompt scheduling
+
+- Request IDs in `crucible_engine_error` entries now match those in `GET /v1/requests` and `crucible_turn` (#484). This covers refused appends, failed decode rounds, batched prefills and dropped implicit grammars.
+- When a turn has no reserved ID, the scheduler keeps its first `request_id` across reopens. It distinguishes a second open from a resume after a pause.
+- `Batch::prompt_waited` records whether a prompt waited through a decode round. The scheduler then gives that prompt a turn, even when slow clients take turns reading.
+
+### Paged KV cache
+
+- The coordinator recomputes the prefix plan after each spill wait (#477). All waits for one admission share a one-second limit.
+- After a partial eviction, the coordinator truncates the plan and opens private pages if the prefix match is zero. It also reopens private pages if `restore_checkpoint` returns false.
+- The coordinator checks `MaxTotalPages()` before it pauses peers in reverse order. A request that exceeds the limit cannot pause other requests.
+- If a device upload fails, `BindSlotPages` and `SetSegment` keep the previous host tables intact.
+
+We added a Quint model for Hy4.1-flash in `tests/formal/hy41-paged-kv`.
+All 27 TLC checks gave the expected results.
+The C++ conformance tests covered 5,527 steps in 165 traces. The suite detected all 21 code mutants.
+We updated all six KV verification records and added a check for operations that lock the same identity (#479).
+
+### Installation
+
+The installer pinned the SHA-256 digest of `SHA256SUMS` for `v0.59.1` (#476).
+
+## v0.59.1 (2026-12-26)
+
+### Hy4.1-flash prefill and batched decode
+
+Hy4.1-flash throughput rose by **15.71%** across eight workloads (geometric mean, `#473`).
+We ran paired A/B/B/A tests against `v0.59.0` on a Radeon 8060S (`gfx1151`).
+The four-stream results show total throughput.
+
+| Workload | v0.59.0 (tok/s) | With #473 (tok/s) | Gain |
+|---|---:|---:|---:|
+| Four streams, speculative decode | 52.55 | 65.20 | 24.09% |
+| Four streams, plain decode | 46.78 | 50.34 | 7.61% |
+| One stream, official BF16 DFly2-LC | 47.00 | 52.08 | 10.81% |
+| One stream, EXL3 DFly2-LC | 42.06 | 45.39 | 7.92% |
+| One stream, plain decode | 14.91 | 16.50 | 10.66% |
+| Cold prefill, 4K | 572.89 | 705.57 | 23.2% |
+| Cold prefill, 16K | 551.14 | 672.87 | 22.1% |
+| Cold prefill, 32K | 534.52 | 646.77 | 21.0% |
+
+In a separate four-stream HTTP test, the speedup from speculative decoding rose from 1.0802x to 1.1732x.
+All greedy token IDs matched. The KV cache still used 15 GiB.
+All 195 plugin kernels used zero scratch space and had zero register spills.
+
+- The plugin pairs columns in wide expert projections and fuses the output transforms for routed experts.
+- Active verification groups share projection reads. Partial groups of 9 to 15 rows keep the same split count. Dense GEMV reads fell from 23.33 GB to 14.73 GB.
+- Hy4.1-flash prefill uses its own kernel geometry, independent of Flash-Next.
+
+### Checkpoints for idle conversations
+
+- Qwen 4 and Flash-Next now rank recurrent KV checkpoints by the cost of recomputation. This helps each idle conversation keep its latest checkpoint within the memory limit. Thanks to @Strix-Notes (`#471`).
+- When the engine saves or reloads an intermediate checkpoint, it links the immediate descendants in memory to that checkpoint. This keeps the eviction costs accurate (`#474`).
+- We extended the Quint model and TLC checks in `tests/formal/qsa-kv-slab`. All 60 checks gave the expected results. The C++ implementation matched the model at all 7,110 steps in 185 traces. The tests detected all 56 code mutants.
+
+### Muse-Glimmer and NemoChonk
+
+- **Muse-Glimmer:** Linear DFlash2 verification now batches streams that use `top_k` or `top_p` filters. In fast mode, batch size can change sampled tokens even with a fixed seed. Exact mode keeps verification serial. GPU parity tests passed in both modes. All 171 plugin kernels had zero register spills. Thanks to @zyf0717 (`#397`).
+- **NemoChonk:** Set `CRUCIBLE_PREFILL_ADAPT=512` to reduce prefill chunks and run active decoders more often past 100,000 prefix tokens. With a 120,000-token prompt, the 95th percentile of the gap between decode tokens fell from 120 ms to 97 ms. The default schedule stays the same when you leave the setting unset. Thanks to @RemMth (`#384`).
+
+### Installation, documentation and CI
+
+- The installer pinned the digest of `SHA256SUMS` for `v0.59.0` (`#469`).
+- The guides now list eight model families and identify the Tencent HY License for Hy4.1-flash (`#470`).
+- Python-only `affected` CI runs now skip the server flag test when `build/crucible` is absent. Changes to the CLI test file trigger the Rust build (`#472`).
+
 ## v0.59.0 (2026-12-26)
 
 ### Highlights

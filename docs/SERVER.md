@@ -145,6 +145,66 @@ raw top list. Then the token's `logprob` is `null`.
 A completion prompt can also contain one list of token IDs.
 Batches are not supported.
 
+### List and cancel requests (`GET /v1/requests`, `POST /v1/requests/{id}/cancel`)
+
+A proxy can send a long request again while the first one still runs. Use these two routes to find a request and to stop it.
+Both routes apply the `Host` check and the API key rule of the other `/v1/*` routes (see [API key](#api-key)).
+They return HTTP 405 for another method and HTTP 400 for a query string.
+
+```bash
+curl -sS http://127.0.0.1:8000/v1/requests
+curl -sS -X POST http://127.0.0.1:8000/v1/requests/12/cancel
+```
+
+`GET /v1/requests` returns the generation requests that the server accepted and did not finish, in the order of their IDs:
+
+```json
+{"object": "list", "data": [{"id": 12, "state": "decoding", "endpoint": "/v1/chat/completions", "streamed": true,
+  "choices": 1, "prompt_tokens": 8123, "prefill_done": 8123, "completion_tokens": 214, "age_ms": 9120,
+  "client_request_id": "gateway-7"}]}
+```
+
+- `id`: the request ID. The log lines of the request have it in `request_id`, and `GET /v1/crucible/kv-pool` shows it as `req-12`.
+  With `n` above 1, this is the ID of the first choice, and it stands for all choices. The other choices have their own IDs in
+  their `crucible_turn` lines. A tool-call retry and an answer that needs a new slot after a closed thought also have their own.
+- `state`: `queued`, `prefilling` or `decoding`. A queued request has no engine slot. A request that loses its slot during
+  its answer is `queued` until it gets a slot again.
+- `endpoint`: the route of the request. `streamed` tells if the client asked for a stream. `choices` is the value of `n`.
+- `prompt_tokens`: the length of the prompt. It is 0 until the server has the tokens of the prompt.
+- `prefill_done`: the prompt tokens that are ready. The serial worker (`--serial`) reports 0 until the first token.
+- `completion_tokens`: the tokens of all choices so far, without the tokens of a tool-call retry that still runs.
+- `age_ms`: the time since the server accepted the request.
+- `client_request_id`: the gateway's ID, when the request has a valid one (see `X-Client-Request-Id` below).
+
+The list holds counts and names only. It leaves out the text of prompts and replies, tool calls, headers, keys and file paths.
+The server keeps the list apart from the scheduler, so a slow engine pass does not delay the reply.
+
+`POST /v1/requests/{id}/cancel` stops a request in each state, with all its choices. It returns
+`{"id": 12, "status": "cancelled"}`. The cancel does the same as a client that disconnects:
+
+- A queued request leaves the queue. The engine never opens it.
+- During the prefill, the batch worker stops the request before the next prefill chunk. During the decode, it stops the request
+  after the current step. The serial worker (`--serial`) finishes the request internally before the next request starts.
+- The server writes one `crucible_cancel` line with `"reason": "api"`. The line of a client that disconnects has no `reason`.
+
+The server then ends the reply to the original caller and closes that connection. During a wait for the engine, this takes about
+0.25 seconds. A step that prepares the prompt (text or images) or a write to a slow caller ends first.
+
+- A caller without reply headers gets HTTP 499 with the error code `request_cancelled`.
+- An open stream gets the same error as an event. `/v1/chat/completions` and `/v1/completions` then send `data: [DONE]`.
+- The error format of `/v1/messages` has no code. Its message is `The request was cancelled.`
+
+The first cancel removes the request from the list. A later cancel returns HTTP 404 with the code `request_not_found`, as for an
+unknown or a finished request. An ID is a positive integer without a sign or leading zeros. Another form returns HTTP 400.
+Use the `id` of the list, not the client request ID: a proxy can send the same client request ID with each retry.
+IDs start at 1 at each server start, so read the list immediately before you cancel.
+
+The cancel route returns HTTP 403 to a web page of another origin (the `Origin` header does not match `Host`). Without this rule,
+each page that you open could stop requests on a server without a key.
+
+Request IDs stay out of `/health` and `/metrics`. `/health` answers without a key, so it must not show who uses the server.
+In Prometheus, each new label value makes a new time series, and a request ID is new for each request.
+
 ### Behind a proxy (llama-swap)
 
 A reverse proxy such as llama-swap, nginx or LiteLLM sends the `Host` header of its client, for example `myserver:8080`.
@@ -297,6 +357,10 @@ The server protects itself against a bad client:
   switches, and names the removed switches once on stderr.
   The `kServe` column of the switch registry `engine/switches.h` is the source of this set. A CPU test checks it.
   Serve never writes content-derived data to disk.
+- `CRUCIBLE_PREFILL_ADAPT` (NemoChonk batch mode, off by default) shrinks an interleaved prompt chunk from 100,000
+  prefix tokens on, so a decoder waits less, and the prompt runs more slowly. The value is the smallest chunk in rows:
+  `512` or `768` (any multiple of 128 within 512..2048). It also tightens `--prefill-interleave` towards 2. Only the
+  server reads it, and it sends the chunk size to the engine in the prefill command.
 - Special-token strings in client content are text (RA-8). This applies to message content, tool results, tool call
   arguments, tool definitions and the text parts of multi-part content. For example, a tool result that contains
   `<|im_end|>` or `<tool_call>` encodes to the characters that it shows. Only the chat template writes control
@@ -506,7 +570,8 @@ or hyphens, matched without regard to case. An invalid name stops the start. Whe
 `^[A-Za-z0-9_.:-]{1,64}$`, the server writes it as the field `client_request_id` in every `crucible_prefill`,
 `crucible_decode`, `crucible_turn`, `crucible_error` and `crucible_cancel` line of that request, on both workers and
 on both jobs of a closed think turn. So a gateway can pair a request with its lines when requests overlap. A missing or
-invalid header adds no field and changes nothing else. The value is never part of a reply.
+invalid header adds no field and changes nothing else. `GET /v1/requests` shows the value while the request is in work.
+The value is never part of a generation reply.
 
 Two stderr lines show a turn while it runs. They hold counts only, never token IDs or text.
 
@@ -578,6 +643,8 @@ If the client closed it, the server cancels the request and logs a `crucible_can
 The batch worker then stops the request before its next prefill chunk.
 The serial worker (`--serial`) finishes a disconnected request internally before the next request starts.
 This keeps the engine protocol synchronized.
+To cancel a request from another connection, see
+[List and cancel requests](#list-and-cancel-requests-get-v1requests-post-v1requestsidcancel).
 On the legacy path, `--conversation-cache-mib 0` disables host snapshots. The shared paged pool can still reuse prefixes.
 With a positive value, the server keeps prompt snapshots in host memory. It enables session replay by default
 ([session replay](SESSION_REPLAY.md)). A restart clears the cache.
@@ -614,7 +681,10 @@ Exact mode (`CRUCIBLE_EXACT=1`) preserves bit-identical prefill output:
 - Starting the server or engine with `--prefill-checkpoint-interval` above `0` fails at startup under `CRUCIBLE_EXACT=1`.
 
 Requests with `cache_control: "bypass"` skip mid-prefill splits and save zero checkpoints.
-Resident checkpoint hits promote their LRU entries on all four paged-KV families so shared prefixes survive mid-prefill checkpoint bursts.
+A checkpoint hit counts as a use, so shared prefixes survive mid-prefill checkpoint bursts.
+On each paged-KV family, also Hy4.1-flash, a full host store drops the checkpoint that costs least to lose: few saved tokens, a long time without use, or a place far before the end of its conversation.
+Thus an idle long conversation keeps its last checkpoint while another conversation works.
+On all of them except Qwen4 and Flash-Next, checkpoints at page boundaries and inside a page share the whole host budget.
 When `(ctx / interval) * checkpoint_bytes` exceeds the active host checkpoint budget, the engine writes a sizing warning to stderr at startup.
 Use `--conversation-cache-mib` to size the host checkpoint budget for your prompt length and interval:
 
@@ -862,7 +932,8 @@ The server uses the checkpoint template and its typed XML format.
 It returns OpenAI `tool_calls` with JSON argument strings and generated call IDs.
 Its finish reason is `tool_calls` when the response contains calls.
 The way that a call streams depends on the call grammar. On an engine with structured output, these arm the grammar:
-a tool with `strict: true`, `tool_choice` `required` or a named function, and `response_format` with tools.
+a tool with `strict: true`, `tool_choice` `required` or a named function, and `response_format` with tools. In this
+section, "without a grammar" means a request that has none of them.
 
 - Without a grammar (Checkpoint, Qwen 4, GLM-5.3 Flash, DeepSeek-V4.1 and Hy4 formats), each call goes out whole. One
   `delta.tool_calls` entry holds the id, name and full arguments. It goes out when the call closes and passes its checks,
@@ -873,6 +944,26 @@ a tool with `strict: true`, `tool_choice` `required` or a named function, and `r
   out when the function tag closes and the name passes `tool_choice` and `parallel_tool_calls`. A parameter whose
   schema is only `"type": "string"` streams as JSON-escaped argument text. Other parameters go out when they close and
   pass validation. The closing `}` goes out when the whole call passes validation.
+
+Mistral 5 Nano (NemoChonk) also checks the syntax of each call while the model writes it when `tool_choice` is `auto` and
+no tool is strict. This call syntax needs no setting:
+
+- Thinking and prose stay free. After `[TOOL_CALLS]`, the output is the name of a function in `tools`, `[ARGS]` and one
+  JSON object. Then another call follows, or the reply ends. Thus a line end inside a JSON string must be an escape, and no
+  text can follow the last call.
+- In an open thought, `[/THINK]` stays possible at each place of a call. It makes the call a part of the reasoning. The
+  output after a `[TOOL_CALLS]` in a thought is a call or `[/THINK]`, thus the thought cannot write about the marker itself.
+- The model selects the arguments. The schema of a tool that is not strict has no effect here, and cannot fail the request.
+- A `"` without an escape ends a JSON string. If the model writes one inside code, the call stays valid JSON, but the
+  string can end too early.
+- The request runs without the syntax if it has `ignore_eos`, or if the engine cannot open the grammar (a full compile
+  queue, a compile limit, or a compile of more than 1 second). A fault of this grammar thus never fails the request.
+- The first request with a new set of tools waits until the grammar is compiled, and a free slot stays reserved for it.
+  After a compile of more than 1 second, new requests do not wait until a grammar opens again. The engine keeps the last
+  64 grammars.
+- `stop` strings, the reply fields and the call forms below stay the same as without a grammar.
+- The other formats run without this syntax. Their calls start with text that prose can also name, such as `<tool_call>`,
+  and a grammar would make a call of each mention.
 
 The joined argument text of a valid call is byte-equal to the non-streamed `arguments`.
 Use `--stream-tool-calls off` to send all calls when the output ends.
@@ -944,7 +1035,7 @@ In a Qwen call, a parameter that the model writes again with the same text count
 the code `duplicate_parameter`. A parameter with two different texts, or any repeat in a strict call, is a malformed call.
 Model output that is not a well-formed call comes back as content, with `tool_call_fallback: true` and a fixed reason
 code in `usage.tool_call_invalid` (for example `incomplete_call`, `parameter_tag`, `unexpected_text`,
-`duplicate_parameter`, `tool_choice`, `parallel_calls`).
+`duplicate_parameter`, `tool_choice`, `parallel_calls`, or `tool_call_loop` from the tool loop guard below).
 Without a grammar, the finish reason is then `tool_calls` if valid calls came before it, else `stop`. It is `length` if
 `max_tokens` cut the malformed call.
 With a grammar, deltas of the malformed call can already be out. The stream then ends with `finish_reason`
@@ -982,7 +1073,7 @@ This works the same way on `/v1/chat/completions`, `/v1/responses` and `/v1/mess
 - The server retries only if all of these are true:
   - The engine has structured output, and the model family has a call grammar. As of v0.54.0, the engines of Qwen, Hy4, DeepSeek V4.1
     and Mistral 5 Nano have it. GLM and Inkling replies keep the fallback.
-  - The model ended its turn. A call that `max_tokens` or a `stop` string cut keeps the fallback.
+  - The model ended its turn, or the tool loop guard ended the call. A call that `max_tokens` or a `stop` string cut keeps the fallback.
   - The malformed call is the first text of the answer. If answer text or a valid call came before it, that output stands.
     White space before the call does not count as answer text.
     Mistral calls are one group: a malformed call fails the whole group, and the retry writes the group again.
@@ -1036,6 +1127,39 @@ It uses two stages and never modifies answer content or tool-call arguments:
 - Pass `--thinking-loop-guard off` to disable both stages.
   Under `CRUCIBLE_EXACT=1`, both stages are disabled and an omitted `--thinking-answer-room` resolves to `0`.
   `GET /v1/identity` reports `thinking_loop_guard` and `thinking_answer_room` in `effective_runtime_flags` (`null` for `auto`, `0` under `CRUCIBLE_EXACT=1`).
+
+The tool loop guard (`--tool-loop-guard on`, the default) ends a tool call that only repeats itself. While the server
+holds a call back, the client gets only keepalive comments. A model that writes one line again and again would
+otherwise run to `max_tokens`.
+
+- The guard reads the token IDs of a held call. It changes no logit and no sampling field.
+- It acts on `/v1/chat/completions`, `/v1/responses` and `/v1/messages`, with and without `stream`. It covers each call
+  that waits for its end: a reply without `stream`, `--stream-tool-calls off`, a call without a grammar, and a native
+  JSON call. In a live stream with a grammar, it covers each argument that goes out when it closes: a list or an
+  object, and each GLM-5.3 and DeepSeek V4.1 argument.
+- It does not act on thinking, on answer text, or on a string argument that goes out as the model writes it. A
+  DeepSeek V4.1 block that ordinary tokens spell is text until the reply ends, so the guard leaves it alone.
+- It triggers on an exact cycle of 1 to 256 tokens with 16 or more copies in a row. The copies must take 2,048 or more
+  tokens. A cycle with fewer than 8 different tokens (zeros, padding, a tile map) needs 8,192 tokens. One different
+  token starts the count again. So does a new call. An end tag of a call inside an argument can count as a new call.
+- A correct argument with that many equal lines ends too. Use `--tool-loop-guard off` for a client that writes such files.
+- When it triggers, the server cancels the engine job at once. The client gets the text of the call as content, with
+  `tool_call_fallback: true` and `tool_call_invalid: "tool_call_loop"`. The finish reason is `length` (`max_tokens` on
+  `/v1/messages`, `incomplete` on `/v1/responses`), because the call has no end. Valid calls before it stand. A `stop`
+  string in the text of a native call cuts that text, and the finish reason is then `stop`.
+- With `--tool-call-retry`, the call gets the one retry under the rules above. The new job starts after the reasoning
+  and has no token of the loop. If the retry loops or fails too, the client gets the first reply with `tool_call_loop`.
+- With `n` above 1, the guard ends only the choice that loops.
+- Each trigger writes one `crucible_tool_loop_guard` line to stderr with `completion_tokens`, `period`, `repeats` and
+  `retry` (true in the job of a retry), with no model text.
+- `--tool-loop-guard off` and `CRUCIBLE_EXACT=1` turn it off. A request with `ignore_eos` has no guard.
+  `GET /v1/identity` reports `tool_loop_guard` in `effective_runtime_flags`.
+
+The limits come from a scan of 56,268 texts (58.8 million Qwen tokens) on one development machine: tool-call arguments of
+more than 400 characters from agent sessions, and source files.
+In the source files, the longest cycle with 16 or more copies took 892 tokens (199 tokens with fewer than 8 different tokens).
+In the tool-call arguments, two calls had a cycle above 128 tokens: 10,103 tokens of one 9-token line, and one closing
+brace 42,426 times.
 
 The client must execute each function and send one tool result for each call ID.
 Include the assistant message and its `tool_calls` before these results.
@@ -1147,7 +1271,10 @@ Top-p retains the token that crosses its probability limit.
 Min-p compares each probability with the largest probability.
 Temperature zero ignores these filters and preserves greedy output.
 Sampling uses a keyed draw: each draw depends only on the seed, the absolute token position, and the token ID.
-Repeated identical requests with an explicit seed return identical token IDs.
+Identical logits and sampling settings give the same token IDs for the same seed and position.
+On Muse-Glimmer in fast mode, the active batch size can change the logits during linear DFlash2 verification.
+Requests with `top_k` or `top_p` filtering can therefore produce different tokens even with a fixed seed.
+Set `CRUCIBLE_EXACT=1` to keep verification serial.
 On Flash-Next, serial, speculative, and packed batch decoding give the same sampled token IDs for the same seed
 (`engine/runtime/sampling.h`, keyed sampling law). For Qwen4 batch and speculation limits, see
 [docs/QWEN4.md](QWEN4.md#batch-exactness).

@@ -1,5 +1,6 @@
 //! A scoped wave owns every job and continuation. The request thread alone owns the client connection.
 use super::*;
+use crate::active_requests::Entry;
 use crate::pro::recipe::{self, Ready, Recipe};
 use crate::pro::strategy::Domain;
 use crate::pro::transport::{Capture, PrivateConn, Usage};
@@ -38,6 +39,7 @@ struct Worker<'s> {
     options: &'s Dict,
     cue: Vec<i64>,
     surrogates: Option<u32>,
+    entry: Option<Arc<Entry>>,
 }
 
 impl Worker<'_> {
@@ -49,18 +51,19 @@ impl Worker<'_> {
         let mut h = Handler::new(self.service, self.wire, incoming);
         h.group = Some(self.group);
         h.pro_worker = true;
+        h.tracked = requests::Tracked::part_of(self.entry);
         let sink = Some(Box::new(captured.clone()) as Box<dyn crate::wire::Sink>);
         let mut request = self.request;
         let mut cap = self.cap;
         h.output = Some(CompletionResponse::new(h.service, &request, self.prompt, sink)?);
         let (first, injected) = h.open_pro(&mut request, &mut cap, self.prompt, self.options, &self.cue)?;
-        if request.constraint.is_some() {
+        if requested(&request).is_some() {
             tx.send(Progress::GrammarReady).map_err(|_| Fail::Gone("BrokenPipeError"))?;
         }
         if let Some(event) = first {
             h.complete(&request, self.prompt, event, self.options, Some(cap))?;
         } else {
-            h.end_stopped(Some(&cap), true, self.prompt)?;
+            h.end_early("stop", Some(&cap), true, self.prompt)?;
         }
         // A stop string can finish the HTTP reply while the engine is still decoding. Release it before waiting
         // for any siblings which might need this slot to reopen after an append refusal.
@@ -100,7 +103,9 @@ impl Handler<'_> {
             // Retain the cue IDs for the engine, but never extract a decision from the framing itself.
             out.think.reasoning.truncate(before);
             Ok(())
-        })
+        })?;
+        self.tracked.leave_out(cue.len());
+        Ok(())
     }
 
     fn open_pro(
@@ -198,6 +203,7 @@ impl Handler<'_> {
                 let mut output = CompletionResponse::new(service, request, &batch.ids, None)?;
                 output.adapted = adapted.clone();
                 self.output = Some(output);
+                self.tracked.set_prompt_tokens(batch.ids.len());
             }
             let rows = self.pro_wave(&wave, batch)?;
             for row in &rows {
@@ -210,6 +216,7 @@ impl Handler<'_> {
     }
 
     fn replay(&mut self, request: &Request, answer: Sample, usage: Usage) -> Res<()> {
+        self.tracked.settle()?;
         let adapter = self.adapter.as_ref().map(|a| a.sink(request, &self.api_body));
         // Only the scout leader's cache count describes the original prompt. Messages reads it on message_start.
         let turn = self.wire.first_turn();
@@ -249,20 +256,22 @@ impl Handler<'_> {
         let mut options = batch.options.clone();
         let pause = if wave.phase.sampling() { OPENING as i64 } else { batch.cap.tokens };
         options.insert("think_cap".into(), Value::Int(pause));
-        let jobs = self
-            .service
-            .backend
-            .submit_choices(&batch.ids, &batch.requests, &options, &mut || self.wire.conn.client_gone())?;
+        if self.wire.jobs.is_empty() {
+            self.tracked.start(&mut options)?;
+        }
+        let service = self.service;
+        let jobs = service.backend.submit_choices(&batch.ids, &batch.requests, &options, &mut || self.caller_gone())?;
         let guard = Jobs::default();
         for job in &jobs {
             guard.group.add(job);
+            self.tracked.add(job);
         }
         if jobs.len() != wave.count {
             return Err(ApiError::status("The engine returned an incomplete pro wave.", 503).into());
         }
         if self.wire.jobs.is_empty() {
             self.wire.jobs.push(jobs[0].clone());
-            if self.out().request.constraint.is_none() {
+            if requested(&self.out().request).is_none() {
                 self.start_pro_stream()?;
             }
         }
@@ -310,6 +319,7 @@ impl Handler<'_> {
             options: &batch.options,
             cue: batch.cues[index].clone(),
             surrogates: surrogates::active(),
+            entry: self.tracked.entry(),
         }
     }
 

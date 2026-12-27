@@ -989,6 +989,9 @@ void CheckUncontendedMultiSlotPrefill() {
   NemoSession session(model,8192,true,0,true,4);
   const auto info = session.Info();
   assert(info.PrefillChunkRows(false)==4096 && info.PrefillChunkRows(true)==512);
+  // The scheduler's row count applies only to an interleaved chunk, and never grows it.
+  assert(info.PrefillChunkRows(true,true,512)==512 && info.PrefillChunkRows(true,true,8192)==info.pass_rows);
+  assert(info.PrefillChunkRows(true,false,768)==512 && info.PrefillChunkRows(false,false,768)==4096);
   const SessionInfo exact{4,8192,256};
   assert(exact.PrefillChunkRows(false)==256 && exact.PrefillChunkRows(true)==256);
   // 1. No active decoders: a multi-slot session must advance by full PassRows() chunks.
@@ -1715,7 +1718,7 @@ static void CheckIdleContraction(double seconds, bool cache) {
   }
   pin.ids.assign(1, 91);
   session.Open(4, pin);
-  session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 10.0, true});
+  session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{opts.reserve_bytes, 10.0, true});
   session.TickMaintenance();
   assert(pool.AllocatedSegments() == 2);
   assert(pool.Counts().active_unique_pages == 1);
@@ -1943,6 +1946,39 @@ void CheckOffGridCheckpointsSupersededAndPruned() {
     shared_session.Close(300);
   }
   std::puts("NemoChonk off-grid checkpoints superseded and pruned passed");
+}
+
+// Issue #375: a busy conversation saves a grid checkpoint and a turn end in each turn. The store holds 8. The idle
+// conversation keeps its checkpoint, so its next turn computes only the new tokens.
+void CheckIdleConversationKeepsItsCheckpoint() {
+  HotPathPagedMock model;
+  NemoPagedOptions opts;
+  opts.kv_pool_pages = 128;
+  NemoSession session(model, 4096, true, 256, true, 2, {}, opts);
+  const auto turn = [&](std::vector<int>& ids, uint64_t id) {
+    OpenRequest r;
+    r.ids = ids;
+    r.max_tokens = 1;
+    r.default_stop = false;
+    int cached = 0;
+    RunTurn(session, id, r, &cached);
+    assert(session.HostCheckpointBytesForTest() <= size_t(256) << 20);
+    return size_t(cached);
+  };
+  const auto add = [](std::vector<int>& ids, size_t tokens, int seed) {
+    for (size_t i = 0; i < tokens; ++i) ids.push_back(seed + int(i));
+  };
+  std::vector<int> idle, busy;
+  add(idle, 384, 1000);
+  assert(turn(idle, 1) == 0);
+  for (int t = 0; t < 14; ++t) {
+    add(busy, 128, 20000 + 200 * t);
+    assert(turn(busy, uint64_t(10 + t)) + 128 == busy.size());
+  }
+  assert(session.PagePool()->Stats().cold_evictions == 0);
+  add(idle, 20, 9000);
+  assert(turn(idle, 100) == 384);
+  std::puts("NemoChonk idle conversation keeps its checkpoint passed");
 }
 
 // Review of the supersede rule: it dropped explicit branch points. The test_cache.cc n=83
@@ -2845,6 +2881,7 @@ static void CheckSpillRestart() {
     assert(restart.Open(3, r).front().cached_tokens == 192);
     assert(model.banks[model.selected].end == 192);
     assert(restart.SpillStore()->PagesReloadedTotal() == 3);
+    assert(RanksGridAt(restart.CheckpointsForTest(), 192));
     restart.Close(3);
   }
   r.ids.resize(257, 9);
@@ -2860,6 +2897,7 @@ static void CheckSpillRestart() {
     NemoSession restart(model, 1024, true, 256, true, 2, {}, opts);
     assert(restart.Open(3, r).front().cached_tokens == expected);
     assert(restart.SpillStore()->PagesReloadedTotal() == size_t(expected / 64));
+    assert(!expected || RanksGridAt(restart.CheckpointsForTest(), 128));
     restart.Close(3);
   }
   fs::remove_all(dir);
@@ -3701,7 +3739,6 @@ static void CheckRandomRoutedReplies(uint32_t seed, bool spill, int events) {
         }
       }
       session.PagePool()->CheckInvariants();
-      assert(session.GdpLruSizeForTest() == session.GdpCheckpointCountForTest());
       assert(session.HostCheckpointBytesForTest() <= size_t(384) << 20);
     }
     for (size_t i = 0; i < chats.size(); ++i) if (chats[i].open) session.Close(i + 1);
@@ -5317,6 +5354,23 @@ int main(int argc,char** argv) {
       }
       assert(got == target_str);
     }
+    // A reply with a call in its open thought can continue under the constraint that the server added by itself.
+    for (const bool implicit : {true, false}) {
+      OpenRequest req;
+      req.ids = {1, 3, kThinkStart, tok('a'), kToolCalls, tok('f'), tok('n'), kArgs, tok('{')};
+      req.max_tokens = 8;
+      req.constraint = crucible::ConstraintSpec{"structural_tag", auto_dispatch, true, false, implicit};
+      req.constraint_from = 2;
+      bool opened = true;
+      try {
+        cs.Open(1, req);
+        cs.Close(1);
+      } catch (const crucible::ffi::Failure& e) {
+        opened = false;
+        assert(std::string(e.what()).starts_with("constraint_replay"));
+      }
+      assert(opened == implicit);
+    }
 
     // Medium #5b: constraint_dead_end isolation in a 2-slot concurrent VerifyStep batch.
     // Slot 1 hits an empty grammar node after 1 token -> CRUCIBLE_EVENT_ERROR with kConstraintDeadEndMessage.
@@ -6617,6 +6671,7 @@ int main(int argc,char** argv) {
   CheckFourSessionsExpandWithoutEvicting();
   CheckThermalGateStaysClosedAfterDeviceLoss();
   CheckBranchCheckpointsSurviveSupersede();
+  CheckIdleConversationKeepsItsCheckpoint();
   CheckOrphanPruneWaitsForPendingSpills();
   CheckGpuCountersRefreshInBackground();
   // RED tests for v0.51.0 stall hardening:
@@ -6708,10 +6763,10 @@ int main(int argc,char** argv) {
     }
     assert(session.GdpCheckpointCountForTest() >= 1);
     assert(session.OffGridCheckpointCountForTest() >= 1);
-    // Evicting all cold pages must also clean gdp_lru_ with no stale entries.
+    // The grid checkpoints leave with their pages.
     session.SpillColdPages(1000);
     session.TickMaintenance();
-    assert(session.GdpLruSizeForTest() == session.GdpCheckpointCountForTest());
+    assert(session.GdpCheckpointCountForTest() == 0);
     std::puts("NemoChonk shared host checkpoint budget test passed");
   }
   // 3) Issue #270: multi-slot server keeps depth=5 when one decoder is active (even on non-zero slot),

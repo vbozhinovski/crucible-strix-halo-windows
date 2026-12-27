@@ -36,7 +36,6 @@ struct CommandAccum {
 
 struct CommandCtx<'a> {
     op: &'a str,
-    payload: &'a Value,
     request_id: Option<u64>,
     selected: &'a [u64],
 }
@@ -48,7 +47,7 @@ impl Batch {
         let rest = entry.effective_prompt_len() - entry.prefilled;
         match int_of(restored) {
             Some(r) if 0 < r && r <= rest && (cursor || r == rest) => {
-                entry.prefilled += r;
+                entry.set_prefilled(entry.prefilled + r);
                 // A twin copy advances the cursor without computing rows. Attribute it to
                 // this lease, never to the client's original prompt on a replay.
                 if entry.original_request_id.is_some() {
@@ -213,6 +212,11 @@ impl Batch {
         Ok(())
     }
 
+    /// The ID in the log lines of an open request. The engine can know the request by another ID.
+    pub(in crate::sched) fn logged_id(&self, id: u64) -> Value {
+        id_value(self.active.get(&id).map_or(id, |entry| entry.shown_id(id)))
+    }
+
     fn ingest_error_event(
         &mut self,
         event: Value,
@@ -230,12 +234,7 @@ impl Batch {
                 self.check_dead(&event, &acc.finished, ctx.selected)?
             };
             let error = event.get("error").cloned();
-            self.emit(&lines::engine_error_line_now(
-                event.get("request_id").unwrap_or(&Value::Null),
-                ctx.op,
-                error.as_ref(),
-                true,
-            ));
+            self.emit(&lines::engine_error_line_now(&self.logged_id(dead_id), ctx.op, error.as_ref(), true));
             if in_part {
                 acc.part_dead.insert(dead_id);
                 acc.part.push(event);
@@ -250,8 +249,11 @@ impl Batch {
         let text = error.and_then(Value::as_str);
         let waits = self.waits_for_grammar(ctx, text) || text.is_some_and(|e| e.starts_with("kv_pool_busy:"));
         if ctx.op != "open" || !waits {
-            let request =
-                ctx.payload.get("request_id").or(ctx.payload.get("request_ids")).cloned().unwrap_or(Value::Null);
+            let request = match (ctx.request_id, ctx.selected) {
+                (Some(id), _) => self.logged_id(id),
+                (None, []) => Value::Null,
+                (None, ids) => Value::List(ids.iter().map(|id| self.logged_id(*id)).collect()),
+            };
             self.emit(&lines::engine_error_line_now(&request, ctx.op, error, is_true(event.get("recoverable"))));
         }
         // An open may be refused before it leases a slot; a prefill may end its own request when an image
@@ -368,7 +370,8 @@ impl Batch {
 
     /// The engine refused an open because the grammar compiles, or because the compile queue is full. A new request gets
     /// the 503 of a full queue. A reply that already started waits, because its client has a part of the output. That is a
-    /// paused job, a continuation, or a sibling: it opens after the first token of its leader (fork.rs).
+    /// paused job, a continuation, or a sibling: it opens after the first token of its leader (fork.rs). A job with an
+    /// implicit grammar never waits for the queue: it opens without the grammar.
     fn waits_for_grammar(&self, ctx: &CommandCtx<'_>, error: Option<&str>) -> bool {
         if constraint::pending(error) {
             return true;
@@ -378,7 +381,8 @@ impl Batch {
             job.after.is_some() || job.fork_of.is_some() || job.payload.fields.contains_key("constraint_from")
         };
         let entry = ctx.request_id.and_then(|id| self.active.get(&id));
-        queue_full && (self.resuming_job.is_some() || entry.is_some_and(|entry| continues(&entry.job)))
+        let implicit = entry.is_some_and(|entry| entry.job.has_implicit_constraint());
+        queue_full && !implicit && (self.resuming_job.is_some() || entry.is_some_and(|entry| continues(&entry.job)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -402,10 +406,14 @@ impl Batch {
         self.credit_pending_prefills(ctx.op, ctx.selected, cmd_elapsed, mono_now, true);
         let id = ctx.request_id.ok_or_else(|| key_error("batch_backend.py: payload request_id"))?;
         let error = rejection.get("error").and_then(Value::as_str);
-        if ctx.op == "open" && self.waits_for_grammar(ctx, error) {
+        let opens_again = ctx.op == "open"
+            && (self.waits_for_grammar(ctx, error)
+                || constraint::refused(error)
+                    && self.active.get(&id).is_some_and(|entry| entry.job.drop_implicit_constraint()));
+        if opens_again {
             let entry = self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: active.pop"))?;
             let resumed = self.resuming_job.take();
-            self.compile_pending(entry, resumed)?;
+            self.compile_pending(id, entry, resumed)?;
             self.sync_count();
             return Ok((start, end));
         }
@@ -456,6 +464,9 @@ impl Batch {
         if let Some(entry) = ctx.request_id.filter(|_| ctx.op == "open").and_then(|id| self.active.get(&id)) {
             // A pause can make the job wait for its grammar again. That wait has its own clock.
             self.compile_waits.remove(&entry.job.key());
+            if entry.job.payload.fields.contains_key("constraint") && !entry.job.constraint_dropped() {
+                self.grammars_are_slow = false;
+            }
         }
         self.check_complete(
             ctx.op,
@@ -560,7 +571,7 @@ impl Batch {
         let _in_flight_guard =
             self.note_in_flight(op, in_flight_now, |id| selected.contains(&id) || decoders.contains(&id));
         self.send_command_wire(&payload, request_id, open)?;
-        let ctx = CommandCtx { op, payload: &payload, request_id, selected: &selected };
+        let ctx = CommandCtx { op, request_id, selected: &selected };
         let mut acc = CommandAccum::default();
         let mut part_start = start;
         let (boundary, engine_s) = loop {

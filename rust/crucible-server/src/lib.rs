@@ -7,6 +7,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod ablation;
+pub mod active_requests;
 pub mod anthropic;
 pub mod api;
 mod canon;
@@ -55,6 +56,7 @@ pub mod surrogate_body;
 #[cfg(test)]
 mod testkit;
 pub mod thinking_loop;
+pub mod tool_loop;
 pub mod timings;
 pub mod tool_requests;
 pub mod tool_tail;

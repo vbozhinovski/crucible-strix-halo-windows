@@ -1,6 +1,6 @@
 # Crucible
 
-Crucible is a native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`). Version `v0.59.0` adds [Hy4.1-flash](docs/HY4_FLASH_DESIGN.md) as the eighth model family.
+Crucible is a native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`). Version `v0.61.0` stops [tool call loops](docs/SERVER.md#tool-calls) and speeds up [GLM-5.3-Flash](docs/GLM5.md) prefill.
 
 | Model | Pack (bold = measured; default unless noted) | 16K prefill | 1 stream (T=0 / Normal T)<br>real-world use (tok/s) | Copy (T=0)\*<br>benchmaxxed to compare (tok/s) | Multi-stream (T=0 / Normal T)<br>aggregate tok/s |
 |---|---|---:|---:|---:|---:|
@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 
 <!-- results:start clone -->
 ```sh
-git clone --branch v0.59.0 https://github.com/jaedync/crucible-strix-halo.git
+git clone --branch v0.61.0 https://github.com/jaedync/crucible-strix-halo.git
 cd crucible-strix-halo
 ./crucible setup
 ```
@@ -104,6 +104,6 @@ This is research software for one GPU architecture.
 ## Licenses
 
 The engine uses Apache-2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)).
-NemoChonk uses the Mistral 5 Open-Weight License. Qwen 4 and Inkling use Apache-2.0.
-Flash Next uses Qwen Community 1.0. GLM 5.3 and DeepSeek use MIT.
+NemoChonk uses Mistral 5 Open-Weight. Qwen 4, Inkling, and Muse-Glimmer use Apache-2.0.
+Flash Next uses Qwen Community 1.0. GLM 5.3 and DeepSeek use MIT. Hy4.1-flash uses Tencent HY.
 See [model licenses](docs/THIRD_PARTY.md#model-weights). No weights are included.

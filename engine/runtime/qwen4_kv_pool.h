@@ -244,6 +244,23 @@ class QsaUnifiedKvController {
   void AdvanceTimeForTest(std::chrono::seconds delta) { start_time_ -= delta; }
   size_t CheckpointLruSizeForTest() const noexcept { return ckpt_lru_.size(); }
   size_t CheckpointStoreSizeForTest() const noexcept { return ckpt_store_.size(); }
+  // Each checkpoint has one place in the order, and a link only to a stored checkpoint of an earlier block.
+  bool CheckpointOrderSoundForTest() const {
+    return ckpt_lru_.size() == ckpt_store_.size() &&
+           std::all_of(ckpt_store_.begin(), ckpt_store_.end(), [&](const auto& item) {
+             const auto before = ckpt_store_.find(item.second.before);
+             return *item.second.lru_it == item.first &&
+                    (item.second.before == 0 ||
+                     (before != ckpt_store_.end() && before->second.token_pos < item.second.token_pos));
+           });
+  }
+
+  // Each stored checkpoint, and the one that it links to or 0.
+  std::unordered_map<uint64_t, uint64_t> CheckpointLinksForTest() const {
+    std::unordered_map<uint64_t, uint64_t> links;
+    for (const auto& [cid, entry] : ckpt_store_) links.emplace(cid, entry.before);
+    return links;
+  }
 
   bool ShrinkTailSegmentNow(bool allow_spill_cold) { return ExecuteShrinkTailSegment(allow_spill_cold); }
 
@@ -366,7 +383,7 @@ class QsaUnifiedKvController {
 
     try {
       PrepareSlotForDecode(slot);
-      if (best_ckpt_id != 0) TouchCheckpointLru(ckpt_lru_, ckpt_store_, best_ckpt_id);
+      if (best_ckpt_id != 0) TouchCheckpoint(best_ckpt_id);
     } catch (...) {
       // The caller takes ownership only after OpenRequest returns. Keep the verified
       // prefix, but drop this lease and its uninitialized private pages and binding.
@@ -457,7 +474,7 @@ class QsaUnifiedKvController {
     if (it == ckpt_store_.end() || entry.written_tokens != entry.matched_tokens)
       throw std::logic_error("the slot has lost its matched recurrent checkpoint");
     slab_.RestoreRecurrentCheckpoint(slot, it->second.data.data());
-    TouchCheckpointLru(ckpt_lru_, ckpt_store_, entry.matched_ckpt_id);
+    TouchCheckpoint(entry.matched_ckpt_id);
   }
 
   size_t SlotTokenCount(int slot) const noexcept {
@@ -553,7 +570,7 @@ class QsaUnifiedKvController {
     const auto existing = kv_pool_->GetGdpCheckpoint(entry.pool_seq_id, block_idx);
     const uint64_t cid = existing ? existing->checkpoint_id : ++next_ckpt_id_;
     if (kv_pool_->AttachGdpCheckpoint(entry.pool_seq_id, block_idx, cid, opts_.recurrent_checkpoint_bytes)) {
-      StoreCheckpointPayload(cid, std::move(payload));
+      StoreCheckpointPayload(cid, std::move(payload), token_pos, kv_pool_->SequenceBlockNode(entry.pool_seq_id, block_idx));
     }
   }
 
@@ -958,27 +975,105 @@ class QsaUnifiedKvController {
     });
   }
 
+  // The stored checkpoint of a block, or 0. A block keeps the id of a checkpoint that left the store.
+  uint64_t StoredCheckpointAt(uint32_t node) const {
+    const auto meta = kv_pool_->GetNodeGdpCheckpoint(node);
+    return meta && ckpt_store_.contains(meta->checkpoint_id) ? meta->checkpoint_id : 0;
+  }
+
+  // Puts a new checkpoint in its place in the prefix tree: it links to the nearest stored one before its block, and the
+  // nearest stored ones after its block link to it. A tree path stays in one text and one tenant.
+  void LinkCheckpoint(uint64_t cid, uint32_t node) {
+    uint64_t before = 0;
+    for (uint32_t at = kv_pool_->NodeParent(node); at != kInvalidTreeNode && !before; at = kv_pool_->NodeParent(at))
+      before = StoredCheckpointAt(at);
+    ckpt_store_.at(cid).before = before;
+    std::vector<uint32_t> after{node};
+    while (!after.empty()) {
+      const auto children = kv_pool_->NodeChildren(after.back());
+      after.pop_back();
+      for (const uint32_t child : children) {
+        if (const uint64_t later = StoredCheckpointAt(child)) ckpt_store_.at(later).before = cid;
+        else after.push_back(child);
+      }
+    }
+  }
+
+  void TouchCheckpoint(uint64_t cid) {
+    if (TouchCheckpointLru(ckpt_lru_, ckpt_store_, cid)) ckpt_store_.at(cid).last_use = ckpt_saves_;
+  }
+
+  // Takes a checkpoint out of the store. The next checkpoint of the same text then saves its tokens too.
+  std::vector<uint8_t> RemoveCheckpoint(uint64_t cid) {
+    const auto it = ckpt_store_.find(cid);
+    if (it == ckpt_store_.end()) return {};
+    for (auto& [id, other] : ckpt_store_)
+      if (other.before == cid) other.before = it->second.before;
+    ckpt_lru_.erase(it->second.lru_it);
+    std::vector<uint8_t> data = std::move(it->second.data);
+    ckpt_store_.erase(it);
+    return data;
+  }
+
+  // Measures how far each checkpoint is from the nearest end of its text. An end is a checkpoint that no stored one
+  // continues, or that two or more continue: then a client has gone back to it.
+  void MeasureCheckpointEnds() {
+    for (auto& [cid, entry] : ckpt_store_) entry.continued = entry.to_end = 0;
+    for (auto& [cid, entry] : ckpt_store_)
+      if (entry.before) ++ckpt_store_.at(entry.before).continued;
+    for (const auto& [cid, end] : ckpt_store_) {
+      if (end.continued == 1) continue;
+      for (uint64_t at = end.before; at;) {
+        CkptEntry& earlier = ckpt_store_.at(at);
+        if (earlier.continued != 1) break;
+        earlier.to_end = end.token_pos - earlier.token_pos;
+        at = earlier.before;
+      }
+    }
+  }
+
+  // The checkpoint that costs least to lose: the tokens that only it saves, divided by its age, the number of saves since
+  // its last use. A client seldom goes back far before the end of its text, so kHalfCostTokens before it a checkpoint
+  // costs half. A busy conversation thus gives up its own checkpoints, and an idle one keeps the last one that it has. On
+  // a tie, the least recently used one goes. Returns 0 when all but `newest` are in use.
+  uint64_t CheckpointToDrop(uint64_t newest) {
+    MeasureCheckpointEnds();
+    uint64_t victim = 0;
+    double least = 0.0;
+    for (const uint64_t cid : ckpt_lru_) {
+      if (cid == newest || CheckpointInUse(cid)) continue;
+      const CkptEntry& entry = ckpt_store_.at(cid);
+      const size_t tokens = entry.token_pos - (entry.before ? ckpt_store_.at(entry.before).token_pos : 0);
+      const double cost = double(tokens) * kHalfCostTokens / double(kHalfCostTokens + entry.to_end) /
+                          double(ckpt_saves_ - entry.last_use + 1);
+      if (victim && cost >= least) continue;
+      victim = cid;
+      least = cost;
+    }
+    return victim;
+  }
+
   // The store passes its cap only while each older checkpoint is in use. The next save brings it back.
-  void StoreCheckpointPayload(uint64_t cid, std::vector<uint8_t> payload) {
+  void StoreCheckpointPayload(uint64_t cid, std::vector<uint8_t> payload, size_t token_pos, uint32_t node) {
     const size_t ckpt_bytes = std::max<size_t>(1, static_cast<size_t>(opts_.recurrent_checkpoint_bytes));
     const size_t cap = std::max<size_t>(4, static_cast<size_t>(opts_.cache_budget_bytes) / ckpt_bytes);
-    if (const auto existing = ckpt_store_.find(cid); existing != ckpt_store_.end()) {
-      ckpt_lru_.erase(existing->second.lru_it);
-      spare_ckpt_ = std::move(existing->second.data);
-      ckpt_store_.erase(existing);
+    ++ckpt_saves_;
+    const auto [it, added] = ckpt_store_.try_emplace(cid);
+    CkptEntry& entry = it->second;
+    if (added) {
+      entry.lru_it = ckpt_lru_.insert(ckpt_lru_.end(), cid);
+    } else {
+      spare_ckpt_ = std::move(entry.data);  // the same block again
     }
-    for (auto oldest = ckpt_lru_.begin(); ckpt_store_.size() >= cap && oldest != ckpt_lru_.end();) {
-      if (CheckpointInUse(*oldest)) {
-        ++oldest;
-        continue;
-      }
-      const auto evicted = ckpt_store_.find(*oldest);
-      spare_ckpt_ = std::move(evicted->second.data);
-      ckpt_store_.erase(evicted);
-      oldest = ckpt_lru_.erase(oldest);
+    entry.data = std::move(payload);
+    entry.token_pos = token_pos;
+    if (added) LinkCheckpoint(cid, node);
+    TouchCheckpoint(cid);
+    while (ckpt_store_.size() > cap) {
+      const uint64_t victim = CheckpointToDrop(cid);
+      if (victim == 0) break;
+      spare_ckpt_ = RemoveCheckpoint(victim);
     }
-    ckpt_lru_.push_back(cid);
-    ckpt_store_.emplace(cid, CkptEntry{std::move(payload), std::prev(ckpt_lru_.end())});
   }
 
   // Writes the pages that an eviction queued, then drops their checkpoints from the host. Both also happen when a write
@@ -996,13 +1091,7 @@ class QsaUnifiedKvController {
 
   void ReclaimEvictedCheckpoints() {
     const auto evicted = kv_pool_->DrainEvictedGdpCheckpoints();
-    for (const auto& meta : evicted) {
-      const auto it = ckpt_store_.find(meta.checkpoint_id);
-      if (it != ckpt_store_.end()) {
-        ckpt_lru_.erase(it->second.lru_it);
-        ckpt_store_.erase(it);
-      }
-    }
+    for (const auto& meta : evicted) RemoveCheckpoint(meta.checkpoint_id);
   }
 
   size_t FindPrefixCheckpointMatch(const StateTenant& tenant, std::span<const int32_t> tokens,
@@ -1035,7 +1124,7 @@ class QsaUnifiedKvController {
         if (!spill_store_->TryReloadGdpCheckpoint(key, bytes, opts_.recurrent_checkpoint_bytes)) continue;
         const auto cid = ++next_ckpt_id_;
         if (!kv_pool_->AttachGdpCheckpointByKey(key, uint32_t(pos), cid, bytes.size())) continue;
-        StoreCheckpointPayload(cid, std::move(bytes));
+        StoreCheckpointPayload(cid, std::move(bytes), pos, plan.matched_nodes[b]);
         out_ckpt_id = cid;
       }
       return pos;
@@ -1125,6 +1214,10 @@ class QsaUnifiedKvController {
     expand_backoff_until_s_ = -1e9;
     last_shrink_s_ = ElapsedSeconds();
     last_high_usage_s_ = last_shrink_s_;
+    if (retiring_from_pressure_) {
+      last_psi_shrink_s_ = last_shrink_s_;
+      retiring_from_pressure_ = false;
+    }
     return true;
   }
 
@@ -1186,6 +1279,7 @@ class QsaUnifiedKvController {
     const bool can_spill = allow_spill_cold && spill_store_ != nullptr;
     const auto sr = kv_pool_->BeginShrinkTailSegment(clk, can_spill, reason);
     if (!sr.started) return false;
+    retiring_from_pressure_ = (reason == ShrinkReason::Pressure);
     // The pool has already moved the active pages. Copy and bind them before a disk write can fail. The two sets of pages
     // are disjoint: a spill reads the retiring segment, and a move writes outside it.
     try {
@@ -1220,18 +1314,20 @@ class QsaUnifiedKvController {
     TouchHighUsageIfNeeded();
     if (!kv_pool_->CanShrinkTailSegment()) return;
     const nemochonk::HostPressureSample ps = pressure_.ReadFresh();
-    const bool host_tight = (ps.valid && ps.host_available_bytes < opts_.reserve_bytes) ||
-                            (ps.psi_some_avg10.has_value() && *ps.psi_some_avg10 >= 10.0);
-    if (host_tight) {
-      while (kv_pool_->CanShrinkTailSegment()) {
-        if (!ExecuteShrinkTailSegment(/*allow_spill_cold=*/false, ShrinkReason::Pressure)) break;
-        const nemochonk::HostPressureSample after = pressure_.ReadFresh();
-        if (after.valid && after.host_available_bytes >= opts_.reserve_bytes &&
-            (!after.psi_some_avg10.has_value() || *after.psi_some_avg10 < 10.0)) {
-          break;
-        }
+    const uint64_t seg_bytes = uint64_t(kv_pool_->PagesPerSegment()) * opts_.page_payload_bytes;
+    if (nemochonk::HostBelowReserve(ps, opts_.reserve_bytes)) {
+      while (kv_pool_->CanShrinkTailSegment() &&
+             ExecuteShrinkTailSegment(/*allow_spill_cold=*/false, ShrinkReason::Pressure)) {
+        if (!nemochonk::HostBelowReserve(pressure_.ReadFresh(), opts_.reserve_bytes)) break;
       }
       return;
+    }
+    if (nemochonk::PsiContractionEligible(ps, opts_.reserve_bytes, seg_bytes) &&
+        ElapsedSeconds() - last_psi_shrink_s_ >= nemochonk::kPsiShrinkCooldownSeconds) {
+      if (ExecuteShrinkTailSegment(/*allow_spill_cold=*/false, ShrinkReason::Pressure) ||
+          kv_pool_->HasRetiringSegment()) {
+        return;
+      }
     }
     if (idle_shrink_seconds_ > 0.0 && ElapsedSeconds() - last_high_usage_s_ >= idle_shrink_seconds_) {
       // Each shrink restarts the idle timer.
@@ -1276,6 +1372,8 @@ class QsaUnifiedKvController {
   static constexpr double kExpandBackoffSeconds = 5.0;
   double expand_backoff_until_s_ = -1e9;
   double last_shrink_s_ = -100.0;
+  double last_psi_shrink_s_ = -1e9;
+  bool retiring_from_pressure_ = false;
   bool pressure_ceiling_ = false;
 
   std::unique_ptr<KvPagePool> kv_pool_;
@@ -1288,12 +1386,19 @@ class QsaUnifiedKvController {
   struct CkptEntry {
     std::vector<uint8_t> data;
     std::list<uint64_t>::iterator lru_it;
+    size_t token_pos = 0;
+    uint64_t before = 0;    // the stored checkpoint before it in the same text; 0: none
+    uint64_t last_use = 0;  // ckpt_saves_ at its last save, match or load
+    size_t continued = 0;   // MeasureCheckpointEnds: the stored checkpoints that link to it
+    size_t to_end = 0;      // and the tokens from it to the nearest end
   };
+  static constexpr size_t kHalfCostTokens = 2048;
 
   uint64_t seq_nonce_ = 0;
   uint64_t admit_seq_ = 0;
   uint64_t bypass_nonce_ = 0;
   uint64_t next_ckpt_id_ = 0;
+  uint64_t ckpt_saves_ = 0;
   std::unordered_map<uint64_t, CkptEntry> ckpt_store_;
   std::list<uint64_t> ckpt_lru_;
   std::vector<uint8_t> spare_ckpt_;  // at most one evicted buffer, for the next save

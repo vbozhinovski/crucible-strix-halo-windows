@@ -22,6 +22,11 @@ pub trait Log: Send + Sync {
     fn stderr(&self, text: &str);
 }
 
+/// CRUCIBLE_EXACT=1: byte-exact greedy output. No guard may change it.
+fn exact_mode() -> bool {
+    std::env::var("CRUCIBLE_EXACT").is_ok_and(|value| value.trim() == "1")
+}
+
 /// The process stderr.
 pub struct StderrLog;
 
@@ -67,6 +72,8 @@ pub struct ServiceOptions {
     pub end_of_turn_guard: bool,
     /// Two-stage thinking-only loop guard (Stage 1 DRY logit suppression + Stage 2 close_thinking safety net).
     pub thinking_loop_guard: bool,
+    /// End a held tool call that only repeats itself (tool_loop.rs).
+    pub tool_loop_guard: bool,
     /// Run a malformed call once more with a call grammar.
     pub tool_call_retry: bool,
     pub model_name: String,
@@ -99,6 +106,7 @@ impl Default for ServiceOptions {
             client_request_id_header: DEFAULT_CLIENT_REQUEST_ID_HEADER.into(),
             end_of_turn_guard: true,
             thinking_loop_guard: true,
+            tool_loop_guard: true,
             tool_call_retry: false,
             model_name: String::new(),
             model_aliases: vec![],
@@ -122,6 +130,8 @@ pub struct Service {
     pub(crate) sampling_limits: crate::traits::SamplingLimits,
     pub(crate) canon: Option<crate::canon::Recipe>,
     client_requests: Mutex<HashMap<Option<String>, i64>>,
+    /// The generation requests in work, for GET /v1/requests and the cancel route.
+    pub active_requests: crate::active_requests::ActiveRequests,
     /// Python reads service.default_thinking at each request, and a caller can set it on a running service.
     default_thinking: AtomicBool,
     pub tail_extensions: Arc<dyn crate::tool_tail::TailPending>,
@@ -169,6 +179,7 @@ impl Service {
             sampling_limits,
             canon,
             client_requests: Mutex::new(HashMap::new()),
+            active_requests: Default::default(),
             default_thinking,
             tail_extensions: Arc::new(crate::tool_tail::Pending::default()),
             identity: OnceLock::new(),
@@ -584,10 +595,15 @@ impl Service {
         if !self.opt.thinking_loop_guard || request.kind != "chat" || request.top_logprobs != 0 {
             return false;
         }
-        if std::env::var("CRUCIBLE_EXACT").ok().as_deref().map(str::trim) == Some("1") {
+        if exact_mode() {
             return false;
         }
         crate::response::opens_thinking(request, self.policy().always_thinks)
+    }
+
+    /// The tool loop guard reads the calls of this request. `ignore_eos` asks for a fixed number of tokens.
+    pub fn tool_loop_guard_active(&self, request: &Request) -> bool {
+        self.opt.tool_loop_guard && request.kind == "chat" && !request.ignore_eos && !exact_mode()
     }
 
     /// Use the same phase markers on initial submissions, continuations and tool-tail extensions.

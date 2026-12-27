@@ -2,6 +2,7 @@
 #include "../../engine/ffi/hy4flash_paged_kv.h"
 #include "../../engine/ffi/hy4flash_backend.h"
 #include "../../engine/model/hy4flash/arena_plan.h"
+#include "../spill_test_helpers.h"
 
 #include <algorithm>
 #include <array>
@@ -49,6 +50,8 @@ struct HostStorage final : f::Hy4FlashPagedStorage {
   void Synchronize() override {}
   hy::Hy4FlashKvSegTables tables{};
   bool fail_restore = false;
+  bool fail_page_upload = false;
+  bool fail_table_upload = false;
 
  private:
   void Allocate(uint32_t id, uint32_t pages) {
@@ -63,6 +66,10 @@ struct HostStorage final : f::Hy4FlashPagedStorage {
   void Download(void* dst, const void* src, size_t n) override { std::memcpy(dst, src, n); }
   void Upload(void* dst, const void* src, size_t n) override {
     if (fail_restore && n == hy::kSwaRingBytes) throw std::runtime_error("injected restore failure");
+    if (fail_table_upload && dst == &tables) throw std::runtime_error("injected table upload failure");
+    if (fail_page_upload && dst != &tables && dst != stage.data()) {
+      throw std::runtime_error("injected page table upload failure");
+    }
     std::memcpy(dst, src, n);
   }
   Bytes stage;
@@ -272,6 +279,54 @@ void TestCheckpoints() {
   store.fail_restore = false;
   CHECK(m.OpenSequence(1, 15, 5, kLocalTenant, "fast", ids, images, "bypass").admitted);
   m.ReleaseSequence(1, 5, false);
+  m.Pool().CheckInvariants();
+}
+
+// Issue #375: one stream saves 40 checkpoints of a long conversation. The store holds 8. The checkpoint of an idle
+// conversation and the one at the start that two conversations share must stay.
+void TestBusyStreamKeepsIdleAndSharedCheckpoints() {
+  auto o = Options();
+  o.pages_per_segment = 256;
+  o.draft_enabled = false;
+  HostStorage store(o);
+  o.cache_budget_bytes = 8 * store.TurnCheckpointBytes();
+  Slot slot(store, 0, false);
+  Hy4FlashPagedKvManager m(store, o);
+  uint64_t seq = 0;
+  // Computes ids after its longest match and saves a checkpoint at each multiple of `step` and at the end.
+  const auto run = [&](const Ids& ids, size_t step) {
+    ++seq;
+    const auto open = m.OpenSequence(0, seq, seq, kLocalTenant, "", ids);
+    CHECK(open.admitted);
+    for (size_t n = open.matched_tokens; n < ids.size();) {
+      n = std::min(ids.size(), (n / step + 1) * step);
+      m.MarkWrittenTokens(seq, n);
+      m.CanonicalizeCompletedBlocks(0, seq, n / 64);
+      slot.Commit(std::span(ids).first(n), {}, 5);
+      CHECK(m.CaptureCheckpoint(0, seq, open.effective_tenant, std::span(ids).first(n)));
+    }
+    m.ReleaseSequence(0, seq, true);
+    CHECK(m.Checkpoints().TotalBytes() <= o.cache_budget_bytes);
+    return open.matched_tokens;
+  };
+  const auto text = [](size_t tokens, int seed) {
+    Ids ids(tokens);
+    std::iota(ids.begin(), ids.end(), seed);
+    return ids;
+  };
+  const auto after = [&](Ids start, size_t tokens, int seed) {
+    const auto more = text(tokens, seed);
+    start.insert(start.end(), more.begin(), more.end());
+    return start;
+  };
+  const auto idle = text(2560, 1000), start = text(2048, 4000), busy = text(40 * 64, 20000);
+  CHECK(run(idle, 4096) == 0);
+  CHECK(run(after(start, 40, 7000), 2048) == 0 && run(after(start, 50, 8000), 2048) == 2048);
+  CHECK(run(busy, 64) == 0);
+  CHECK(m.Pool().Stats().cold_evictions == 0);
+  CHECK(m.PeekMatchTokens(kLocalTenant, "", after(idle, 9, 9000)) == 2560);
+  CHECK(m.PeekMatchTokens(kLocalTenant, "", after(start, 9, 9000)) == 2048);
+  CHECK(m.PeekMatchTokens(kLocalTenant, "", after(busy, 9, 9000)) == 40 * 64);
   m.Pool().CheckInvariants();
 }
 
@@ -756,6 +811,327 @@ void TestSession() {
 }
 }  // namespace
 
+void TestBindAtomicityAndTableSafety() {
+  auto o = Options();
+  o.pages_per_segment = 2;
+  o.initial_segments = o.max_segments = 2;
+  HostStorage store(o);
+  Slot slot(store, 0);
+  // An invalid second page ID must not poison the host shadow cache for entry 0.
+  bool threw = false;
+  try {
+    store.BindSlotPages(0, std::array<int32_t, 2>{0, 999});
+  } catch (const std::out_of_range&) {
+    threw = true;
+  }
+  CHECK(threw);
+  CHECK(slot.device.page_ids[0] == hy::Hy4FlashOverflowGpuPageId(0));
+  store.BindSlotPages(0, std::array<int32_t, 1>{0});
+  CHECK(slot.device.page_ids[0] == 0);
+
+  // A failed page-table upload must not suppress a retry that moves the slot off a retiring segment.
+  store.BindSlotPages(0, std::array<int32_t, 1>{2});
+  CHECK(slot.device.page_ids[0] == (1 << 10));
+  store.fail_page_upload = true;
+  threw = false;
+  try {
+    store.BindSlotPages(0, std::array<int32_t, 1>{0});
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  CHECK(threw && slot.device.page_ids[0] == (1 << 10));
+  store.fail_page_upload = false;
+  store.BindSlotPages(0, std::array<int32_t, 1>{0});
+  CHECK(slot.device.page_ids[0] == 0);
+
+  // A failed segment-table upload during FreeSegment must leave HasSegment(1) coherent.
+  store.fail_table_upload = true;
+  threw = false;
+  try {
+    store.FreeSegment(1);
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  CHECK(threw && store.HasSegment(1));
+  store.fail_table_upload = false;
+  store.FreeSegment(1);
+  CHECK(!store.HasSegment(1));
+}
+
+// The tails of a conversation stay while its pages are on disk. The second one still saves only the tokens after the first.
+void TestCheckpointPlacesWithPagesOnDisk(bool lose_first_pages) {
+  Scratch scratch;
+  auto o = Options();
+  o.initial_segments = o.max_segments = 1;
+  o.state_dir = scratch.root.string();
+  HostStorage store(o);
+  o.cache_budget_bytes = 8 * store.TurnCheckpointBytes();
+  Slot slot(store, 0);
+  Hy4FlashPagedKvManager m(store, o);
+  Ids ids(200);
+  std::iota(ids.begin(), ids.end(), 100);
+  const auto open = m.OpenSequence(0, 1, 1, kLocalTenant, "", ids);
+  CHECK(open.admitted);
+  for (const size_t n : {128, 130, 200}) {
+    m.MarkWrittenTokens(1, n);
+    m.CanonicalizeCompletedBlocks(0, 1, n / 64);
+    slot.Commit(std::span(ids).first(n), {}, 5);
+    CHECK(m.CaptureCheckpoint(0, 1, open.effective_tenant, std::span(ids).first(n)));
+  }
+  m.ReleaseSequence(0, 1, true);
+  CHECK(crucible::spill_test::RanksGridAt(m.Checkpoints(), 128));
+  // Another request takes all pages. A hot drive gets no more writes, so then only the third page is on disk.
+  m.SpillColdPages(lose_first_pages ? 1 : 4);
+  m.FlushSpills();
+  if (lose_first_pages) m.SetNvmeTempOverrideForTest(75);
+  CHECK(m.OpenSequence(0, 2, 2, kLocalTenant, "", Ids(256, 77), {}, "bypass").admitted);
+  m.ReleaseSequence(0, 2, false);
+  if (lose_first_pages) {  // The first tail is out of reach and leaves. The second one links to nothing.
+    const auto left = m.Checkpoints().Rank();
+    CHECK(left.size() == 1 && left[0].saved_tokens == 200 && left[0].record->before == 0);
+    return;
+  }
+  CHECK(m.Checkpoints().GridCount() == 0 && m.Checkpoints().OffGridCount() == 2);
+  for (const auto& c : m.Checkpoints().Rank()) {
+    CHECK(c.at.node == crucible::kInvalidTreeNode && c.saved_tokens == (c.at.tokens == 200 ? 70 : 130));
+  }
+  // A prompt that ends before the tails gets the grid checkpoint from disk.
+  const auto hit = m.OpenSequence(0, 3, 3, kLocalTenant, "", std::span(ids).first(129));
+  CHECK(hit.admitted && hit.matched_tokens == 128);
+  CHECK(crucible::spill_test::RanksGridAt(m.Checkpoints(), 128));
+  m.ReleaseSequence(0, 3, false);
+  m.Pool().CheckInvariants();
+}
+
+void TestAdmitWaitEvictsMatchedPrefix() {
+  for (const bool use_tail : {true, false}) {
+    Scratch scratch;
+    auto o = Options();
+    o.max_slots = 3;
+    o.pages_per_segment = 4;
+    o.initial_segments = o.max_segments = 1;
+    o.state_dir = scratch.root.string();
+    o.state_disk_write_delay_ms = 40;
+    HostStorage store(o);
+    Slot s0(store, 0), s1(store, 1);
+    Hy4FlashPagedKvManager m(store, o);
+    struct WaitAccess : Hy4FlashPagedKvManager {
+      using Hy4FlashPagedKvManager::SetAdmissionWaitBudgetForTest;
+    };
+    // Allow extra headroom for 6 async page writes under TSan instrumentation.
+    static_cast<WaitAccess&>(m).SetAdmissionWaitBudgetForTest(std::chrono::seconds(5));
+
+    // Tenant 1 writes and caches block 0 (plus a tail checkpoint at 66 tokens when use_tail is true).
+    Ids t1_ids(67, 11);
+    const auto open1 = m.OpenSequence(0, 1, 1, kLocalTenant, "fast", t1_ids);
+    CHECK(open1.admitted);
+    const Bytes t1_page = Pattern(m.Geom().page_payload_bytes, 11);
+    const Bytes t1_tail = Pattern(m.Geom().page_payload_bytes, 22);
+    store.RestoreKvPage(m.PageSpan(1)[0], t1_page.data());
+    store.RestoreKvPage(m.PageSpan(1)[1], t1_tail.data());
+    const size_t ckpt_pos = use_tail ? 66 : 64;
+    s0.Commit(std::span(t1_ids).first(ckpt_pos), {{int(ckpt_pos), int(ckpt_pos), int(ckpt_pos)}, int(ckpt_pos)}, 51);
+    m.MarkWrittenTokens(1, ckpt_pos);
+    m.CanonicalizeCompletedBlocks(0, 1, 1);
+    CHECK(m.CaptureCheckpoint(0, 1, open1.effective_tenant, std::span(t1_ids).first(ckpt_pos)));
+    m.PauseSequence(0, 1, true);
+    // Re-hit block 0 once so it promotes to Protected; Tenant 2's Probation pages then spill first.
+    const auto promote1 = m.OpenSequence(0, 3, 3, kLocalTenant, "fast", t1_ids);
+    CHECK(promote1.admitted && promote1.matched_tokens == ckpt_pos);
+    m.PauseSequence(0, 3, true);
+
+    // Tenant 2 fills the other 3 pages with distinct bytes and spills them asynchronously.
+    auto t2 = kLocalTenant;
+    t2[0] ^= 0x55;
+    Ids t2_ids(192, 99);
+    const auto open2 = m.OpenSequence(0, 2, 2, t2, "fast", t2_ids);
+    CHECK(open2.admitted);
+    const Bytes t2_page = Pattern(m.Geom().page_payload_bytes, 99);
+    for (int32_t pid : m.PageSpan(2)) store.RestoreKvPage(pid, t2_page.data());
+    m.MarkWrittenTokens(2, 192);
+    m.CanonicalizeCompletedBlocks(0, 2, 3);
+    m.PauseSequence(0, 2, true);
+    CHECK(m.SpillColdPages(3) == 3);
+    CHECK(m.Pool().Counts().spilling_pages == 3 && m.Pool().Counts().cold_cached_pages == 1);
+
+    // Queue a 2-page Tenant 2 request in the FIFO admission queue. When the first spill completes,
+    // TryAdmitFront admits it and evicts Tenant 1's cold block 0 before OpenSequence retries.
+    crucible::SequenceRequest queued;
+    queued.request_id = 50;
+    queued.tenant = t2;
+    queued.prompt_tokens = Ids(128, 77);
+    CHECK(m.Admission().Submit(queued, m.NowClock()).status == crucible::AdmitStatus::Queued);
+
+    const auto reopen = m.OpenSequence(1, 10, 10, kLocalTenant, "fast", t1_ids);
+    CHECK(reopen.admitted);
+    if (reopen.matched_tokens > 0) {
+      CHECK(m.Pool().SequenceBlockKey(10, 0).has_value());
+      Bytes got(t1_page.size());
+      store.ExtractKvPage(m.PageSpan(10)[0], got.data());
+      CHECK(got == t1_page);
+    } else {
+      CHECK(m.WrittenTokens(10) == 0);
+    }
+    m.ReleaseSequence(1, 10, false);
+    if (m.Pool().HasSequence(50)) m.Pool().ReleaseSequence(50, false);
+    m.FlushSpills();
+    m.Pool().CheckInvariants();
+  }
+}
+
+void TestNoUselessPausePastMaxPool() {
+  auto o = Options();
+  o.max_slots = 2;
+  o.pages_per_segment = 4;
+  o.initial_segments = o.max_segments = 1;
+  HostStorage store(o);
+  Slot a(store, 0), b(store, 1);
+  Hy4FlashPagedKvManager m(store, o);
+  // Case 1: seq 1 holds 3 pages and seq 2 holds 1 page in a 4-page pool.
+  // Asking for 65 more tokens needs 5 pages > MaxTotalPages(4): seq 2 must not pause.
+  CHECK(m.OpenSequence(0, 1, 1, kLocalTenant, "", Ids(192, 7)).admitted);
+  CHECK(m.OpenSequence(1, 2, 2, kLocalTenant, "", Ids(64, 8)).admitted);
+  std::vector<uint64_t> paused;
+  const auto pause = [&](uint64_t seq) { paused.push_back(seq); };
+  CHECK(m.EnsureCapacityForStep(1, 65, true, pause) == crucible::PagedCommitOutcome::SingleSessionCeiling);
+  CHECK(paused.empty() && m.IsSequenceActive(2));
+  m.ReleaseSequence(1, 2, false);
+  m.ReleaseSequence(0, 1, false);
+
+  // Case 2: seq 1 fills all 4 pages and is forked to seq 2 (zero new pages).
+  // Growing seq 1 by 1 token needs 5 pages > MaxTotalPages(4): seq 2 must not pause.
+  CHECK(m.OpenSequence(0, 3, 3, kLocalTenant, "", Ids(256, 9)).admitted);
+  m.MarkWrittenTokens(3, 256);
+  m.CanonicalizeCompletedBlocks(0, 3, 4);
+  CHECK(m.Pool().ForkSequence(3, 4, 4));
+  CHECK(m.EnsureCapacityForStep(3, 1, true, pause) == crucible::PagedCommitOutcome::SingleSessionCeiling);
+  CHECK(paused.empty() && m.IsSequenceActive(4));
+  CHECK(m.CommitDecodeTokens(0, 3, std::array<int, 1>{10}, true, true, pause) ==
+        crucible::PagedCommitOutcome::SingleSessionCeiling);
+  CHECK(paused.empty() && m.IsSequenceActive(4));
+  CHECK(m.Pool().ReleaseSequence(4, false));
+  m.ReleaseSequence(0, 3, false);
+  m.Pool().CheckInvariants();
+}
+
+void TestAdmitPartialPrefixEvictionAndRestoreFalse() {
+  // Part A: 2-block prefix B0 -> B1 where slot 0 keeps B0 active and B1 is evicted during WaitForAdmissionSpills.
+  {
+    Scratch scratch;
+    auto o = Options();
+    o.max_slots = 4;
+    o.pages_per_segment = 8;
+    o.initial_segments = o.max_segments = 1;
+    o.state_dir = scratch.root.string();
+    o.state_disk_write_delay_ms = 35;
+    HostStorage store(o);
+    Slot s0(store, 0), s1(store, 1);
+    Hy4FlashPagedKvManager m(store, o);
+    struct WaitAccess : Hy4FlashPagedKvManager {
+      using Hy4FlashPagedKvManager::SetAdmissionWaitBudgetForTest;
+    };
+    // Allow extra headroom for 6 async page writes under TSan instrumentation.
+    static_cast<WaitAccess&>(m).SetAdmissionWaitBudgetForTest(std::chrono::seconds(5));
+
+    Ids b0(64, 11);
+    Ids b01(128, 11);
+    for (size_t i = 64; i < 128; ++i) b01[i] = 22;
+    Ids p = b01;
+    p.push_back(33);
+    p.push_back(34);  // 130 tokens = 3 pages
+
+    const auto o0 = m.OpenSequence(0, 1, 1, kLocalTenant, "fast", b0);
+    CHECK(o0.admitted);
+    const Bytes b0_bytes = Pattern(m.Geom().page_payload_bytes, 11);
+    store.RestoreKvPage(m.PageSpan(1)[0], b0_bytes.data());
+    m.MarkWrittenTokens(1, 64);
+    m.CanonicalizeCompletedBlocks(0, 1, 1);
+    const int32_t slot0_b0 = m.PageSpan(1)[0];
+
+    const auto o1 = m.OpenSequence(1, 2, 2, kLocalTenant, "fast", p);
+    CHECK(o1.admitted);
+    s1.Commit(std::span(p).first(128), {{128, 128, 128}, 128}, 55);
+    m.MarkWrittenTokens(2, 128);
+    m.CanonicalizeCompletedBlocks(1, 2, 2);
+    CHECK(m.CaptureCheckpoint(1, 2, o1.effective_tenant, std::span(p).first(128)));
+    m.PauseSequence(1, 2, true);
+    // Promote B1 to Protected so Tenant 2's Probation pages spill first.
+    const auto prom = m.OpenSequence(1, 3, 3, kLocalTenant, "fast", p);
+    CHECK(prom.admitted && prom.matched_tokens == 128);
+    m.PauseSequence(1, 3, true);
+
+    auto t2 = kLocalTenant;
+    t2[0] ^= 0x55;
+    const auto o2 = m.OpenSequence(1, 4, 4, t2, "fast", Ids(384, 77));  // 6 pages
+    CHECK(o2.admitted);
+    m.MarkWrittenTokens(4, 384);
+    m.CanonicalizeCompletedBlocks(1, 4, 6);
+    m.PauseSequence(1, 4, true);
+    CHECK(m.SpillColdPages(6) == 6);
+    CHECK(m.Pool().Counts().spilling_pages == 6 && m.Pool().Counts().cold_cached_pages == 1);
+
+    crucible::SequenceRequest queued;
+    queued.request_id = 50;
+    queued.tenant = t2;
+    queued.prompt_tokens = Ids(128, 88);  // 2 pages
+    CHECK(m.Admission().Submit(queued, m.NowClock()).status == crucible::AdmitStatus::Queued);
+
+    const auto reopen = m.OpenSequence(1, 10, 10, kLocalTenant, "fast", p);
+    CHECK(reopen.admitted);
+    CHECK(reopen.matched_tokens == 0 && m.WrittenTokens(10) == 0);
+    CHECK(m.PageSpan(10)[0] != slot0_b0);
+    CHECK(!m.Pool().SequenceBlockKey(10, 0).has_value());
+    // Overwriting slot 1's private page 0 from token 0 must not corrupt slot 0's live B0.
+    const Bytes dirty = Pattern(m.Geom().page_payload_bytes, 0xee);
+    store.RestoreKvPage(m.PageSpan(10)[0], dirty.data());
+    Bytes check_b0(b0_bytes.size());
+    store.ExtractKvPage(slot0_b0, check_b0.data());
+    CHECK(check_b0 == b0_bytes);
+
+    m.ReleaseSequence(1, 10, false);
+    if (m.Pool().HasSequence(50)) m.Pool().ReleaseSequence(50, false);
+    m.ReleaseSequence(0, 1, false);
+    m.FlushSpills();
+    m.Pool().CheckInvariants();
+  }
+
+  // Part B: Restore returns false (missing grid checkpoint) while B0 is active on slot 0 -> must reopen private.
+  {
+    auto o = Options();
+    o.max_slots = 2;
+    o.pages_per_segment = 4;
+    o.initial_segments = o.max_segments = 1;
+    HostStorage store(o);
+    Slot s0(store, 0), s1(store, 1);
+    Hy4FlashPagedKvManager m(store, o);
+    struct WaitAccess : Hy4FlashPagedKvManager {
+      using Hy4FlashPagedKvManager::SetAdmissionWaitBudgetForTest;
+    };
+    // Allow extra headroom for 6 async page writes under TSan instrumentation.
+    static_cast<WaitAccess&>(m).SetAdmissionWaitBudgetForTest(std::chrono::seconds(5));
+    const Ids ids(128, 42);
+    const auto o0 = m.OpenSequence(0, 1, 1, kLocalTenant, "fast", ids);
+    CHECK(o0.admitted);
+    m.MarkWrittenTokens(1, 64);
+    m.CanonicalizeCompletedBlocks(0, 1, 1);
+    const int32_t slot0_b0 = m.PageSpan(1)[0];
+    // Simulate a matched block whose checkpoint is absent at Restore time via coordinator AdmitAndBind.
+    struct TestAccess : Hy4FlashPagedKvManager {
+      using Hy4FlashPagedKvManager::AdmitAndBind;
+    };
+    size_t matched = 64;
+    std::string err;
+    CHECK(static_cast<TestAccess&>(m).AdmitAndBind(1, 2, 2, o0.effective_tenant, ids, {}, matched, err,
+                                                   [] { return false; }));
+    CHECK(matched == 0 && m.WrittenTokens(2) == 0);
+    CHECK(m.PageSpan(2)[0] != slot0_b0);
+    CHECK(!m.Pool().SequenceBlockKey(2, 0).has_value());
+    m.ReleaseSequence(1, 2, false);
+    m.ReleaseSequence(0, 1, false);
+    m.Pool().CheckInvariants();
+  }
+}
+
 int main() try {
   TestDraftLimit();
   TestScreenPolicy();
@@ -764,10 +1140,16 @@ int main() try {
   TestSession();
   TestPlanes();
   TestCheckpoints();
+  TestBusyStreamKeepsIdleAndSharedCheckpoints();
   TestExactAndPeriodic();
   TestLifoAndForks();
   TestResize();
   TestSpill();
+  for (const bool lose_first_pages : {false, true}) TestCheckpointPlacesWithPagesOnDisk(lose_first_pages);
+  TestBindAtomicityAndTableSafety();
+  TestAdmitWaitEvictsMatchedPrefix();
+  TestNoUselessPausePastMaxPool();
+  TestAdmitPartialPrefixEvictionAndRestoreFalse();
   std::puts("hy4flash paged KV: all host tests passed");
 } catch (const std::exception& e) {
   std::fprintf(stderr, "hy4flash paged KV: %s\n", e.what());
