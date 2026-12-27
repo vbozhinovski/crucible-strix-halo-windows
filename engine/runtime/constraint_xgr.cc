@@ -44,6 +44,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <psapi.h>
+#include <fcntl.h>
 #include <io.h>
 #include <process.h>
 #include <BaseTsd.h>
@@ -1006,6 +1007,8 @@ int ConstraintHelperMain(int fd) {
 // the CPU limit and the parent-death kill are the Job Object's (set by the engine); here we only compile.
 // stdin: [kind u32][reasoning u32][specLen u64][spec]; stdout: [status u32][bytes u64][payload].
 int ConstraintHelperCompileWorker(const std::string& vocab_path) {
+  _setmode(0, _O_BINARY);
+  _setmode(1, _O_BINARY);
   uint32_t head[2] = {0, 0};
   uint64_t spec_len = 0;
   if (!ReadAll(0, head, sizeof(head)) || !ReadValue(0, spec_len) || spec_len > kMaxSpecBytes) return 1;
