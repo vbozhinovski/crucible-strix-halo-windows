@@ -682,7 +682,7 @@ impl Decoder for ZipDecoder {
         let Some(mut stream) = self.stream.take() else { return (-1, CODEC_CONFIG) };
         let mut row_len = if self.interlaced { self.row_len(self.pass) } else { self.bytes };
         let mut input = buf;
-        while !input.is_empty() {
+        loop {
             let end = row_len + 1;
             let (err, used, made) = stream.inflate(input, &mut self.buffer[self.last_output..end], false);
             input = &input[used..];
@@ -697,7 +697,10 @@ impl Decoder for ZipDecoder {
             let n = self.last_output + made;
             if n < end {
                 self.last_output = n;
-                break;
+                if input.is_empty() || (used == 0 && made == 0) {
+                    break;
+                }
+                continue;
             }
             let bpp = self.bits.div_ceil(8);
             let (buffer, previous) = (&mut self.buffer, &self.previous);
