@@ -1,8 +1,68 @@
-# Windows Port - Status (Engine)
+# Windows 11 Port — Crucible v0.61.0+ (AMD Strix Halo `gfx1151`)
 
-What is already implemented for running **Crucible on Windows**. The engine
+Native Windows 11 port of [`jaedync/crucible-strix-halo`](https://github.com/jaedync/crucible-strix-halo) (synced to **v0.61.0+**, commit `7447e332`), building on [`Rokumaehn/crucible-strix-halo`](https://github.com/Rokumaehn/crucible-strix-halo)'s original Windows POSIX shim and `xgrammar` worker port.
+
+Unlike the earlier `.NET` server prototype from v0.42.13, this port builds upstream's **unified Rust server (`crucible.exe`)** and dynamically loads the native HIP **NemoChonk plugin (`build/lib/crucible_nemochonk.dll`)** plus **`build/crucible_grammar_helper.exe`** directly on Windows 11 + ROCm.
+
+## Quick Start (Windows 11 + Strix Halo `gfx1151`)
+
+### Prerequisites
+- **Windows 11** on AMD Strix Halo (`gfx1151`, 128 GB unified memory recommended with ≥ 96 GB GPU VRAM carveout)
+- **ROCm for Windows** (tested with ROCm 7.15 at `C:\opt\rocm`)
+- **Visual Studio Build Tools** (`vcvars64.bat`, CMake, Ninja)
+- **Rust toolchain** (`cargo` MSVC target) + **Python 3** (for applying the vendored `xgrammar` patch at build time)
+
+### 1. Build
+```powershell
+.\build.ps1
+```
+Produces:
+- `build\crucible.exe` — unified Rust OpenAI/Anthropic/Responses server
+- `build\lib\crucible_nemochonk.dll` — NemoChonk Nano 95B-A7B HIP plugin (`gfx1151`, `-O3`)
+- `build\crucible_grammar_helper.exe` — isolated `xgrammar` worker for structured output & implicit tool-call grammars
+
+### 2. Download NemoChonk Nano (Mistral 5 Nano)
+Download the official Mistral checkpoint (`~64 GB`) and optionally the EXL3 `full-k54` dense trunk (`~17 GB`) for near-lossless BF16/MXFP8 dense precision:
+```powershell
+huggingface-cli download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir C:\Models\NemoChonk-Nano-95B-A7B-Preview
+huggingface-cli download jaedynch/NemoChonk-Nano-95B-A7B-EXL3-full-k54 --local-dir C:\Models\NemoChonk-Nano-95B-A7B-EXL3-full-k54
+```
+
+### 3. Run
+```powershell
+.\run-nemochonk.ps1 `
+  -Ckpt C:\Models\NemoChonk-Nano-95B-A7B-Preview `
+  -Trunk C:\Models\NemoChonk-Nano-95B-A7B-EXL3-full-k54
+```
+Serves `http://127.0.0.1:8790/v1` with models `nemochonk-nano-95b-a7b-preview` and `nemochonk-nano-95b-a7b-preview-prime` (4 × 1,048,576 context slots, Pixtral BF16 vision, MTP speculative decoding, implicit lazy tool-call grammar, and `answer_room` thinking guard).
+
+## Windows-Specific Fixes Landed (v0.59.0 → v0.61.0+)
+
+| Area | Fix |
+|---|---|
+| **UMA / VRAM Carveout Detection** | Queries actual GPU VRAM pool alongside Win32 physical RAM so 96–108 GiB Windows BIOS VRAM carveouts are recognized correctly (`uma_fit.rs`, `memory_fit.rs`). |
+| **WDDM Dual-Stream Stall (`full-k54`)** | Serialized `Overlap::Run` onto stream 0 on `_WIN32` (`engine/model/nemochonk/trunk_device.h`), eliminating ~30 ms/pass WDDM cross-stream `hipStreamWaitEvent` overhead (+30–50% decode speedup). |
+| **Modern Standby (`S0ix`) Throttling** | Calls `SetThreadExecutionState(ES_CONTINUOUS \| ES_SYSTEM_REQUIRED \| ES_DISPLAY_REQUIRED)` in `crucible.exe serve` and `run-nemochonk.ps1` to prevent Windows 11 `S0ix` from throttling GPU clocks 3.5× while serving. |
+| **Windows Vision Pipeline (PNG/JPEG/WebP)** | Fixed `flate2`/`miniz_oxide` `Status::BufError` handling and internal inflate buffer draining in `rust/crucible-server/src/vision/pil/{zlib,png}.rs`, plus Win32 drive-letter/UNC absolute path checks in `engine/model/nemochonk/vision_cache.h`. |
+| **Windows `xgrammar` Binary Pipes** | Added `_setmode(0, _O_BINARY)` / `_setmode(1, _O_BINARY)` in `ConstraintHelperCompileWorker` (`engine/runtime/constraint_xgr.cc`), fixing MSVC CRT text-mode corruption (`0x0A` → `\r\n`) of binary `CXG2` grammar frames for both `response_format: json_schema` and NemoChonk's v0.60.0 implicit lazy tool-call grammar. |
+| **Windows CSPRNG & Paths** | Replaced `/dev/urandom` with Win32 `BCryptGenRandom` (`prefix_marks.rs`) and replaced Unix `/` path checks with `Path::is_absolute()`. |
+
+## Verified Performance (ASUS ROG Flow Z13 GZ302EA, Strix Halo `gfx1151`, Windows 11, ROCm 7.15)
+
+NemoChonk Nano 95B-A7B (`full-k54` + Pixtral vision + MTP, 4 × 1M context):
+- **Decode:** **72–97 tok/s** (72.2 tok/s greedy 512 tok, 72.8 tok/s sampled, 77–97 tok/s across math/coding/JSON/tool-calling/vision tasks; 0 ms host stall)
+- **Cold ~10K Prefill:** **2,385 tok/s** (9,938 tokens in 4.17 s)
+- **Warm ~10K Prefix Cache Hit:** **221 ms TTFT** (9,936 cached tokens)
+- **Structured Output & Implicit Tool Grammar:** Compiles in ~0.4–1.0 s via `crucible_grammar_helper.exe`, hits in-memory LRU cache (`struct_cache_hit: 1`) on subsequent turns with zero overhead
+- **Vision OCR (PNG):** Works end-to-end (~2.5 s TTFT on 1222×489 PNG)
+
+---
+
+# Historical Notes — Original Windows Port (v0.42.13, Rokumaehn)
+
+What was originally implemented for running **Crucible on Windows** by Rokumaehn: the engine
 (`crucible.exe`) builds and runs on Windows; the grammar helper is ported; the Python
-server is being replaced by a native .NET server (see
+server was being replaced by a native .NET server (see
 [`NET_SERVER_PLAN.md`](NET_SERVER_PLAN.md)).
 
 ## Summary
