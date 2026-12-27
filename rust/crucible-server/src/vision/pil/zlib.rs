@@ -66,14 +66,19 @@ impl Inflater {
         let before_in = self.inner.total_in();
         let before_out = self.inner.total_out();
         let flush = if sync_flush { flate2::FlushDecompress::Sync } else { flate2::FlushDecompress::None };
-        let code = match self.inner.decompress(input, out, flush) {
+        let status = self.inner.decompress(input, out, flush);
+        let used = (self.inner.total_in() - before_in) as usize;
+        let made = (self.inner.total_out() - before_out) as usize;
+        // C zlib inflate() returns Z_OK whenever progress was made or more input/output is needed
+        // in streaming Z_NO_FLUSH mode, whereas flate2/miniz_oxide returns Status::BufError.
+        let code = match status {
             Ok(flate2::Status::Ok) => Z_OK,
-            Ok(flate2::Status::BufError) => Z_BUF_ERROR,
+            Ok(flate2::Status::BufError) => {
+                if !sync_flush || used > 0 || made > 0 { Z_OK } else { Z_BUF_ERROR }
+            }
             Ok(flate2::Status::StreamEnd) => Z_STREAM_END,
             Err(_) => Z_DATA_ERROR,
         };
-        let used = (self.inner.total_in() - before_in) as usize;
-        let made = (self.inner.total_out() - before_out) as usize;
         (code, used, made)
     }
 }

@@ -255,8 +255,14 @@ inline void ValidateImages(const std::vector<ImageInput>& images, std::span<cons
   for (const auto& img : images) {
     if (!img.ValidGeometry())
       throw std::runtime_error("NemoChonk: image height and width must be multiples of 28 in [28,1540]");
-    if (img.path.empty() || img.path.size() > kVisionMaxImagePath || img.path.front() != '/' ||
-        img.path.find('\0') != std::string::npos)
+    const bool abs_path = !img.path.empty() && (img.path.front() == '/'
+#if defined(_WIN32)
+        || (img.path.size() >= 3 && ((img.path[0] >= 'A' && img.path[0] <= 'Z') || (img.path[0] >= 'a' && img.path[0] <= 'z')) &&
+            img.path[1] == ':' && (img.path[2] == '\\' || img.path[2] == '/'))
+        || (img.path.size() >= 2 && img.path[0] == '\\' && img.path[1] == '\\')
+#endif
+    );
+    if (!abs_path || img.path.size() > kVisionMaxImagePath || img.path.find('\0') != std::string::npos)
       throw std::runtime_error("NemoChonk: image path must be a valid absolute path");
     if (!IsValidHex64(img.digest))
       throw std::runtime_error("NemoChonk: image digest must be 64 hex characters");
