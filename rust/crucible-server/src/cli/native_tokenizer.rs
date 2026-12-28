@@ -2,16 +2,19 @@
 //! (`SegmentTokenizer` + `Qwen4ChatEncoder` for Qwen4, `ChatTemplate` + `ContentEncoder` + HF `Tokenizer` for
 //! Flash-Next), checking `has_surrogate` before tokenization and expanding image pads with `crate::vision::expand_pads`.
 mod breakpoints;
+mod head;
+mod system_prompt;
 pub(super) mod pieces;
 mod replies;
 use breakpoints::{first_later_result, splice_breakpoint_in_place, splice_sentinel_at_start, BREAKPOINT_SENTINEL};
+use super::mtp_fetch::{read_bounded_utf8, MAX_TOKENIZER_JSON_BYTES};
 use super::native::NativeObj;
 use super::startup::{Call, Raised, A, R};
 use crate::error::{ApiError, Fail, Res};
-use crate::request::{CacheBreakpoint, Request};
-use crate::sched::prefix_marks::{HeadTokenizer, PrefixMarks};
+use crate::request::{CacheBreakpoint, Request, MAX_CACHE_BREAKPOINTS};
+use crate::sched::prefix_marks::PrefixMarks;
 use crate::traits::{RenderedPrompt, StreamState, Tokenizer};
-use crate::vision::{expand_pads, VisionFamily, DEEPSEEKV41_VISION, GLM5NEXT_VISION, HY4_VISION, NEMOCHONK_VISION, QWEN_VISION};
+use crate::vision::{expand_pads, VisionFamily, DEEPSEEKV41_VISION, NEMOCHONK_VISION, QWEN_VISION};
 use crucible_chat::content::{ContentEncoder, Restore};
 use crucible_chat::reply_marks::ReplyMemory;
 use crucible_chat::{inkling2, muse_glimmer, nemochonk};
@@ -29,7 +32,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 const SHARED_SENTINEL: &str = "\u{2063}crucible-shared-prefix\u{2063}";
 const BREAKPOINT_TOOL_NAME: &str = "__crucible_bp_sentinel__";
 const PREFILL_CHECKPOINT_GRID: usize = 64;
-const MAX_CACHE_BREAKPOINTS: usize = 16;
 const FLASH_STOP_IDS: [i64; 2] = [248046, 248044];
 const QWEN4_STOP_IDS: [i64; 2] = [248046, 248044];
 const HY4_STOP_IDS: [i64; 1] = [120025];
@@ -148,6 +150,7 @@ pub struct NativeTokenizer {
     end_of_turn_cache: Mutex<HashMap<i64, Vec<i64>>>,
     prefix_marks_state: PrefixMarks,
     pieces: Option<PieceCache>,
+    system_prompt: Option<String>,
 }
 
 fn segments_have_surrogate(segs: &[Segment]) -> bool {
@@ -232,6 +235,7 @@ impl NativeTokenizer {
                 end_of_turn_cache: Mutex::new(HashMap::new()),
                 prefix_marks_state: PrefixMarks::new(),
                 pieces: None,
+                system_prompt: None,
             });
         }
         if family == "qwen4" {
@@ -254,6 +258,7 @@ impl NativeTokenizer {
                 end_of_turn_cache: Mutex::new(HashMap::new()),
                 prefix_marks_state: PrefixMarks::new(),
                 pieces: None,
+                system_prompt: None,
             });
         }
         if family == "deepseekv41" {
@@ -316,10 +321,11 @@ impl NativeTokenizer {
                 end_of_turn_cache: Mutex::new(HashMap::new()),
                 prefix_marks_state: PrefixMarks::new(),
                 pieces: None,
+                system_prompt: None,
             });
         }
         let path = checkpoint.join("tokenizer.json");
-        let tokenizer_json = std::fs::read_to_string(&path)
+        let tokenizer_json = read_bounded_utf8(&path, MAX_TOKENIZER_JSON_BYTES)
             .map_err(|e| Raised::native("FileNotFoundError", format!("{}: {e}", path.display())))?;
         let tokenizer: HfTokenizer =
             tokenizer_json.parse().map_err(|e| Raised::native("ValueError", format!("tokenizer.json: {e}")))?;
@@ -417,17 +423,12 @@ impl NativeTokenizer {
             } else {
                 QWEN4_IM_START
             },
-            vision: if hy4 {
-                HY4_VISION
-            } else if glm5next {
-                GLM5NEXT_VISION
-            } else {
-                QWEN_VISION
-            },
+            vision: super::family::VisionTemplate::from_name(family).vision_family(),
             think_close: OnceLock::new(),
             end_of_turn_cache: Mutex::new(HashMap::new()),
             prefix_marks_state: PrefixMarks::new(),
             pieces: None,
+            system_prompt: None,
         })
     }
 
@@ -474,13 +475,23 @@ impl NativeTokenizer {
         add_generation_prompt: bool,
         messages: Option<&[Value]>,
     ) -> Res<Vec<Segment>> {
+        self.qwen4_segments_with(request, add_generation_prompt, messages, self.system_prompt.as_deref())
+    }
+
+    fn qwen4_segments_with(
+        &self,
+        request: &Request,
+        add_generation_prompt: bool,
+        messages: Option<&[Value]>,
+        system_prompt: Option<&str>,
+    ) -> Res<Vec<Segment>> {
         let Kind::Qwen4 { encoder, .. } = &self.kind else {
             return Err(Fail::unexpected("RuntimeError", "not a qwen4 tokenizer"));
         };
-        let msgs = messages.unwrap_or(&request.messages);
+        let msgs = system_prompt::with_system_prompt(messages.unwrap_or(&request.messages), system_prompt);
         let tools = Value::List(Self::tools_of(request).to_vec());
         let (prepared, available) =
-            prepare_chat_inputs(msgs, &tools, &request.tool_choice).map_err(|e| map_chat_err(e, request))?;
+            prepare_chat_inputs(&msgs, &tools, &request.tool_choice).map_err(|e| map_chat_err(e, request))?;
         let effort_word = request.effort_word.as_deref().map(Value::str).unwrap_or(Value::Null);
         let effort = template_effort(
             &Value::Bool(request.enable_thinking),
@@ -502,10 +513,20 @@ impl NativeTokenizer {
         add_generation_prompt: bool,
         messages: Option<&[Value]>,
     ) -> Res<Vec<crucible_chat::deepseekv41::Segment>> {
-        let msgs = messages.unwrap_or(&request.messages);
+        self.deepseekv41_segments_with(request, add_generation_prompt, messages, self.system_prompt.as_deref())
+    }
+
+    fn deepseekv41_segments_with(
+        &self,
+        request: &Request,
+        add_generation_prompt: bool,
+        messages: Option<&[Value]>,
+        system_prompt: Option<&str>,
+    ) -> Res<Vec<crucible_chat::deepseekv41::Segment>> {
+        let msgs = system_prompt::with_system_prompt(messages.unwrap_or(&request.messages), system_prompt);
         let tools = Value::List(Self::tools_of(request).to_vec());
         let (prepared, available) =
-            prepare_chat_inputs(msgs, &tools, &request.tool_choice).map_err(|e| map_chat_err(e, request))?;
+            prepare_chat_inputs(&msgs, &tools, &request.tool_choice).map_err(|e| map_chat_err(e, request))?;
         let avail_tools = match available {
             Value::List(list) => list,
             _ => Vec::new(),
@@ -570,23 +591,40 @@ impl NativeTokenizer {
         add_generation_prompt: bool,
         messages: Option<&[Value]>,
     ) -> Res<(String, Restore)> {
+        self.render_prompt_parts_with(request, add_generation_prompt, messages, self.system_prompt.as_deref())
+    }
+
+    fn render_prompt_parts_with(
+        &self,
+        request: &Request,
+        add_generation_prompt: bool,
+        messages: Option<&[Value]>,
+        system_prompt: Option<&str>,
+    ) -> Res<(String, Restore)> {
         if let Kind::NemoChonk { replies, .. } = &self.kind {
-            let segments = Self::nemochonk_segments(replies, request, add_generation_prompt, messages)?;
+            let segments = self.nemochonk_prompt_segments_with(
+                replies,
+                request,
+                add_generation_prompt,
+                messages,
+                system_prompt,
+            )?;
             return Ok((nemochonk::render(&segments), BTreeMap::new()));
         }
         if self.qwen4 {
-            let segs = self.qwen4_segments(request, add_generation_prompt, messages)?;
+            let segs = self.qwen4_segments_with(request, add_generation_prompt, messages, system_prompt)?;
             let text: String = segs.iter().map(|s| s.text.as_str()).collect();
             return Ok((text, BTreeMap::new()));
         }
         if self.deepseekv41 {
-            let segs = self.deepseekv41_segments(request, add_generation_prompt, messages)?;
+            let segs = self.deepseekv41_segments_with(request, add_generation_prompt, messages, system_prompt)?;
             let text: String = segs.iter().map(|s| s.text.as_str()).collect();
             return Ok((text, BTreeMap::new()));
         }
         let Kind::Hf { template, content, .. } = &self.kind else { unreachable!() };
         // Before escape: the memory has the text that the client got.
-        let msgs = self.split_replies(messages.unwrap_or(&request.messages), request);
+        let msgs = system_prompt::with_system_prompt(messages.unwrap_or(&request.messages), system_prompt);
+        let msgs = self.split_replies(&msgs, request);
         let tools = Self::tools_of(request);
         let (msgs_owned, tools_owned, restore) = match content {
             Some(c) => c.escape(&msgs, tools).map_err(|e| map_chat_err(e, request))?,
@@ -641,7 +679,7 @@ impl NativeTokenizer {
         messages: Option<&[Value]>,
     ) -> Res<Vec<i64>> {
         if let Kind::NemoChonk { tokenizer, replies } = &self.kind {
-            let segments = Self::nemochonk_segments(replies, request, add_generation_prompt, messages)?;
+            let segments = self.nemochonk_prompt_segments(replies, request, add_generation_prompt, messages)?;
             return PieceCache::encode_nemochonk(self.chat_cache(request), tokenizer, &segments, has_surrogate)
                 .map_err(|e| map_chat_err(e, request));
         }
@@ -730,7 +768,7 @@ impl NativeTokenizer {
         };
         let raw = match &self.kind {
             Kind::NemoChonk { tokenizer, replies } => {
-                let segs = Self::nemochonk_segments(replies, req, false, Some(probe_msgs)).ok()?;
+                let segs = self.nemochonk_prompt_segments(replies, req, false, Some(probe_msgs)).ok()?;
                 let mut found: Option<(usize, usize)> = None;
                 for (i, s) in segs.iter().enumerate() {
                     if let nemochonk::Segment::Text(t) = s {
@@ -830,11 +868,11 @@ impl NativeTokenizer {
             (common >= prefix.len().saturating_sub(1)).then_some(common)
         };
         let in_place = splice_breakpoint_in_place(messages, bp, false)
-            .and_then(&verify)
-            .or_else(|| splice_breakpoint_in_place(messages, bp, true).and_then(&verify));
+            .and_then(verify)
+            .or_else(|| splice_breakpoint_in_place(messages, bp, true).and_then(verify));
         let later = first_later_result(messages, msg_idx)
             .and_then(|at| splice_sentinel_at_start(messages, at))
-            .and_then(&verify);
+            .and_then(verify);
         [in_place, later].into_iter().flatten().min()
     }
 
@@ -928,11 +966,7 @@ impl NativeTokenizer {
 }
 
 fn count_image_placeholders(ids: &[i64], vision: &VisionFamily) -> usize {
-    if vision.pad == NEMOCHONK_VISION.pad {
-        let img_id = i64::from(crucible_chat::nemochonk::IMAGE);
-        return ids.iter().filter(|&&id| id == img_id).count();
-    }
-    if vision.start == vision.pad && vision.end == vision.pad {
+    if vision.bare_placeholder() {
         return ids.iter().filter(|&&id| id == vision.pad).count();
     }
     (1..ids.len().saturating_sub(1))
@@ -1036,42 +1070,6 @@ fn value_to_restore(v: &Value) -> Restore {
         }
     }
     out
-}
-
-impl HeadTokenizer for NativeTokenizer {
-    fn render_template(&self, messages: &[Value], request: &Request) -> Result<String, String> {
-        match &self.kind {
-            Kind::Qwen4 { .. } | Kind::DeepseekV41 { .. } | Kind::NemoChonk { .. } => {
-                let mut r = request.clone();
-                r.tools = vec![];
-                r.render_tools = None;
-                r.tool_choice = Value::str("auto");
-                self.render_prompt_parts(&r, false, Some(messages)).map(|(t, _)| t).map_err(|e| format!("{e:?}"))
-            }
-            Kind::Hf { template, .. } => {
-                let opts = RenderOptions {
-                    enable_thinking: request.enable_thinking,
-                    reasoning_effort: request.reasoning_effort.clone(),
-                    tools: vec![],
-                    tool_choice: Value::str("auto"),
-                    add_generation_prompt: false,
-                    preserve_thinking: request.preserve_thinking,
-                    effort_word: request.effort_word.clone(),
-                };
-                template.render(&self.split_replies(messages, request), &opts).map_err(|e| e.to_string())
-            }
-        }
-    }
-
-    fn render_prompt(&self, request: &Request, messages: &[Value]) -> Result<(String, Value), String> {
-        self.render_prompt_parts(request, false, Some(messages))
-            .map(|(t, r)| (t, restore_to_value(&r)))
-            .map_err(|e| format!("{e:?}"))
-    }
-
-    fn encode_prompt(&self, text: &str, restore: &Value) -> Result<Vec<i64>, String> {
-        self.encode_prompt_text(text, &value_to_restore(restore))
-    }
 }
 
 /// The v15 history has the end marker directly after the reasoning and the answer directly after the marker.
@@ -1518,7 +1516,7 @@ impl Tokenizer for NativeTokenizer {
         }
         let image_spans = find_image_spans(ids, &request.images, &self.vision);
         let mut out: Vec<i64> = Vec::new();
-        for bp in &request.cache_breakpoints {
+        for bp in request.cache_breakpoints.iter().take(MAX_CACHE_BREAKPOINTS) {
             if let Some(tok_pos) = self.resolve_cache_breakpoint(request, ids, bp, &image_spans) {
                 out.push(tok_pos);
             }
@@ -1634,6 +1632,7 @@ fn tokenizer_of(call: &Call<NativeObj>) -> R<NativeTokenizer> {
         _ => "text",
     };
     let mut tok = NativeTokenizer::load(Path::new(checkpoint), mode)?;
+    tok.system_prompt = system_prompt::from_call(call);
     if pieces::reuse_in(call) {
         tok.enable_piece_cache();
     }
@@ -1662,10 +1661,10 @@ fn nemochonk_cache_prefix_tokens(ids: &[i64]) -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    mod vision;
+    pub(crate) mod vision;
     mod properties;
     mod forced_close;
 
@@ -2495,6 +2494,88 @@ mod tests {
     }
 
     #[test]
+    fn system_prompt_injection_covers_system_message_shapes() {
+        use crate::dict;
+        use std::borrow::Cow;
+        let msg = |role: &str, content: Value| Value::Dict(dict! {"role" => role, "content" => content});
+        let with_system_prompt = super::system_prompt::with_system_prompt;
+        let user = || msg("user", Value::str("Hi"));
+        let out = with_system_prompt(&[user()], Some("RULE")).into_owned();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].get("role").and_then(Value::as_str), Some("system"));
+        assert_eq!(out[0].get("content").and_then(Value::as_str), Some("RULE"));
+
+        let out = with_system_prompt(&[msg("system", Value::str("Be brief.")), user()], Some("RULE")).into_owned();
+        assert_eq!(out[0].get("content").and_then(Value::as_str), Some("RULE\n\nBe brief."));
+
+        let out = with_system_prompt(&[msg("system", Value::str("   \n")), user()], Some("RULE")).into_owned();
+        assert_eq!(out[0].get("content").and_then(Value::as_str), Some("RULE"));
+
+        let out = with_system_prompt(&[msg("system", Value::Null), user()], Some("RULE")).into_owned();
+        assert_eq!(out[0].get("content").and_then(Value::as_str), Some("RULE"));
+
+        let parts = Value::List(vec![Value::Dict(dict! {"type" => "text", "text" => "Be brief."})]);
+        let out = with_system_prompt(&[msg("system", parts), user()], Some("RULE")).into_owned();
+        let merged = out[0].get("content").and_then(Value::as_list).unwrap();
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].get("text").and_then(Value::as_str), Some("RULE\n\n"));
+        assert_eq!(merged[1].get("text").and_then(Value::as_str), Some("Be brief."));
+
+        let blank_parts = Value::List(vec![Value::Dict(dict! {"type" => "text", "text" => " \n"})]);
+        let out = with_system_prompt(&[msg("system", blank_parts), user()], Some("RULE")).into_owned();
+        assert_eq!(out[0].get("content").and_then(Value::as_str), Some("RULE"));
+
+        let base = vec![user()];
+        assert!(matches!(with_system_prompt(&base, None), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn system_prompt_file_is_rendered_for_hf_chats() {
+        let json = synthetic_hf_tokenizer_json(&flash_added());
+        let dir = make_temp_ckpt("sys-prompt-hf", r#"{"model_type":"qwen3_next"}"#, &json);
+        let mut tok = NativeTokenizer::load(&dir, "text").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut req = Request::new("chat", "crucible", 16, 0);
+        req.messages = vec![Value::Dict(crate::dict! {"role" => "user", "content" => "Hi"})];
+        let stock = tok.render_chat(&req).unwrap();
+        tok.system_prompt = Some("RULE".into());
+        let rendered = tok.render_chat(&req).unwrap();
+        assert_eq!(rendered, "system:RULE\nuser:Hi\n");
+        assert_ne!(stock, rendered);
+        assert_ne!(tok.encode(&req).unwrap().len(), 0);
+
+        req.messages.insert(0, Value::Dict(crate::dict! {"role" => "system", "content" => "Be brief."}));
+        assert_eq!(tok.render_chat(&req).unwrap(), "system:RULE\n\nBe brief.\nuser:Hi\n");
+        req.messages[0] = Value::Dict(crate::dict! {"role" => "system", "content" => " \n "});
+        assert_eq!(tok.render_chat(&req).unwrap(), "system:RULE\nuser:Hi\n");
+    }
+
+    #[test]
+    fn head_tokenizer_probes_ignore_system_prompt_file() {
+        use crate::sched::prefix_marks::HeadTokenizer;
+        let json = synthetic_hf_tokenizer_json(&flash_added());
+        let dir = make_temp_ckpt("sys-prompt-head", r#"{"model_type":"qwen3_next"}"#, &json);
+        let mut tok = NativeTokenizer::load(&dir, "text").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let req = Request::new("chat", "crucible", 16, 0);
+        let probe = vec![
+            Value::Dict(crate::dict! {"role" => "system", "content" => "SYSTEM_SENTINEL"}),
+            Value::Dict(crate::dict! {"role" => "user", "content" => "USER_SENTINEL"}),
+        ];
+        let template = <NativeTokenizer as HeadTokenizer>::render_template(&tok, &probe, &req).unwrap();
+        let (prompt, restore) = <NativeTokenizer as HeadTokenizer>::render_prompt(&tok, &req, &probe).unwrap();
+        tok.system_prompt = Some("RULE".into());
+        assert_eq!(<NativeTokenizer as HeadTokenizer>::render_template(&tok, &probe, &req).unwrap(), template);
+        let (patched, patched_restore) = <NativeTokenizer as HeadTokenizer>::render_prompt(&tok, &req, &probe).unwrap();
+        assert_eq!(patched, prompt);
+        assert_eq!(
+            crucible_chat::pyjson::dumps(&patched_restore),
+            crucible_chat::pyjson::dumps(&restore)
+        );
+        assert!(!template.contains("RULE") && !prompt.contains("RULE"));
+    }
+
+    #[test]
     fn anthropic02_trailing_whitespace_does_not_drop_breakpoint_on_trimming_templates() {
         let trim_tpl = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content | trim }}<|im_end|>\n{% endfor %}";
         for (tag, config, tpl) in [
@@ -2541,5 +2622,85 @@ mod tests {
                 assert_eq!(part_bps, bps, "{tag} suffix={suffix:?}: boundary MessagePart dropped");
             }
         }
+    }
+
+    #[test]
+    fn sec03_cache_breakpoint_tokens_caps_input_before_resolution() {
+        let dir = make_temp_ckpt(
+            "sec03-bp-cap",
+            r#"{"model_type":"qwen4_moe","hidden_size":2048}"#,
+            &synthetic_hf_tokenizer_json(&flash_added()),
+        );
+        let tok = NativeTokenizer::load(&dir, "text").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut req = Request::new("chat", "qwen4", 16, 0);
+        req.messages = vec![
+            Value::Dict(crate::dict! {"role" => "user", "content" => "long prompt segment ".repeat(20)}),
+            Value::Dict(crate::dict! {"role" => "assistant", "content" => "reply body ".repeat(15)}),
+            Value::Dict(crate::dict! {"role" => "user", "content" => "follow up question"}),
+        ];
+        let ids = tok.encode(&req).unwrap();
+
+        // 15 unresolvable markers + 1 valid marker (index 15, within cap of 16) resolves the valid marker.
+        req.cache_breakpoints = (0..15).map(|i| CacheBreakpoint::Message(100 + i)).collect();
+        req.cache_breakpoints.push(CacheBreakpoint::Message(0));
+        let bps16 = tok.cache_breakpoint_tokens(&req, &ids).unwrap();
+        assert_eq!(bps16.len(), 1, "16th marker should resolve: {bps16:?}");
+
+        // 16 unresolvable markers + 1 valid marker (index 16, beyond cap of 16) must NOT resolve the 17th marker.
+        req.cache_breakpoints = (0..16).map(|i| CacheBreakpoint::Message(100 + i)).collect();
+        req.cache_breakpoints.push(CacheBreakpoint::Message(0));
+        let bps17 = tok.cache_breakpoint_tokens(&req, &ids).unwrap();
+        assert!(bps17.is_empty(), "17th marker must be ignored before resolution, got {bps17:?}");
+    }
+
+    #[test]
+    fn vtf09_tokenizer_json_rejects_fifo_and_oversized_file() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("crucible-vtf09-tok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen3_next"}"#).unwrap();
+
+        // 1. FIFO at tokenizer.json must fail immediately without blocking.
+        let fifo = dir.join("tokenizer.json");
+        let cpath = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: cpath is a valid NUL-terminated path for mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let dir_clone = dir.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = NativeTokenizer::load(&dir_clone, "text").map(|_| ());
+            let _ = tx.send(res);
+        });
+        let fifo_res = match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(res) => {
+                let _ = handle.join();
+                res
+            }
+            Err(_) => {
+                drop(std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo));
+                let _ = handle.join();
+                panic!("NativeTokenizer::load blocked on FIFO tokenizer.json");
+            }
+        };
+        assert!(fifo_res.is_err(), "FIFO tokenizer.json must fail");
+        std::fs::remove_file(&fifo).unwrap();
+
+        // 2. Sparse > 64 MiB tokenizer.json must be rejected by size cap before reading/parsing.
+        let big = std::fs::File::create(&fifo).unwrap();
+        big.set_len((64 << 20) + 1).unwrap();
+        drop(big);
+        let err = match NativeTokenizer::load(&dir, "text") {
+            Ok(_) => panic!("oversized tokenizer.json must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind, "FileNotFoundError", "expected bounded read I/O error before parse, got {err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

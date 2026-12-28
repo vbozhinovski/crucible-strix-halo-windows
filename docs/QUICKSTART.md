@@ -24,7 +24,7 @@ Per-model setup and client guides:
 - **[Inkling-2-Mini](models/inkling2.md):** `inkling2` (~16 GB), `inkling2-5.10` (64 to 128 GB RAM).
 - **[GLM 5.3 Flash](models/glm5.md):** `glm5` (~109 GB), `glm5-91g` (~98 GB, 128 GB RAM).
 - **[DeepSeek V4.1 Flash](models/deepseek.md):** `deepseek` (~328 GB), `deepseek-1017` (~333 GB, 128 GB RAM + 189 GiB NVMe).
-- **[Hy4.1-flash](HY4_FLASH_DESIGN.md):** `hy4flash` (~116 GB), `hy4flash-xylo` (~115 GB, 128 GB RAM + 31 GiB NVMe).
+- **[Hy4.1-flash](models/hy4flash.md):** `hy4flash` (~116 GB), `hy4flash-xylo` (~115 GB, 128 GB RAM + 31 GiB NVMe).
 - **[Qwen 3.8 Flash Next](models/flash-next.md):** `flash-next`, `flash-next-96g`, `flash-next-4.18` (`turboderp/Qwen3.8-Flash-Next-exl3` revisions `4.05bpw_h6_ng6`, `3.05bpw_h5_ng5`, and `4.18bpw_h6_ng8`, also accepted via `--pack 4.05`, `3.05`, and `4.18`).
 
 ## Path A: install and serve in one command
@@ -59,7 +59,9 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 ```
 
 Use `--dir FOLDER` for a custom empty install folder, or `--dry-run` to preview checks without changes.
-Pass `--source-build` to build `build/crucible` and the selected family's plugin (`build/lib/libcrucible_<family>.so`) from source; see [Build and test](BUILD.md).
+Pass `--source-build` with `--model ALIAS` or `--setup` to build `build/crucible` and `build/lib/libcrucible_<family>.so` from source.
+Without `--model` or `--setup`, `--source-build` still downloads and SHA-256 verifies `SHA256SUMS` and the release archive.
+It then clones the source tree and skips binary installation and compilation; see [Build and test](BUILD.md).
 
 ## Path B: interactive setup and saved settings
 
@@ -113,7 +115,7 @@ Common setup options:
 - `--nemo-trunk full-k54|stock`: choose the trunk for `nemochonk`. `full-k54` (`1.88 GB`, higher precision) is the default; pass `--nemo-trunk stock` to opt out ([details](models/nemochonk.md#4-trunk-native-prefill-and-optional-sidecars)).
 - `--state-dir DIR`, `--no-state-dir`: disk KV cache (defaults to `~/.cache/crucible/states` on a local SSD for paged-KV models: `nemochonk`, `qwen4`, `flash-next`, `glm5`, `deepseek`, `hy4flash`).
 - `--port N`, `--models-dir DIR`, `--download-anyway`, `--dry-run` (all eight families download to the Hugging Face cache; existing legacy `models/` Flash-Next packs stay usable).
-- Python environment: `./crucible` uses only the system Python standard library; setup creates `.venv` only for `--ngram16` or Qwen `--abliterated`.
+- Python environment: `./crucible` requires Python 3.12+ and uses only the standard library (`build/crucible` runs without Python). Setup creates `.venv` only for `--ngram16` or for `--abliterated` on Qwen4 and Flash-Next (any supported `--abliterated` model except `nemochonk`).
 
 ### LAN access and API keys
 
@@ -129,11 +131,13 @@ Crucible serves plain HTTP with no TLS. Place it behind a TLS reverse proxy on u
 
 ## Host prerequisites
 
+Crucible requires Linux x86_64 (`GLIBC >= 2.36`) and Python 3.12+ for `./crucible` (`build/crucible` runs without Python).
 Run `./crucible doctor` to check the host. Only fix the items that it flags.
 
 ### ROCm 10.2 or private runtime
 
-Prebuilt releases need ROCm 10.2+ on the host, or Crucible's isolated private runtime (`134 MB` from `stable.repo.amd.com`, SHA-256 verified, no root, changes no system package):
+Prebuilt releases need ROCm 10.2+ on the host, or Crucible's isolated private runtime from `stable.repo.amd.com`.
+The private runtime downloads `134 MiB` (`140.6 MB`), unpacks to `434 MB` (`478 MiB` free required), checks SHA-256, needs no root, and changes no system package:
 
 ```sh
 ./crucible setup --yes --model none --private-runtime yes
@@ -151,6 +155,13 @@ Your user needs access to `/dev/kfd` and `/dev/dri/renderD*`. If `groups` omits 
 sudo usermod -aG render,video "$USER"
 ```
 
+On immutable OSTree hosts (Fedora Atomic, Bazzite, Silverblue), ensure both groups exist in `/etc/group` before you run `usermod`:
+
+```sh
+grep -E '^(render|video):' /usr/lib/group | sudo tee -a /etc/group
+sudo usermod -aG render,video "$USER"
+```
+
 Log out and log in again, then confirm both groups appear.
 
 **Check:** `groups` includes `render` and `video`.
@@ -165,7 +176,8 @@ amdgpu.gttsize=126976 ttm.pages_limit=32505856
 ```
 
 - **Automatic with backup:** When `./crucible setup` finds a low GTT limit, it locates your boot file (systemd-boot, GRUB, or UKI) and prints the diff. It backs up the file, applies the edit with `sudo` only after you type `yes`, and never restarts.
-- **Manual:** Add the parameters to `/boot/loader/entries/*.conf` (systemd-boot), `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub` then `sudo grub-mkconfig -o /boot/grub/grub.cfg`, or `/etc/kernel/cmdline` then rebuild your UKI (`sudo mkinitcpio -P`). Keep existing parameters and restart.
+- **Immutable OSTree (Fedora Atomic, Bazzite):** `./crucible setup` prints the `sudo rpm-ostree kargs --append-if-missing=...` command for your RAM class. Run that command yourself, then restart. Setup does not edit boot files directly on immutable systems and never restarts.
+- **Manual:** Add the parameters to `/boot/loader/entries/*.conf` (systemd-boot). For GRUB, add them to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, then run `sudo grub-mkconfig -o /boot/grub/grub.cfg`. For a UKI, add them to `/etc/kernel/cmdline`, then run `sudo mkinitcpio -P`. Keep existing parameters and restart.
 
 **Check (after restart):** `cat /sys/class/drm/card*/device/mem_info_gtt_total` reports about `133000000000` on a 128 GB host. Run `./crucible doctor` and confirm `PASS gtt`.
 
@@ -201,8 +213,10 @@ Use `./crucible service install` to install the unit from an existing setup conf
 ```sh
 ./crucible service status       # state, health, linger, and failure reason
 ./crucible service logs -f      # follow journal output
+./crucible service start        # start the installed service
 ./crucible service restart      # restart after config changes
 ./crucible service stop
+./crucible service disable      # stop and keep off at boot (keeps the unit file)
 ./crucible service uninstall    # stop and remove the unit file
 ```
 

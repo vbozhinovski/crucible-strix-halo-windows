@@ -56,6 +56,9 @@ pub(crate) fn validate_with_recipe(
     } else {
         r.prompt = completion_prompt(body, o.vocab)?;
     }
+    if o.defaults.refuses_logprobs && asks_scores(body) {
+        return Err(ApiError::param("This model does not support logprobs.", "logprobs"));
+    }
     r.top_logprobs = scoring_count(body, kind, r.max_tokens, r.temperature, r.stream)?;
     r.constraint = input.constraint(&r)?;
     if !r.is_chat() {
@@ -436,16 +439,9 @@ impl Input<'_> {
     }
 
     fn thinking_limit(&self) -> Result<Option<i64>, ApiError> {
-        let budget = thinking_budget(self.controls)?;
-        if self.nemochonk && budget.is_some() {
-            let is_set = |source: &Dict, key: &str| source.get(key).is_some_and(|v| !v.is_null());
-            let field = std::iter::once(self.controls)
-                .chain(self.template_kwargs())
-                .find_map(|source| BUDGET_FIELDS.into_iter().find(|key| is_set(source, key)))
-                .unwrap_or("max_thinking_tokens");
-            return Err(ApiError::param("NemoChonk uses reasoning_effort instead of a thinking token limit.", field));
-        }
-        Ok(budget)
+        // NemoChonk closes its thought at the same cap as the tag families (budget sentence, then `[/THINK]`).
+        // A budget closes it earlier than the answer room; `reasoning_effort` still selects the effort word.
+        thinking_budget(self.controls)
     }
 
     /// The tools, the messages and the images of a chat body.

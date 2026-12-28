@@ -121,12 +121,16 @@ class BatchedServeLoop {
   int Context() const { return context_; }
 
   ~BatchedServeLoop() {
-    // The order of the old function's locals at its return: the hooks of the session point into spec_ and cache_.
+    // Destroy members in strict reverse dependency order: commands_ refers to session_, session_ holds hooks
+    // into paged_pd_, cache_, and spec_, paged_pd_/cache_ hold MTP pointers to spec_, all refer to engine_,
+    // and engine_ holds a pointer to scores_.
     commands_.reset();
-    spec_.reset();
-    cache_.reset();
     session_.reset();
+    paged_pd_.reset();
+    cache_.reset();
+    spec_.reset();
     engine_.reset();
+    scores_.reset();
   }
   BatchedServeLoop(const BatchedServeLoop&) = delete;
   BatchedServeLoop& operator=(const BatchedServeLoop&) = delete;
@@ -257,7 +261,10 @@ class BatchedServeLoop {
     const uint64_t page_bytes =
         crucible::QsaPagedPagePayloadBytes(kQsaTrunkLayers, engine.QsaKvLayout(), engine.QsaPoolBf16());
     const uint64_t seg_bytes = uint64_t(crucible::kQsaPagesPerSegment) * page_bytes;
-    const uint64_t host_avail = crucible::AvailableHostMemoryForStart().value_or(0);
+    // ConfigurePagedKvPool allocates the paged cut buffer after this measure, so it is not free for segments. The live
+    // checks of the pool measure again later and see it.
+    const uint64_t host_free = crucible::AvailableHostMemoryForStart().value_or(0), cut_bytes = engine.PagedCutBytes();
+    const uint64_t host_avail = host_free > cut_bytes ? host_free - cut_bytes : 0;
     const uint64_t pd_reserve_bytes =
         !settings.pd.role.empty()
             ? uint64_t(crucible::pd::Reserve::For(engine.ActiveSequence(), layout.cache_budget,
@@ -410,10 +417,10 @@ class BatchedServeLoop {
   crucible::BatchServeOutput& out_;
   std::unique_ptr<crucible::DeepConfReadout> scores_;
   std::unique_ptr<Engine> engine_;
-  std::unique_ptr<crucible::BatchSession<Engine>> session_;
+  std::unique_ptr<BatchSpecDecoder> spec_;
   std::unique_ptr<BatchPrefixCache> cache_;
   std::unique_ptr<PagedPdBridge> paged_pd_;
-  std::unique_ptr<BatchSpecDecoder> spec_;
+  std::unique_ptr<crucible::BatchSession<Engine>> session_;
   std::unique_ptr<crucible::BatchCommandLoop<Engine>> commands_;
   int context_ = 0;
   size_t line_limit_ = 0;

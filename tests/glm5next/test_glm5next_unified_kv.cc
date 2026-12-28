@@ -12,6 +12,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -380,7 +381,7 @@ static void TestPrefixSharingTenantIsolationAndSsdSpill() {
   opts.state_disk_gib = 1;
   opts.state_disk_max_temp_c = 73;
   opts.state_disk_write_gib_per_day = 10;
-  opts.spill_identity = "glm5next-spill-v1|exact=0|mtp=1";
+  opts.spill_identity = "glm5next-spill-v2|exact=0|mtp=1";
 
   Glm5NextPagedKvManager mgr(tiny, storage, opts);
   mgr.SetNvmeTempOverrideForTest(45.0);
@@ -1408,7 +1409,7 @@ static void CheckIdleContraction(double seconds, bool cache) {
   CHECK(pool.SegmentSnapshots().back().pages_cold == (cache ? 1u : 0u));
   mgr.AdvanceTimeForTest(std::chrono::seconds(3600));
   mgr.TickMaintenance();
-  CHECK(pool.AllocatedSegments() == (cache || seconds == 0.0 ? 3u : 2u));
+  CHECK(pool.AllocatedSegments() == (seconds == 0.0 ? 3u : 2u));  // A usable cold page of the tail moves.
   CHECK(pool.Stats().cold_evictions == 0);
   if (cache) {
     prefix.push_back(42);
@@ -1421,13 +1422,39 @@ static void CheckIdleContraction(double seconds, bool cache) {
   mgr.TickMaintenance();
   CHECK(pool.AllocatedSegments() == 2);
   CHECK(pool.Counts().active_unique_pages == 1);
-  CHECK(pool.Stats().cold_evictions == (cache ? 1u : 0u));
+  CHECK(pool.Stats().cold_evictions == 0);  // Each page has room in the other segments.
   const auto json = mgr.StatusJson("test", {}, 1);
   CHECK(json.find(R"("idle_shrink_evicted_pages":0)") != std::string::npos);
-  CHECK(json.find(cache ? R"("pressure_shrink_evicted_pages":1)" : R"("pressure_shrink_evicted_pages":0)") !=
-        std::string::npos);
+  CHECK(json.find(R"("pressure_shrink_evicted_pages":0)") != std::string::npos);
   mgr.ReleaseSequence(0, 4, false);
   pool.CheckInvariants();
+}
+
+// A checkpoint saved before its page entered the prefix tree does not know that page. The page still belongs to it.
+static void CheckCheckpointWithoutPageKey() {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, 2, 1, 3, 2);
+  Glm5NextPagedKvOptions opts;
+  opts.pages_per_segment = 2;
+  opts.initial_segments = opts.min_segments = 1;
+  opts.max_segments = 3;
+  opts.max_slots = 2;
+  opts.mtp_enabled = false;
+  opts.cache_budget_bytes = 8ULL << 20;
+  Glm5NextPagedKvManager mgr(tiny, storage, opts);
+  mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  std::vector<int> prompt(133, 22);
+  CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, prompt, {}, 1, "auto", true).admitted);
+  mgr.MarkWrittenTokens(1, 133);
+  mgr.CaptureCheckpoint(0, 1, kLocalTenant, prompt, {}, false);
+  mgr.CanonicalizeCompletedBlocks(0, 1, 2);
+  mgr.ReleaseSequence(0, 1, true);
+  CHECK(mgr.Pool().Counts().cold_cached_pages == 2);
+  mgr.AdvanceTimeForTest(std::chrono::seconds(2));
+  mgr.TickMaintenance();
+  CHECK(mgr.Pool().ExpiredColdPages() == 0);
+  prompt.push_back(42);
+  CHECK(mgr.OpenSequence(0, 2, 2, kLocalTenant, prompt, {}, 1, "auto", true).matched_tokens == 133);
 }
 
 // #297: with an age limit, one tick releases every segment that only expired cold pages keep.
@@ -1445,18 +1472,18 @@ static void CheckColdMaxIdle(double limit) {
   opts.cold_max_idle_seconds = limit;
   Glm5NextPagedKvManager mgr(tiny, storage, opts);
   mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
-  std::vector<int> prefix(128, 22);
+  std::vector<int> prefix(192, 22);
   CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, std::vector<int>(192, 11), {}, 1, "auto", false).admitted);
   CHECK(mgr.OpenSequence(1, 2, 2, kLocalTenant, prefix, {}, 1, "auto", true).admitted);
-  mgr.MarkWrittenTokens(2, 128);
-  mgr.CanonicalizeCompletedBlocks(1, 2, 2);
+  mgr.MarkWrittenTokens(2, 192);
+  mgr.CanonicalizeCompletedBlocks(1, 2, 3);
   mgr.CaptureCheckpoint(1, 2, kLocalTenant, prefix, {}, false);
   mgr.ReleaseSequence(1, 2, true);
   mgr.ReleaseSequence(0, 1, false);
   const auto& pool = mgr.Pool();
   CHECK(pool.AllocatedSegments() == 3);
-  CHECK(pool.Counts().cold_cached_pages == 2u);
-  CHECK(pool.SegmentSnapshots().back().pages_cold == 1u);
+  CHECK(pool.Counts().cold_cached_pages == 3u);
+  CHECK(pool.SegmentSnapshots().back().pages_cold == 2u);
   mgr.TickMaintenance();
   mgr.AdvanceTimeForTest(std::chrono::seconds(590));
   mgr.TickMaintenance();
@@ -1464,17 +1491,17 @@ static void CheckColdMaxIdle(double limit) {
   // A hit restarts the age.
   prefix.push_back(42);
   const auto hit = mgr.OpenSequence(1, 3, 3, kLocalTenant, prefix, {}, 1, "auto", true);
-  CHECK(hit.admitted && hit.matched_tokens == 128);
+  CHECK(hit.admitted && hit.matched_tokens == 192);
   mgr.ReleaseSequence(1, 3, true);
   mgr.AdvanceTimeForTest(std::chrono::seconds(2));
   mgr.TickMaintenance();
   mgr.AdvanceTimeForTest(std::chrono::seconds(590));
   mgr.TickMaintenance();
   CHECK(pool.AllocatedSegments() == 3 && pool.Stats().cold_evictions == 0);
-  mgr.AdvanceTimeForTest(std::chrono::seconds(20));
+  mgr.AdvanceTimeForTest(std::chrono::seconds(46));
   mgr.TickMaintenance();
   CHECK(pool.AllocatedSegments() == (limit > 0.0 ? 1u : 3u));
-  CHECK(pool.Stats().idle_shrink_evicted_pages == (limit > 0.0 ? 2u : 0u));
+  CHECK(pool.Stats().idle_shrink_evicted_pages == (limit > 0.0 ? 3u : 0u));
   CHECK(pool.Stats().pressure_shrink_evicted_pages == 0);
   pool.CheckInvariants();
 }
@@ -2006,6 +2033,25 @@ static void TestPrefillCheckpointsAndOrphanReleasePrune() {
   CHECK(Glm5NextPagedKvManager::NextPrefillCapture(0, 500, 256, 256, bps, 128, {}, true, "auto") == 500u);
   CHECK(Glm5NextPagedKvManager::NextPrefillCapture(0, 500, 256, 256, bps, 128, {}, false, "bypass") == 500u);
 
+  // A yield can fall inside an image, but a checkpoint cannot. Cover the watchdog-sized prompt too.
+  const std::vector<ImageSpanDesc> wide{{4080, 4144, 64, 64, {}}};
+  for (const bool exact : {false, true}) {
+    constexpr size_t length = 65536;
+    constexpr size_t rows = 4096;
+    size_t pos = 0;
+    for (size_t end = rows; end <= length; end += rows) {
+      while (pos < end) {
+        const auto next = Glm5NextPagedKvManager::NextPrefillCapture(pos, length, 0, 0, {}, 768, wide, exact, "auto");
+        CHECK(next <= 4080 || next >= 4144);
+        const auto step = PlanGlm5NextPrefillStep(pos, length, rows, end, next);
+        CHECK(step.rows > 0 && pos + step.rows <= end);
+        pos += step.rows;
+        CHECK(step.should_yield_after == (pos == end && end < length));
+      }
+      CHECK(pos == end);
+    }
+  }
+
   // H1: cooperative yield every <= chunk rows even when prefill_checkpoint_interval < pass_rows.
   for (const int interval : {1024, 768, 64}) {
     constexpr size_t kPrompt = 5000;
@@ -2019,7 +2065,7 @@ static void TestPrefillCheckpointsAndOrphanReleasePrune() {
       while (pos < kPrompt) {
         const size_t next_cap =
             Glm5NextPagedKvManager::NextPrefillCapture(pos, kPrompt, 0, 0, {}, interval, {}, false, "auto");
-        const auto step = crucible::ffi::glm5next::PlanGlm5NextPrefillStep(pos, kPrompt, kChunk, yield_at, next_cap, false);
+        const auto step = PlanGlm5NextPrefillStep(pos, kPrompt, kChunk, yield_at, next_cap);
         CHECK(step.rows > 0 && pos + step.rows <= yield_at);
         pos += step.rows;
         if (pos == next_cap && pos < kPrompt) captured.push_back(pos);
@@ -2114,6 +2160,12 @@ static void TestPrefillCheckpointsAndOrphanReleasePrune() {
   SessionConfig sc_got;
   CapturingEngine* eng_ptr = nullptr;
   std::vector<std::string> lines;
+  // A positive interval is valid only in default mode. Exercise both CLI contracts
+  // regardless of the caller's mode and restore it for the remaining tests.
+  const char* mode = std::getenv("CRUCIBLE_EXACT");
+  const bool configured = mode != nullptr;
+  const std::string original = mode ? mode : "";
+  CHECK(setenv("CRUCIBLE_EXACT", "0", 1) == 0);
   ServeConfig scfg{ckpt_dir.string(), {"--streams", "1", "--ctx", "512", "--prefill-checkpoint-interval", "256"}};
   Glm5NextHostServe srv(scfg, [&](std::string_view l) { lines.emplace_back(l); }, [&](const LoadConfig&) {
     auto e = std::make_unique<CapturingEngine>();
@@ -2139,7 +2191,7 @@ static void TestPrefillCheckpointsAndOrphanReleasePrune() {
     } catch (const ServeEnded&) { threw = true; }
     CHECK(threw);
   }
-  setenv("CRUCIBLE_EXACT", "1", 1);
+  CHECK(setenv("CRUCIBLE_EXACT", "1", 1) == 0);
   {
     bool threw = false;
     try {
@@ -2148,7 +2200,7 @@ static void TestPrefillCheckpointsAndOrphanReleasePrune() {
     } catch (const ServeEnded&) { threw = true; }
     CHECK(threw);
   }
-  unsetenv("CRUCIBLE_EXACT");
+  CHECK(setenv("CRUCIBLE_EXACT", "0", 1) == 0);
   // M2: non-paged Glm5NextHostServe must reject positive --prefill-checkpoint-interval.
   {
     struct NonPagedSession final : Glm5NextSessionBase {
@@ -2184,6 +2236,7 @@ static void TestPrefillCheckpointsAndOrphanReleasePrune() {
     }
     CHECK(rejected);
   }
+  CHECK((configured ? setenv("CRUCIBLE_EXACT", original.c_str(), 1) : unsetenv("CRUCIBLE_EXACT")) == 0);
   fs::remove_all(ckpt_dir);
 }
 
@@ -2212,6 +2265,7 @@ int main() {
   CheckIdleContraction(45.0, false);
   CheckIdleContraction(0.0, false);
   CheckIdleContraction(0.0, true);
+  CheckCheckpointWithoutPageKey();
   CheckColdMaxIdle(600.0);
   CheckColdMaxIdle(0.0);
   TestIdleTimerResetsAboveShrinkCap();

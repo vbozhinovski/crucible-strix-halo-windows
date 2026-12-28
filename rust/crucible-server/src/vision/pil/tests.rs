@@ -21,19 +21,156 @@ fn inflater_and_bounded_decompress() {
     assert_eq!((used, &out[..made]), (HELLO.len(), b"hello hello hello hello".as_slice()));
     assert!(matches!(decompress_bounded(HELLO, 100), Bounded::Data(d) if d == b"hello hello hello hello"));
     assert!(matches!(decompress_bounded(HELLO, 5), Bounded::TooLarge));
-    assert!(matches!(decompress_bounded(b"\x00\x01garbage", 100), Bounded::Error));
+    assert!(matches!(decompress_bounded(b"\x00\x01garbage", 100), Bounded::Error(0)));
+}
+
+fn chunk(id: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = (data.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(id);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&crc32(crc32(0, id), data).to_be_bytes());
+    out
+}
+
+fn compress(data: &[u8]) -> Vec<u8> {
+    use flate2::{write::ZlibEncoder, Compression};
+    use std::io::Write;
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(data).expect("compress");
+    encoder.finish().expect("zlib stream")
+}
+
+fn gray_png(before: &[u8], after: &[u8]) -> Vec<u8> {
+    let ihdr = [0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0];
+    [
+        &b"\x89PNG\r\n\x1a\n"[..],
+        &chunk(b"IHDR", &ihdr),
+        before,
+        &chunk(b"IDAT", &compress(&[0, 73])),
+        after,
+        &chunk(b"IEND", b""),
+    ]
+    .concat()
+}
+
+fn check_metadata_budget(id: &[u8], header: &[u8], compressed: &[u8]) {
+    let metadata = chunk(id, &[header, compressed].concat());
+    let png = gray_png(&metadata.repeat(65), &[]);
+    assert_eq!(open(&png, 1).err(), Some(PilError::Fail("Too much memory used in text chunks".into())));
+}
+
+#[test]
+fn png_counts_repeated_profiles() {
+    check_metadata_budget(b"iCCP", b"profile\0\0", &compress(&vec![0; SAFEBLOCK]));
+}
+
+#[test]
+fn png_counts_text_without_a_keyword() {
+    check_metadata_budget(b"zTXt", b"\0\0", &compress(&vec![b'x'; SAFEBLOCK]));
+}
+
+#[test]
+fn png_counts_invalid_utf8() {
+    check_metadata_budget(b"iTXt", b"key\0\x01\0\0\0", &compress(&vec![0xff; SAFEBLOCK]));
+}
+
+#[test]
+fn png_counts_bytes_in_multibyte_text() {
+    check_metadata_budget(b"iTXt", b"key\0\x01\0\0\0", &compress(&"é".repeat(SAFEBLOCK / 2).into_bytes()));
+}
+
+#[test]
+fn png_counts_output_before_a_zlib_error() {
+    let mut stream = compress(&vec![b'x'; SAFEBLOCK]);
+    *stream.last_mut().expect("checksum") ^= 1;
+    check_metadata_budget(b"zTXt", b"key\0\0", &stream);
+}
+
+#[test]
+fn sec05_png_charges_keywords_profile_names_and_uncompressed_itxt_before_utf8() {
+    let big_key = vec![b'k'; SAFEBLOCK - 1];
+    // 1. tEXt keyword length must be charged even when value is empty.
+    let text_kw = chunk(b"tEXt", &[big_key.as_slice(), b"\0"].concat());
+    let png = gray_png(&text_kw.repeat(65), &[]);
+    assert_eq!(open(&png, 1).err(), Some(PilError::Fail("Too much memory used in text chunks".into())));
+
+    // 2. zTXt keyword length must be charged even with minimal compressed value.
+    let ztxt_kw = chunk(b"zTXt", &[big_key.as_slice(), b"\0\0", &compress(b"")].concat());
+    let png = gray_png(&ztxt_kw.repeat(65), &[]);
+    assert_eq!(open(&png, 1).err(), Some(PilError::Fail("Too much memory used in text chunks".into())));
+
+    // 3. iCCP profile name length must be charged even with minimal compressed profile.
+    let iccp_name = chunk(b"iCCP", &[big_key.as_slice(), b"\0\0", &compress(b"")].concat());
+    let png = gray_png(&iccp_name.repeat(65), &[]);
+    assert_eq!(open(&png, 1).err(), Some(PilError::Fail("Too much memory used in text chunks".into())));
+
+    // 4. iTXt keyword + lang + translated keyword lengths must be charged.
+    let itxt_kw = chunk(b"iTXt", &[big_key.as_slice(), b"\0\0\0\0\0"].concat());
+    let png = gray_png(&itxt_kw.repeat(65), &[]);
+    assert_eq!(open(&png, 1).err(), Some(PilError::Fail("Too much memory used in text chunks".into())));
+
+    let itxt_lang = chunk(b"iTXt", &[b"k\0\0\0", big_key.as_slice(), b"\0\0"].concat());
+    let png = gray_png(&itxt_lang.repeat(65), &[]);
+    assert_eq!(open(&png, 1).err(), Some(PilError::Fail("Too much memory used in text chunks".into())));
+
+    // 5. Uncompressed iTXt with invalid UTF-8 payload must still charge v.len().
+    let bad_utf8 = vec![0xffu8; SAFEBLOCK];
+    let itxt_bad = chunk(b"iTXt", &[b"k\0\0\0\0\0", bad_utf8.as_slice()].concat());
+    let png = gray_png(&itxt_bad.repeat(65), &[]);
+    assert_eq!(open(&png, 1).err(), Some(PilError::Fail("Too much memory used in text chunks".into())));
+}
+
+#[test]
+fn png_metadata_shares_one_budget_across_idat_and_preserves_pixels() {
+    let text = chunk(b"zTXt", &[&b"key\0\0"[..], &compress(&vec![b'x'; SAFEBLOCK - 3])].concat());
+    let more = chunk(b"iTXt", &[&b"more\0\x01\0\0\0"[..], &compress(b"y")].concat());
+    let decode = |png: &[u8]| open(png, 1)?.load();
+    let plain = decode(&gray_png(&[], &[])).expect("plain PNG");
+    assert_eq!(plain.im.data, [73]);
+    assert_eq!(decode(&gray_png(&text, &more)), Ok(plain.clone()));
+    let utf8 = compress("é".repeat((SAFEBLOCK - 4) / 2).as_bytes());
+    let international = chunk(b"iTXt", &[&b"note\0\x01\0\0\0"[..], &utf8].concat());
+    let full = [text.repeat(32), international.repeat(32)].concat();
+    assert_eq!(decode(&gray_png(&full, &[])), Ok(plain));
+    assert_eq!(decode(&gray_png(&full, &more)), fail("Too much memory used in text chunks"));
+}
+
+#[test]
+fn sec05_open_and_load_with_text_budget_deduct_across_phases_and_on_too_large_error() {
+    // Pre-IDAT (100 bytes) + post-IDAT (100 bytes) deducts 200 bytes from shared budget.
+    let pre = chunk(b"zTXt", &[&b"k\0\0"[..], &compress(&[b'a'; 99])].concat());
+    let post = chunk(b"zTXt", &[&b"k\0\0"[..], &compress(&[b'b'; 99])].concat());
+    let png = gray_png(&pre, &post);
+    let mut budget = 250usize;
+    let opened = open_with_text_budget(&png, 1, &mut budget).expect("pre fits");
+    assert_eq!(budget, 150);
+    let _loaded = opened.load_with_text_budget(&mut budget).expect("post fits");
+    assert_eq!(budget, 50);
+
+    // Bounded::TooLarge on a chunk > MAX_TEXT_CHUNK must still deduct cap (MAX_TEXT_CHUNK) from budget.
+    let huge = chunk(b"zTXt", &[&b"\0\0"[..], &compress(&vec![b'z'; SAFEBLOCK + 16])].concat());
+    let png_huge = gray_png(&huge, &[]);
+    let mut big_budget = 2 * SAFEBLOCK;
+    assert_eq!(
+        open_with_text_budget(&png_huge, 1, &mut big_budget).err(),
+        Some(PilError::Fail("Decompressed data too large for PngImagePlugin.MAX_TEXT_CHUNK".into()))
+    );
+    assert_eq!(big_budget, SAFEBLOCK, "TooLarge must charge cap to shared text budget");
+
+    // Bounded::TooLarge when remaining < MAX_TEXT_CHUNK reports text-memory limit and drains budget to 0.
+    let medium = chunk(b"zTXt", &[&b"\0\0"[..], &compress(&[b'm'; 1000])].concat());
+    let png_med = gray_png(&medium, &[]);
+    let mut small_budget = 50usize;
+    assert_eq!(
+        open_with_text_budget(&png_med, 1, &mut small_budget).err(),
+        Some(PilError::Fail("Too much memory used in text chunks".into()))
+    );
+    assert_eq!(small_budget, 0, "over-budget TooLarge must charge cap and exhaust remaining budget");
 }
 
 #[test]
 fn open_refuses_a_decompression_bomb_and_unknown_data() {
     // A PNG header of 6000x6000 pixels (36,000,000): more than twice the limit is a bomb, as in Image._decompression_bomb_check.
-    let chunk = |id: &[u8], data: &[u8]| {
-        let mut out = (data.len() as u32).to_be_bytes().to_vec();
-        out.extend_from_slice(id);
-        out.extend_from_slice(data);
-        out.extend_from_slice(&crc32(crc32(0, id), data).to_be_bytes());
-        out
-    };
     let ihdr = [&6000u32.to_be_bytes()[..], &6000u32.to_be_bytes()[..], &[8, 2, 0, 0, 0]].concat();
     let png =
         [&b"\x89PNG\r\n\x1a\n"[..], &chunk(b"IHDR", &ihdr), &chunk(b"IDAT", HELLO), &chunk(b"IEND", b"")].concat();
@@ -50,7 +187,7 @@ fn resize_keeps_a_flat_image_flat() {
     }
     let out = resample::resize_bicubic(&im, 40, 27).expect("resize");
     assert_eq!((out.xsize, out.ysize), (40, 27));
-    assert!(convert::rgb_bytes(&out).chunks(3).all(|p| p == [200, 30, 60]));
+    assert!(convert::rgb_bytes(&out).expect("rgb").chunks(3).all(|p| p == [200, 30, 60]));
 }
 
 #[test]
@@ -58,5 +195,213 @@ fn transparent_pixels_go_onto_white() {
     let mut im = Im::new(Mode::Rgba, 2, 1).expect("image");
     im.data.copy_from_slice(&[10, 20, 30, 0, 10, 20, 30, 255]);
     let white = convert::composite_on_white(&im).expect("composite");
-    assert_eq!(convert::rgb_bytes(&convert::convert(&white, Mode::Rgb).expect("rgb")), vec![255, 255, 255, 10, 20, 30]);
+    assert_eq!(
+        convert::rgb_bytes(&convert::convert(&white, Mode::Rgb).expect("rgb")).expect("rgb_bytes"),
+        vec![255, 255, 255, 10, 20, 30]
+    );
+}
+
+/// Builds a 92-byte valid VP8X animated WebP declaring the requested 24-bit canvas dimensions.
+fn vp8x_webp(canvas_width: u32, canvas_height: u32) -> Vec<u8> {
+    let wm1 = canvas_width.checked_sub(1).expect("positive width");
+    let hm1 = canvas_height.checked_sub(1).expect("positive height");
+    // 1x1 lossless VP8L frame (15 bytes payload + 1 RIFF pad byte).
+    const VP8L_1X1: [u8; 15] =
+        [0x2f, 0x00, 0x00, 0x00, 0x00, 0x07, 0x10, 0xfd, 0x8f, 0xfe, 0x07, 0x22, 0xa2, 0xff, 0x01];
+    let mut anmf = vec![0u8; 16];
+    anmf[15] = 0x02; // no alpha blending
+    anmf.extend_from_slice(b"VP8L");
+    anmf.extend_from_slice(&(VP8L_1X1.len() as u32).to_le_bytes());
+    anmf.extend_from_slice(&VP8L_1X1);
+    anmf.push(0); // RIFF word-alignment pad
+    let mut vp8x = [0u8; 10];
+    vp8x[0] = 0x02; // animation flag
+    vp8x[4..7].copy_from_slice(&wm1.to_le_bytes()[..3]);
+    vp8x[7..10].copy_from_slice(&hm1.to_le_bytes()[..3]);
+    let mut body = Vec::new();
+    body.extend_from_slice(b"WEBP");
+    body.extend_from_slice(b"VP8X");
+    body.extend_from_slice(&(vp8x.len() as u32).to_le_bytes());
+    body.extend_from_slice(&vp8x);
+    body.extend_from_slice(b"ANIM");
+    body.extend_from_slice(&6u32.to_le_bytes());
+    body.extend_from_slice(&[0u8; 6]);
+    body.extend_from_slice(b"ANMF");
+    body.extend_from_slice(&(anmf.len() as u32).to_le_bytes());
+    body.extend_from_slice(&anmf);
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+#[test]
+fn webp_vp8x_bomb_is_rejected_before_canvas_allocation() {
+    // Valid 1x1 animated VP8X still decodes cleanly.
+    let small = vp8x_webp(1, 1);
+    let loaded = open(&small, 1000).expect("1x1 animated webp").load().expect("load 1x1");
+    assert_eq!((loaded.im.xsize, loaded.im.ysize), (1, 1));
+    // Huge RFC-9649 VP8X canvases (w * h < 2^32, 2-32 GiB in WebPAnimDecoderNew) must hit bomb_check
+    // without calling WebPAnimDecoderNew.
+    for (w, h) in [(16_384, 16_384), (65_535, 65_535), (16_000_000, 268)] {
+        let bomb = vp8x_webp(w, h);
+        assert!(bomb.len() < 128);
+        assert_eq!(open(&bomb, 1000).err(), Some(PilError::Bomb), "{w}x{h}");
+        // Defense in depth: even calling WebpFile::open -> load directly refuses in shim.c before WebPAnimDecoderNew.
+        let file = webp::WebpFile::open(&bomb, 1000).expect("probe bomb dims");
+        assert_eq!((file.width, file.height), (w as usize, h as usize));
+        assert!(matches!(file.load(), Err(PilError::Fail(_))), "C guard must reject {w}x{h}");
+    }
+    // Canvases with w * h >= 2^32 are rejected directly by WebPDemux without allocating.
+    for (w, h) in [(65_536, 65_536), (16_000_000, 16_000_000)] {
+        let invalid = vp8x_webp(w, h);
+        assert!(matches!(open(&invalid, 1000).err(), Some(PilError::Fail(_))), "{w}x{h}");
+    }
+}
+
+#[test]
+fn fallible_allocations_reject_overflowing_image_dimensions() {
+    let bogus = Im { mode: Mode::Rgb, xsize: usize::MAX, ysize: 2, data: Vec::new(), palette: None };
+    assert!(matches!(convert::rgb_bytes(&bogus), Err(PilError::Fail(_))));
+}
+
+/// Builds a spec-compliant 1x1 grayscale progressive JPEG (SOF2) with `num_scans` SOS markers (1..=253).
+fn progressive_jpeg(num_scans: usize) -> Vec<u8> {
+    assert!((1..=253).contains(&num_scans));
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0xFF, 0xD8]); // SOI
+    out.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]); // DQT table 0
+    out.extend_from_slice(&[1u8; 64]);
+    out.extend_from_slice(&[0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00]); // SOF2 1x1
+    // DHT DC table 0: single 1-bit code `0` -> symbol 0x00 (zero DC diff).
+    out.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00, 1]);
+    out.extend_from_slice(&[0u8; 15]);
+    out.push(0x00);
+    // DHT AC table 0: single 1-bit code `0` -> symbol 0x00 (EOB0).
+    out.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x10, 1]);
+    out.extend_from_slice(&[0u8; 15]);
+    out.push(0x00);
+    // Scan 1: DC initial scan (Ss=0, Se=0, Ah=0, Al=0).
+    out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x7F]);
+    let mut scans = 1;
+    'outer: for k in 1u8..=63 {
+        for (ah, al) in [(0u8, 3u8), (3, 2), (2, 1), (1, 0)] {
+            if scans >= num_scans {
+                break 'outer;
+            }
+            out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, k, k, (ah << 4) | al, 0x7F]);
+            scans += 1;
+        }
+    }
+    out.extend_from_slice(&[0xFF, 0xD9]); // EOI
+    out
+}
+
+#[test]
+fn progressive_jpeg_scan_bomb_is_rejected() {
+    // Normal progressive JPEGs (and up to the 128-scan ceiling) still decode cleanly.
+    for scans in [1, 10, 128] {
+        let jpeg = progressive_jpeg(scans);
+        let loaded = open(&jpeg, 1000).expect("open").load().expect("decode within scan cap");
+        assert_eq!((loaded.im.xsize, loaded.im.ysize, loaded.im.data[0]), (1, 1, 128), "scans={scans}");
+    }
+    // Progressive JPEGs exceeding the scan ceiling must fail cleanly.
+    for scans in [129, 250] {
+        let jpeg = progressive_jpeg(scans);
+        let opened = open(&jpeg, 1000).expect("open header");
+        assert!(matches!(opened.load(), Err(PilError::Fail(_))), "scans={scans} must fail");
+    }
+}
+
+/// Builds a 6x5 interlaced APNG whose first fcTL frame is 3x3 at (x_offset=2, y_offset=1).
+fn interlaced_offset_apng(bit_depth: u8, color_type: u8, idat_raw: &[u8]) -> Vec<u8> {
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&6u32.to_be_bytes());
+    ihdr.extend_from_slice(&5u32.to_be_bytes());
+    ihdr.extend_from_slice(&[bit_depth, color_type, 0, 0, 1]); // interlace = 1 (Adam7)
+    let mut actl = Vec::with_capacity(8);
+    actl.extend_from_slice(&2u32.to_be_bytes()); // num_frames = 2
+    actl.extend_from_slice(&0u32.to_be_bytes()); // num_plays = 0
+    let mut fctl = Vec::with_capacity(26);
+    fctl.extend_from_slice(&0u32.to_be_bytes()); // seq = 0
+    fctl.extend_from_slice(&3u32.to_be_bytes()); // width = 3
+    fctl.extend_from_slice(&3u32.to_be_bytes()); // height = 3
+    fctl.extend_from_slice(&2u32.to_be_bytes()); // x_offset = 2
+    fctl.extend_from_slice(&1u32.to_be_bytes()); // y_offset = 1
+    fctl.extend_from_slice(&[0, 1, 0, 10, 0, 0]); // delay 1/10, dispose=0, blend=0
+    [
+        &b"\x89PNG\r\n\x1a\n"[..],
+        &chunk(b"IHDR", &ihdr),
+        &chunk(b"acTL", &actl),
+        &chunk(b"fcTL", &fctl),
+        &chunk(b"IDAT", &compress(idat_raw)),
+        &chunk(b"IEND", b""),
+    ]
+    .concat()
+}
+
+#[test]
+fn interlaced_apng_applies_frame_offsets() {
+    // 8-bit RGB (bits >= 8 branch): distinct RGB for each (x, y) in 0..3 x 0..3.
+    let rgb = |x: u8, y: u8| [10 + x * 30, 20 + y * 40, 200];
+    let mut raw_rgb = Vec::new();
+    // Pass 0: (0,0); Pass 3: (2,0); Pass 4: (0,2),(2,2); Pass 5: (1,0) then (1,2); Pass 6: (0,1),(1,1),(2,1).
+    for row in [
+        vec![rgb(0, 0)],
+        vec![rgb(2, 0)],
+        vec![rgb(0, 2), rgb(2, 2)],
+        vec![rgb(1, 0)],
+        vec![rgb(1, 2)],
+        vec![rgb(0, 1), rgb(1, 1), rgb(2, 1)],
+    ] {
+        raw_rgb.push(0); // filter None
+        for px in row {
+            raw_rgb.extend_from_slice(&px);
+        }
+    }
+    let apng_rgb = interlaced_offset_apng(8, 2, &raw_rgb);
+    let loaded = open(&apng_rgb, 1000).expect("open rgb apng").load().expect("load rgb apng");
+    for y in 0..5usize {
+        for x in 0..6usize {
+            let px = &loaded.im.row(y)[x * 4..x * 4 + 3];
+            let expected = if (2..5).contains(&x) && (1..4).contains(&y) {
+                rgb((x - 2) as u8, (y - 1) as u8)
+            } else {
+                [0, 0, 0]
+            };
+            assert_eq!(px, expected, "rgb at ({x}, {y})");
+        }
+    }
+
+    // 4-bit grayscale (bits < 8 branch): nibbles 1..=9 expand via *0x11.
+    let gray = |x: u8, y: u8| 1 + y * 3 + x;
+    let raw_l4 = vec![
+        0,
+        gray(0, 0) << 4,
+        0,
+        gray(2, 0) << 4,
+        0,
+        (gray(0, 2) << 4) | gray(2, 2),
+        0,
+        gray(1, 0) << 4,
+        0,
+        gray(1, 2) << 4,
+        0,
+        (gray(0, 1) << 4) | gray(1, 1),
+        gray(2, 1) << 4,
+    ];
+    let apng_l4 = interlaced_offset_apng(4, 0, &raw_l4);
+    let loaded = open(&apng_l4, 1000).expect("open l4 apng").load().expect("load l4 apng");
+    for y in 0..5usize {
+        for x in 0..6usize {
+            let actual = loaded.im.row(y)[x];
+            let expected = if (2..5).contains(&x) && (1..4).contains(&y) {
+                gray((x - 2) as u8, (y - 1) as u8) * 0x11
+            } else {
+                0
+            };
+            assert_eq!(actual, expected, "l4 at ({x}, {y})");
+        }
+    }
 }

@@ -888,6 +888,7 @@ impl FamilyConfigs {
 #[derive(Default)]
 struct WeightScan {
     weights_bytes: u64,
+    muse_vision: Option<super::muse_fit::VisionWeights>,
     routed_expert_bytes: u64,
     counted_mtp: bool,
     counted_mtp4: bool,
@@ -914,7 +915,12 @@ impl WeightScan {
         window: i64,
         modes: StorageModes<'_>,
     ) -> Result<(), String> {
-        let Ok(text) = fs::read_to_string(checkpoint.join("model.safetensors.index.json")) else { return Ok(()) };
+        let Ok(text) = super::mtp_fetch::read_bounded_utf8(
+            &checkpoint.join("model.safetensors.index.json"),
+            super::mtp_fetch::MAX_INDEX_BYTES,
+        ) else {
+            return Ok(());
+        };
         let Ok(doc) = pyjson::loads(&text) else { return Ok(()) };
         if let Some(Value::Dict(wm)) = doc.get("weight_map") {
             self.read_weight_map(wm, checkpoint, sizing, configs, window, modes)?;
@@ -992,7 +998,11 @@ impl WeightScan {
             }
         }
         for (shard, keys) in shards {
-            self.add_shard(&checkpoint.join(shard), &keys, configs.deepseekv41.as_ref(), window, modes)?;
+            let path = checkpoint.join(shard);
+            if let Some(tower) = &mut self.muse_vision {
+                tower.charge(&path);
+            }
+            self.add_shard(&path, &keys, configs.deepseekv41.as_ref(), window, modes)?;
         }
         if self.weights_bytes != 0 {
             self.weights_bytes = self.weights_bytes.saturating_add(projections);
@@ -1055,6 +1065,9 @@ impl WeightScan {
                             }
                         }
                     }
+                }
+                if let Some(tower) = &mut self.muse_vision {
+                    tower.charge(&entry.path());
                 }
                 // Follow symlinks (HF hub snapshots symlink to ../../blobs/<oid>).
                 self.add_file(&entry.path());
@@ -1156,6 +1169,7 @@ fn measure_storage(
     let ple_bytes = if caps.has_ple_table { ple_sidecar_bytes(checkpoint).unwrap_or(0) } else { 0 };
     let screen_on = !exact && head_screen != "0";
     let mut scan = WeightScan {
+        muse_vision: (vision && sizing == UmaSizing::MuseGlimmer).then(Default::default),
         check_inkling_head: sizing == UmaSizing::Inkling && screen_on,
         qsa_embed_hidden: (sizing == UmaSizing::Qsa).then_some(policy.qsa_head_screen_hidden).flatten(),
         ..WeightScan::default()
@@ -1165,6 +1179,9 @@ fn measure_storage(
         scan.add_folder(checkpoint, sizing, vision);
     } else {
         scan.add_unindexed_sidecars(checkpoint, vision && caps.kv_pool == KvPoolKind::QsaPaged);
+    }
+    if let Some(tower) = scan.muse_vision.take().filter(|_| scan.weights_bytes != 0) {
+        scan.weights_bytes = tower.replace_packed(scan.weights_bytes);
     }
     if scan.weights_bytes != 0 && !scan.pack.native_fp8 && !scan.has_embed_weight {
         scan.weights_bytes = scan.weights_bytes.saturating_add(scan.embed_trellis_extra_bytes);
@@ -1346,7 +1363,7 @@ impl QsaLayout {
         let paged = !self.static_backend && self.short_streams == 0;
         let cache = qsa_cache_bytes(self.cache_mib, paged);
         let mut state = fp.head_screen_bytes
-            .saturating_add(if is_qwen4_dense { 0 } else { moe.stage_bytes(is_qwen4) })
+            .saturating_add(if is_qwen4_dense { 0 } else { moe.stage_bytes(is_qwen4).saturating_add(moe.score_growth_bytes(ctx)) })
             .saturating_add(self.auxiliary(fp, moe, hidden));
         let (kv, kv_label) = if !paged {
             let short = self.short_streams.clamp(0, self.streams.max(1)) as u64;
@@ -2543,7 +2560,8 @@ mod tests {
                 streams: 3, ctx: 524_288, short_streams: 1, short_ctx: 32_768, ..Default::default()
             }.budget(&dir, &fp, storage, moe).total();
             let is_qwen4 = fp.family.is_qwen4();
-            assert_eq!(mixed, moe.stage_bytes(is_qwen4) + 2 * storage.serve_slot_bytes(is_qwen4, 524_288, 524_288)
+            // The block scores of a 2048-row pass grow with the context. The reserve covers 256K.
+            assert_eq!(mixed, moe.stage_bytes(is_qwen4) + 2048 * 262_144 + 2 * storage.serve_slot_bytes(is_qwen4, 524_288, 524_288)
                 + storage.serve_slot_bytes(is_qwen4, 32_768 + crate::sched::batch::PASS_ROWS, 524_288));
             assert!(need(3, 524_288, 0) < mixed);
         }
@@ -2701,11 +2719,67 @@ mod tests {
             expert_stream: None,
         };
         assert!(matches!(check_serve_text_uma(&make_req(&host_fit)), VisionUmaOutcome::Fit));
+        assert!(matches!(check_serve_vision_uma(&make_req(&host_fit)), VisionUmaOutcome::Refuse(_)));
         match check_serve_text_uma(&make_req(&host_tight)) {
             VisionUmaOutcome::Refuse(msg) => assert!(msg.contains("Muse-Glimmer"), "msg={msg}"),
             VisionUmaOutcome::Fit => panic!("expected Muse-Glimmer refusal at need-1 KiB"),
             VisionUmaOutcome::DegradeToText(msg) => panic!("unexpected degrade: {msg}"),
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vtf09_weight_scan_read_index_rejects_fifo_and_oversized_index() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("crucible-vtf09-uma-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let modes = StorageModes { exact: false, pool: "auto", head_screen: "auto", vision: false, expert_stream: None };
+
+        // 1. FIFO at model.safetensors.index.json must return immediately without blocking.
+        let fifo = dir.join("model.safetensors.index.json");
+        let cpath = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: cpath is a valid NUL-terminated path for mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let dir_clone = dir.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let mut scan = WeightScan::default();
+            let mut configs = FamilyConfigs::default();
+            let res = scan.read_index(&dir_clone, UmaSizing::Qsa, &mut configs, 0, modes);
+            let _ = tx.send((res, scan.weights_bytes));
+        });
+        let (res, bytes) = match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(v) => {
+                let _ = handle.join();
+                v
+            }
+            Err(_) => {
+                drop(fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo));
+                let _ = handle.join();
+                panic!("WeightScan::read_index blocked on FIFO");
+            }
+        };
+        assert!(res.is_ok());
+        assert_eq!(bytes, 0);
+        fs::remove_file(&fifo).unwrap();
+
+        // 2. Oversized (> 8 MiB) valid JSON index must be rejected instead of parsed.
+        let prefix = br#"{"metadata":{"total_size":12345}}"#;
+        let mut big = Vec::with_capacity((8 << 20) + 1);
+        big.extend_from_slice(prefix);
+        big.resize((8 << 20) + 1, b' ');
+        fs::write(&fifo, &big).unwrap();
+        let mut scan = WeightScan::default();
+        let mut configs = FamilyConfigs::default();
+        scan.read_index(&dir, UmaSizing::Qsa, &mut configs, 0, modes).unwrap();
+        assert_eq!(scan.weights_bytes, 0, "oversized index.json (> 8 MiB) must not be parsed");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -162,6 +162,7 @@ engine/plans.h	engine/exl3/plans.h	exl3	EXL3 linear plan descriptors.
 engine/ple_host.h	engine/model/flashnext/ple_host.h	model/flashnext	PLE n-gram rows gathered on the CPU.	
 engine/prefill_bench.h	engine/cli/prefill_bench.h	cli	Fragment after class Engine: prefill bench mode.	
 engine/prefill_engine.inc	engine/runtime/prefill_engine.inc	runtime	Fragment inside class Engine: bulk prefill.	
+engine/runtime/paged_slot_state.inc	engine/runtime/paged_slot_state.inc	runtime	Fragment after class Engine: the fixed state of a paged slot, copied to a sibling and at a cut inside a launch.	New file.
 engine/prefill_front_check.h	engine/runtime/prefill_front_check.h	runtime	Engine-order check for MoE prefill tiles.	
 engine/prefill_hc.h	engine/layers/prefill_hc.h	layers	Prefill HC kernels.	
 engine/prefill_interleave.h	engine/runtime/prefill_interleave.h	runtime	Decode passes between prefill layers.	
@@ -447,6 +448,8 @@ engine/model/glm5next/gpu_kda_kernels.h	engine/model/glm5next/gpu_kda_kernels.h	
 engine/model/glm5next/gpu_mla_dsa_kernels.h	engine/model/glm5next/gpu_mla_dsa_kernels.h	model/glm5next	Wave32 gfx1151 HIP kernels for NoPE MLA absorbed decode, decompressed prefill, FP8 E4M3FN latent KV, and DSA indexer.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_gpu_parity.hip.
 engine/model/glm5next/projection_policy.h	engine/model/glm5next/projection_policy.h	model/glm5next	Host dispatch for dense FP16 and DSA indexer projections.	tests/glm5next/test_glm5next_math_ref.cc.
 engine/model/glm5next/gpu_moe_kernels.h	engine/model/glm5next/gpu_moe_kernels.h	model/glm5next	Wave32 gfx1151 HIP kernels for sigmoid noaux_tc MoE router, clamped SwiGLU, linear+bias, shared-expert combine, and MTP fusion.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_gpu_parity.hip.
+engine/model/glm5next/gpu_vision_attention.h	engine/model/glm5next/gpu_vision_attention.h	model/glm5next	Tiled bidirectional attention and packed key and value tiles for glm5_next_vision on gfx1151.	New file (fix/glm5next-vision-flash-attn); tests/glm5next/test_glm5next_gpu_parity.hip.
+engine/model/glm5next/gpu_vision_dense.h	engine/model/glm5next/gpu_vision_dense.h	model/glm5next	Tiled WMMA and FP32 dense projections for glm5_next_vision on gfx1151.	New file (fix/glm5next-vision-flash-attn); tests/glm5next/test_glm5next_gpu_parity.hip.
 engine/model/glm5next/gpu_vision_kernels.h	engine/model/glm5next/gpu_vision_kernels.h	model/glm5next	Wave32 gfx1151 HIP kernels for glm5_next_vision 3D patch embed, QK norm + 2D RoPE, bidirectional attention, and 2x2 spatial merge.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_gpu_parity.hip.
 engine/model/glm5next/gpu_exl3_kernels.h	engine/model/glm5next/gpu_exl3_kernels.h	model/glm5next	Wave32 gfx1151 EXL3 mul1 linear dispatch reusing engine/exl3/ (K=2..8 and half-integer K2.5/K3.5 routed experts).	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_e2e_synthetic.hip.
 engine/model/glm5next/gpu_head_screen.h	engine/model/glm5next/gpu_head_screen.h	model/glm5next	Shared Q2 table, WMMA block maxima and sparse K6 target scores.	tests/glm5next/test_glm5next_gpu_parity.hip
@@ -645,6 +648,7 @@ engine/model/muse_glimmer/forward_graph_cache.h	engine/model/muse_glimmer/forwar
 engine/model/muse_glimmer/gpu_exl3.h	engine/model/muse_glimmer/gpu_exl3.h	model/muse_glimmer	Wave32 gfx1151 EXL3 mul1 (K=2..8, 2.5, 3.5) GEMV/WMMA and dense BF16/FP32 linear kernels.	Tests: tests/muse_glimmer/test_muse_glimmer_gpu_parity.hip.
 engine/model/muse_glimmer/gpu_exl3_panel.h	engine/model/muse_glimmer/gpu_exl3_panel.h	model/muse_glimmer	Expand-once FP16 256x128 WMMA prefill and fused SwiGLU panel kernels for EXL3 mul1.	Tests: tests/muse_glimmer/test_muse_glimmer_gpu_parity.hip.
 engine/model/muse_glimmer/gpu_kernels.h	engine/model/muse_glimmer/gpu_kernels.h	model/muse_glimmer	Zero-spill Wave32 gfx1151 target and DFlash 2 kernels (attention, norms, conv, top-K, walk).	Tests: tests/muse_glimmer/test_muse_glimmer_gpu_parity.hip.
+engine/model/muse_glimmer/gpu_vision_attention.h	engine/model/muse_glimmer/gpu_vision_attention.h	model/muse_glimmer	Tiled Wave32 and FP32 attention for global and windowed vision layers.	Tests: tests/muse_glimmer/test_muse_glimmer_gpu_parity.hip.
 engine/model/muse_glimmer/verify_plan.h	engine/model/muse_glimmer/verify_plan.h	model/muse_glimmer	Host dispatch limits for paired FrontTile splits and speculative GQA-4.	Tests: tests/muse_glimmer/test_muse_glimmer_cpu.cc.
 engine/model/muse_glimmer/gpu_spec_attn_gqa4.h	engine/model/muse_glimmer/gpu_spec_attn_gqa4.h	model/muse_glimmer	Wave32 speculative attention for four query heads with shared key and value tiles.	Tests: tests/muse_glimmer/test_muse_glimmer_gpu_parity.hip.
 engine/model/muse_glimmer/gpu_forward.h	engine/model/muse_glimmer/gpu_forward.h	model/muse_glimmer	GPU target forward, single/batched linear and 31-node tree verify, and DFlash 2 orchestrators.	Tests: tests/muse_glimmer/test_muse_glimmer_gpu_parity.hip.
@@ -699,3 +703,4 @@ engine/model/hy4flash/mrope.h	engine/model/hy4flash/mrope.h	model/hy4flash	Inter
 engine/model/hy4flash/prefill_policy.h	engine/model/hy4flash/prefill_policy.h	model/hy4flash	Prompt chunking, head selection and exact dispatch policy.	Tests: tests/hy4flash/pr0_contracts_test.cc.
 engine/model/hy4flash/schema.h	engine/model/hy4flash/schema.h	model/hy4flash	Target, vision and DFly geometry plus the exact hash moduli.	Hy4.1 Flash; tests/hy4flash/.
 engine/model/hy4flash/weights.h	engine/model/hy4flash/weights.h	model/hy4flash	Tensor manifest and packed weight checks.	Hy4.1 Flash; tests/hy4flash/.
+engine/runtime/paged_spill_identity.h	engine/runtime/paged_spill_identity.h	runtime	Runtime identity key builder for the unified paged KV SSD spill store.	New file; tests/paged_spill_identity_test.cpp.

@@ -2,7 +2,9 @@
 use crate::api::text_content;
 use crate::dict;
 use crate::error::ApiError;
+use crucible_chat::pyjson::LoadBudget;
 use crucible_chat::{Dict, Value};
+use std::collections::HashSet;
 
 fn name_ok(s: &str) -> bool {
     (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -51,11 +53,17 @@ pub fn validate_choice(value: &Value, tools: &[Value]) -> Result<Value, ApiError
     Err(ApiError::param("tool_choice must be auto, none, required, or one advertised function.", "tool_choice"))
 }
 
-fn history_calls(value: &Value) -> Result<Vec<Value>, ApiError> {
-    checked_history_calls(value).map_err(|e| e.with_code("invalid_tool_call_history"))
+fn history_calls(value: &Value, budget: &mut LoadBudget) -> Result<Vec<Value>, ApiError> {
+    checked_history_calls(value, budget).map_err(|e| {
+        if e.code.as_deref() == Some("json_node_limit") {
+            e
+        } else {
+            e.with_code("invalid_tool_call_history")
+        }
+    })
 }
 
-fn checked_history_calls(value: &Value) -> Result<Vec<Value>, ApiError> {
+fn checked_history_calls(value: &Value, budget: &mut LoadBudget) -> Result<Vec<Value>, ApiError> {
     let Value::List(calls) = value else {
         return Err(ApiError::param("Assistant tool_calls must be a list of at most 128 calls.", "messages"));
     };
@@ -91,7 +99,8 @@ fn checked_history_calls(value: &Value) -> Result<Vec<Value>, ApiError> {
         }
         let id = crate::validation::json_value(call.get("id").unwrap(), "messages")?;
         let name = function_name(function.get("name"), "messages")?;
-        let arguments = crate::validation::history_arguments(function.get("arguments").unwrap(), "messages")?;
+        let arguments =
+            crate::validation::history_arguments_with_budget(function.get("arguments").unwrap(), "messages", budget)?;
         result.push(Value::Dict(dict! {"id" => id, "type" => "function",
         "function" => Value::Dict(dict! {"name" => name, "arguments" => arguments})}));
     }
@@ -105,6 +114,7 @@ fn message_content(
     role: &str,
     vision: Option<&Value>,
     images: &mut Vec<crate::vision::VisionImage>,
+    png_text_budget: &mut usize,
 ) -> Result<Value, ApiError> {
     let Some(Value::List(parts)) = content else {
         return Ok(Value::Str(text_content(content)?));
@@ -129,7 +139,7 @@ fn message_content(
                 dict! {"type" => "text", "text" => text_content(Some(&Value::List(vec![part.clone()])))?},
             )),
             Some(url) => {
-                images.push(crate::vision_input::decode_url(&url, vision, images)?);
+                images.push(crate::vision_input::decode_url_with_png_budget(&url, vision, images, png_text_budget)?);
                 out.push(Value::Dict(dict! {"type" => "image"}));
             }
         }
@@ -161,6 +171,19 @@ pub fn normalize_message(
     index: usize,
     vision: Option<&Value>,
     images: &mut Vec<crate::vision::VisionImage>,
+) -> Result<Value, ApiError> {
+    let mut arg_budget = LoadBudget::new(crate::api::REQUEST_JSON_LIMITS);
+    let mut png_text_budget = crate::vision::MAX_REQUEST_PNG_TEXT_BYTES;
+    normalize_message_with_budget(item, index, vision, images, &mut arg_budget, &mut png_text_budget)
+}
+
+fn normalize_message_with_budget(
+    item: &Value,
+    index: usize,
+    vision: Option<&Value>,
+    images: &mut Vec<crate::vision::VisionImage>,
+    arg_budget: &mut LoadBudget,
+    png_text_budget: &mut usize,
 ) -> Result<Value, ApiError> {
     let place = format!("messages[{index}]");
     let Value::Dict(item) = item else {
@@ -237,7 +260,7 @@ pub fn normalize_message(
     let reasoning = texts.first().cloned().unwrap_or_default();
     let calls = match item.get("tool_calls") {
         None | Some(Value::Null) => None,
-        Some(v) => Some(history_calls(v)?),
+        Some(v) => Some(history_calls(v, arg_budget)?),
     };
     let empty = match item.get("content") {
         None | Some(Value::Null) => role == "assistant" || role == "tool",
@@ -248,7 +271,7 @@ pub fn normalize_message(
         Value::str("")
     } else {
         let parts = if role == "tool" { tool_text_parts(item.get("content")) } else { None };
-        message_content(parts.as_ref().or(item.get("content")), role, vision, images)?
+        message_content(parts.as_ref().or(item.get("content")), role, vision, images, png_text_budget)?
     };
     let mut result = dict! {"role" => role, "content" => crate::validation::json_value(&content, "messages")?,
     "reasoning_content" => crate::validation::json_value(&Value::Str(reasoning), "messages")?};
@@ -311,13 +334,16 @@ pub fn chat_messages(
     }
     let mut messages = vec![];
     let mut pending: Vec<(String, String)> = vec![];
-    let mut seen: Vec<String> = vec![];
+    let mut seen: HashSet<String> = HashSet::new();
     let order_images =
         vision.is_some_and(|v| crate::vision::VisionSettings::from_value(v).is_ok_and(|s| s.reorder_tool_results));
+    let mut arg_budget = LoadBudget::new(crate::api::REQUEST_JSON_LIMITS);
+    let mut png_text_budget = crate::vision::MAX_REQUEST_PNG_TEXT_BYTES;
     let mut replies = Vec::new();
     for pos in 0..items.len() {
         let index = replies.pop().unwrap_or(pos);
-        let message = normalize_message(&items[index], index, vision, images)?;
+        let message =
+            normalize_message_with_budget(&items[index], index, vision, images, &mut arg_budget, &mut png_text_budget)?;
         let role = message.get("role").and_then(Value::as_str).unwrap_or("");
         if role == "tool" {
             let call_id = message.get("tool_call_id").and_then(Value::as_str).unwrap_or("").to_string();
@@ -339,10 +365,9 @@ pub fn chat_messages(
         if let Some(Value::List(calls)) = message.get("tool_calls") {
             for call in calls {
                 let id = call.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-                if seen.contains(&id) {
+                if !seen.insert(id.clone()) {
                     return Err(ApiError::param("Tool call IDs must be unique in the conversation.", "messages"));
                 }
-                seen.push(id.clone());
                 let name =
                     call.get("function").and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("").to_string();
                 if let Some(entry) = pending.iter_mut().find(|(k, _)| *k == id) {
@@ -463,5 +488,132 @@ mod tests {
             })]
         })]);
         assert!(chat_messages(Some(&bad_calls), None, &mut vec![]).is_err());
+    }
+
+    #[test]
+    fn m2_large_tool_call_history_validates_and_rejects_tail_duplicate() {
+        // 100 assistant turns x 128 calls = 12,800 unique tool calls + 12,800 tool results.
+        let turns = 100usize;
+        let per_turn = 128usize;
+        let mut items = Vec::with_capacity(1 + turns * (1 + per_turn) + 2);
+        items.push(Value::Dict(dict! {"role" => "user", "content" => "run batch"}));
+        let mut seq = 0usize;
+        for _ in 0..turns {
+            let mut calls = Vec::with_capacity(per_turn);
+            let mut ids = Vec::with_capacity(per_turn);
+            for _ in 0..per_turn {
+                let id = format!("call_{seq}");
+                seq += 1;
+                calls.push(Value::Dict(dict! {
+                    "id" => id.as_str(),
+                    "type" => "function",
+                    "function" => dict! {"name" => "ping", "arguments" => "{}"}
+                }));
+                ids.push(id);
+            }
+            items.push(Value::Dict(dict! {"role" => "assistant", "content" => "", "tool_calls" => calls}));
+            for id in ids {
+                items.push(Value::Dict(dict! {
+                    "role" => "tool",
+                    "tool_call_id" => id.as_str(),
+                    "name" => "ping",
+                    "content" => "ok"
+                }));
+            }
+        }
+        let valid = chat_messages(Some(&Value::List(items.clone())), None, &mut vec![]).expect("12,800 unique calls");
+        assert_eq!(valid.len(), items.len());
+
+        // Appending a duplicate of the very first call ID at the tail must be rejected with HTTP 400.
+        items.push(Value::Dict(dict! {
+            "role" => "assistant",
+            "content" => "",
+            "tool_calls" => vec![Value::Dict(dict! {
+                "id" => "call_0",
+                "type" => "function",
+                "function" => dict! {"name" => "ping", "arguments" => "{}"}
+            })]
+        }));
+        items.push(Value::Dict(dict! {
+            "role" => "tool",
+            "tool_call_id" => "call_0",
+            "name" => "ping",
+            "content" => "dup"
+        }));
+        let err = chat_messages(Some(&Value::List(items)), None, &mut vec![]).unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(err.message, "Tool call IDs must be unique in the conversation.");
+    }
+
+    #[test]
+    fn sec05_shared_request_png_metadata_cap_bounds_repeated_iccp_images() {
+        use base64::Engine;
+        use flate2::{write::ZlibEncoder, Compression};
+        use std::io::Write;
+
+        let crc32 = |data: &[u8]| -> u32 {
+            let mut crc = 0xffff_ffffu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+                }
+            }
+            !crc
+        };
+        let chunk = |id: &[u8; 4], data: &[u8]| -> Vec<u8> {
+            let mut crc_in = Vec::with_capacity(4 + data.len());
+            crc_in.extend_from_slice(id);
+            crc_in.extend_from_slice(data);
+            let mut out = (data.len() as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(&crc_in);
+            out.extend_from_slice(&crc32(&crc_in).to_be_bytes());
+            out
+        };
+        let compress = |data: &[u8]| -> Vec<u8> {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(data).unwrap();
+            enc.finish().unwrap()
+        };
+        let make_png_url = |pre_chunks: usize, post_chunks: usize| -> String {
+            // Each iCCP chunk charges "profile" (7 bytes) + (1 MiB - 7) = exactly 1 MiB.
+            let profile = compress(&vec![0u8; (1 << 20) - 7]);
+            let iccp = chunk(b"iCCP", &[&b"profile\0\0"[..], &profile].concat());
+            let ihdr = [0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0];
+            let png = [
+                &b"\x89PNG\r\n\x1a\n"[..],
+                &chunk(b"IHDR", &ihdr),
+                &iccp.repeat(pre_chunks),
+                &chunk(b"IDAT", &compress(&[0, 73])),
+                &iccp.repeat(post_chunks),
+                &chunk(b"IEND", b""),
+            ]
+            .concat();
+            format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png))
+        };
+
+        let vision = crate::vision::VisionSettings::default().to_value();
+        let run = |url: &str, copies: usize| {
+            let parts: Vec<Value> = (0..copies)
+                .map(|_| Value::Dict(dict! {"type" => "image_url", "image_url" => dict! {"url" => url}}))
+                .collect();
+            let msgs = Value::List(vec![Value::Dict(dict! {"role" => "user", "content" => parts})]);
+            let mut images = Vec::new();
+            chat_messages(Some(&msgs), Some(&vision), &mut images).map(|_| images.len())
+        };
+
+        // 4 MiB pre-IDAT metadata per PNG: 4 copies (16 MiB) fit; 5 copies (20 MiB) and 256 copies fail.
+        let url_pre4 = make_png_url(4, 0);
+        assert_eq!(run(&url_pre4, 4).unwrap(), 4);
+        let err5 = run(&url_pre4, 5).unwrap_err();
+        assert_eq!((err5.status, err5.message.as_str()), (400, crate::vision::DECODE_ERROR));
+        let err256 = run(&url_pre4, 256).unwrap_err();
+        assert_eq!((err256.status, err256.message.as_str()), (400, crate::vision::DECODE_ERROR));
+
+        // 2 MiB pre-IDAT + 2 MiB post-IDAT per PNG: 4 copies (16 MiB) fit; 5th copy fails.
+        let url_split = make_png_url(2, 2);
+        assert_eq!(run(&url_split, 4).unwrap(), 4);
+        let err_split = run(&url_split, 5).unwrap_err();
+        assert_eq!((err_split.status, err_split.message.as_str()), (400, crate::vision::DECODE_ERROR));
     }
 }

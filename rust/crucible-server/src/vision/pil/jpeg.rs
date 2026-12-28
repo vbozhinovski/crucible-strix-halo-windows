@@ -37,6 +37,7 @@ pub struct JpegFile<'a> {
     pub mode: Mode,
     raw: &'a [u8],
     rawmode: &'static str,
+    pub(super) orientation: super::orientation::Orientation,
 }
 
 impl<'a> JpegFile<'a> {
@@ -49,6 +50,7 @@ impl<'a> JpegFile<'a> {
         let mut size = (0u32, 0u32);
         let mut mode: Option<Mode> = None;
         let mut icclist: Vec<Vec<u8>> = vec![];
+        let mut orientation = None;
         loop {
             let i = u32::from(byte(&s, 0)?);
             let i = if i == 0xff {
@@ -67,6 +69,9 @@ impl<'a> JpegFile<'a> {
                     Handler::App => {
                         let n = i64::from(i16be(fp.read(2), 0)?) - 2;
                         let data = fp.safe_read(n)?;
+                        if i == 0xFFE1 && data.starts_with(b"Exif\0\0") && orientation.is_none() {
+                            orientation = super::orientation::Orientation::read(data);
+                        }
                         app(i, data, &mut icclist)?;
                     }
                     Handler::Dqt => {
@@ -127,7 +132,14 @@ impl<'a> JpegFile<'a> {
             Mode::Cmyk => "CMYK;I",
             _ => "RGBX",
         };
-        Ok(JpegFile { width: size.0 as usize, height: size.1 as usize, mode, raw, rawmode })
+        Ok(JpegFile {
+            width: size.0 as usize,
+            height: size.1 as usize,
+            mode,
+            raw,
+            rawmode,
+            orientation: orientation.unwrap_or_default(),
+        })
     }
 
     /// ImageFile.load: the jpeg decoder reads the file from offset 0 in MAXBLOCK pieces.
@@ -239,5 +251,32 @@ impl Drop for JpegDecoder {
     fn drop(&mut self) {
         // SAFETY: the context came from pil_jpeg_new and is freed only here.
         unsafe { ffi::pil_jpeg_free(self.context) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jpeg_decoder_rejects_mismatched_dimensions_before_start_decompress() {
+        // A valid 2x100 grayscale JPEG header stopping immediately after the SOS header (no entropy data).
+        let mut header_only = Vec::new();
+        header_only.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        header_only.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]); // DQT
+        header_only.extend_from_slice(&[1u8; 64]);
+        header_only.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 100, 0x00, 2, 0x01, 0x01, 0x11, 0x00]); // SOF0 2x100
+        header_only.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00, 1]); // DHT DC
+        header_only.extend_from_slice(&[0u8; 15]);
+        header_only.push(0x00);
+        header_only.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x10, 1]); // DHT AC
+        header_only.extend_from_slice(&[0u8; 15]);
+        header_only.push(0x00);
+        header_only.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]); // SOS header only
+        // Allocate a 2x2 decoder and feed the 2x100 header: must reject before jpeg_start_decompress.
+        let mut im = Im::new(Mode::L, 2, 2).expect("im");
+        let mut decoder = JpegDecoder::new(0, 2, 2, 2).expect("decoder");
+        let (consumed, errcode) = decoder.decode(&mut im, &header_only);
+        assert_eq!((consumed, errcode), (-1, -2));
     }
 }

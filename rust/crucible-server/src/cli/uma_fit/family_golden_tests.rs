@@ -21,6 +21,19 @@ const HY4FLASH_PLAN: &str = "slots,draft_bytes,weights_bytes,slab_bytes,table_by
 16,1704230480,84036866248,16106127360,49344,17860352,442368,15728640,983040,100452598152,2322809088,109694242440,27744711032";
 
 #[test]
+fn glm_vision_admission_matches_the_cpp_scratch_plan() {
+    let cfg = formats::Glm5NextConfig::flash_53(true);
+    let fit = |budget, vision| {
+        let run = memory_fit::GlmRun { vision, ..Default::default() };
+        memory_fit::glm5next_layout_fits_uma(budget, 48 * GIB, 0, &cfg, 4, 262_144, 0, 0, 0, run)
+    };
+    // Glm5NextVisionScratch at the limit of 5,349 merge tiles.
+    let need = fit(u64::MAX, false).unwrap() + 1_139_294_208;
+    assert_eq!(fit(need, true), Ok(need));
+    assert_eq!(fit(need - 1, true), Err(need));
+}
+
+#[test]
 fn hy4flash_matches_every_cpp_plan_column() {
     use memory_fit::hy4flash::{Arena, EXL3_DRAFT, HONKWARE, VISION};
     let rows: Vec<_> = HY4FLASH_PLAN.lines().skip(1).collect();
@@ -54,8 +67,16 @@ fn hy4flash_matches_every_cpp_plan_column() {
 fn hy4flash_defaults_count_vision_once_at_the_one_million_token_boundary() {
     use memory_fit::hy4flash::Arena;
     let arena = Arena::default();
-    let budget = 108_146_067_334_u64;
-    assert_eq!(arena.plan().unwrap().uma, budget);
+    assert_eq!(arena.plan().unwrap().uma, 108_146_067_334);
+    // An empty conversation cache still keeps four turn checkpoints. A capture allocates the fifth.
+    let budget = 108_146_067_334 + 5 * 17_766_424_u64;
+    let layout = |draft, cache_mib| {
+        Arena { draft, ..arena }.layout(1, 1 << 20, memory_fit::hy4flash::RESERVE_MIB, cache_mib, u64::MAX).plan().unwrap().uma
+    };
+    assert_eq!(layout(arena.draft, 0), budget);
+    assert_eq!(layout(arena.draft, 1024) - budget, (1 << 30) - 4 * 17_766_424);
+    let text_only = Arena { draft: 0, ..arena }.plan().unwrap().uma;
+    assert_eq!(layout(0, 0) - text_only, 5 * 17_713_176);
     let (fp, ..) = measure_hy4flash(FamilyId::Hy4Flash, arena, 4096);
     // Host caps are in KiB. Test the two representable values around the exact byte cost.
     let mut host = HostMemory {
@@ -294,13 +315,13 @@ const GOLDEN: [(FamilyId, [&str; 3]); 11] = [
     (FamilyId::DeepseekV41, ["f2cca0b7388d8022", "c59af824fbfbf7a5", "6f21ea415e839dad"]),
     (FamilyId::Glm, ["4a7f6c7e0f5203e3", "cc5d04f92b2343c2", "1ed7f245755e8825"]),
     (FamilyId::Inkling, ["ba17e5e8c71e3826", "dfa70583453b9751", "c797a942a127d188"]),
-    (FamilyId::MuseGlimmer, ["e49431fca05edf49", "8cd06409d9b73b36", "7cc2e7531116a4b3"]),
+    (FamilyId::MuseGlimmer, ["8391d121da0aab4f", "365d8ef682084c97", "73c877ce01ea5c2f"]),
     (FamilyId::Hy4Flash, ["4dc49825bcbde706", "fc24ca012392fcc4", "b143fda4e94047e5"]),
     (FamilyId::Hy4, ["7fe59263a18f3e46", "ae82cf96541da5b8", "ccdb3f822834e838"]),
     (FamilyId::Qwen4Dense, ["dfcd1dcccf936580", "976fdc55a227d2f8", "11c41aa61d0b5474"]),
-    (FamilyId::Qwen4Moe, ["894b47be8017c0c0", "46a6a1f56dcc43fa", "78c5e7e01bb24ae1"]),
-    (FamilyId::FlashNext, ["a49c1873646f319d", "2294db207a62296c", "eaeec8d96058bc1a"]),
-    (FamilyId::Unknown, ["993c33ca8fdb3aaa", "2294db207a62296c", "0a52a6f8efd3bfac"]),
+    (FamilyId::Qwen4Moe, ["894b47be8017c0c0", "46a6a1f56dcc43fa", "068d1b5e51c90f24"]),
+    (FamilyId::FlashNext, ["a49c1873646f319d", "2294db207a62296c", "4d4f961815a72f74"]),
+    (FamilyId::Unknown, ["993c33ca8fdb3aaa", "2294db207a62296c", "10dafea41ee77b0d"]),
 ];
 
 #[test]
@@ -382,15 +403,16 @@ fn damage_config(dir: &Path, family: FamilyId) {
 const GOLDEN_EDGE: [(FamilyId, [&str; 2]); 11] = [
     (FamilyId::NemoChonk, ["256152105d57eb07", "88131631cec27b67"]),
     (FamilyId::DeepseekV41, ["3876581e6472546f", "4982a0f1918f9f49"]),
-    (FamilyId::Glm, ["0005942cabf8698e", "a19dbd138b905296"]),
+    // The fallback uses the stock vision plan when it cannot read the checkpoint geometry.
+    (FamilyId::Glm, ["0005942cabf8698e", "fa70149ea40a9e9c"]),
     (FamilyId::Inkling, ["33d221d109ba3642", "e907ccda9559d7b5"]),
-    (FamilyId::MuseGlimmer, ["54efc2ed4461ee08", "30593f1ccc94c7f2"]),
+    (FamilyId::MuseGlimmer, ["b40c19d96dec108e", "a8b5b3dde39b07ab"]),
     (FamilyId::Hy4Flash, ["5a766195c16ba9ca", "6fd965c46334a820"]),
     (FamilyId::Hy4, ["787292856641f55b", "6e201fed4b59c56f"]),
     (FamilyId::Qwen4Dense, ["0d57e982af3b2923", "b2a233abea451acc"]),
-    (FamilyId::Qwen4Moe, ["6745ede80de197bd", "7aa046d949537e11"]),
-    (FamilyId::FlashNext, ["0fcdd7488abc5726", "05df8b0b954d3cc1"]),
-    (FamilyId::Unknown, ["be0bf26ab0d88811", "5ed8e447edfbbd1f"]),
+    (FamilyId::Qwen4Moe, ["6745ede80de197bd", "fba3459eb56ca6c5"]),
+    (FamilyId::FlashNext, ["0fcdd7488abc5726", "86ef0eb2f1baef36"]),
+    (FamilyId::Unknown, ["be0bf26ab0d88811", "886fe99ca527880d"]),
 ];
 
 #[test]

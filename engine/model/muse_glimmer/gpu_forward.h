@@ -7,6 +7,7 @@
 #include "gpu_exl3.h"
 #include "gpu_kernels.h"
 #include "gpu_spec_attn_gqa4.h"
+#include "gpu_vision_attention.h"
 
 #include <algorithm>
 #include <array>
@@ -178,7 +179,7 @@ inline void EnqueueMuseForwardSingleBody(
     bool bf16_act, hipStream_t stream, ForwardLogitsMode logits_mode,
     MuseVerifyStaging* stage, MuseDFlashTapBuffer taps,
     const dflash::TreePaths* d_tree, bool force_exact,
-    const int* pos_dev, const SlotMeta8* meta_dev, int graph_kv_splits) {
+    const int* pos_dev, const SlotMeta8* meta_dev, int graph_kv_splits, std::span<const VisionSpan> images = {}) {
   const auto& g = dw.geom;
   const bool exact = force_exact || crucible::NumericsExact();
   const float attn_scale = g.qk_scale_factor / std::sqrt(float(g.head_dim));
@@ -186,6 +187,10 @@ inline void EnqueueMuseForwardSingleBody(
 
   MuseEmbedKernel<<<R, 256, 0, stream>>>(
       ws.tokens, dw.embed_tokens, g.hidden, g.rms_norm_eps, /*apply_embed_norm=*/true, bf16_act, ws.residual);
+  for (const auto& image : images) {
+    HIP_OK(hipMemcpyAsync(ws.residual + image.offset * g.hidden, image.rows.data(), image.rows.size_bytes(),
+                          hipMemcpyHostToDevice, stream));
+  }
   MuseRmsNormKernel<<<R, 256, 0, stream>>>(
       ws.residual, dw.layers[0].input_norm, g.hidden, g.rms_norm_eps, /*centered=*/true, bf16_act, ws.h);
   HIP_OK(hipGetLastError());
@@ -366,13 +371,25 @@ inline void EnqueueMuseForwardSingleBody(
   HIP_OK(hipGetLastError());
 }
 
+// Keep the original IDs for the prefix, penalties and raw DFlash2 anchors. Mask only the
+// target lookup buffer, before graph replay. Prefill spans replace those rows directly.
+inline void UploadTargetTokens(MuseDeviceWorkspace& ws, std::span<const int> tokens, hipStream_t stream,
+                               bool has_images = false) {
+  HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), tokens.size_bytes(), hipMemcpyHostToDevice, stream));
+  if (!ws.vision || has_images) return;
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    if (ws.vision->TargetToken(tokens[i]) != tokens[i]) HIP_OK(hipMemsetD32Async(ws.tokens + i, 0, 1, stream));
+  }
+}
+
 inline void EnqueueMuseForwardSingle(
     const MuseDeviceWeights& dw, std::span<const int> tokens, MuseDeviceState& st, MuseDeviceWorkspace& ws,
     bool bf16_act, hipStream_t stream, ForwardLogitsMode logits_mode,
     MuseVerifyStaging* stage = nullptr, MuseDFlashTapBuffer taps = {},
     const dflash::TreePaths* tree = nullptr, bool force_exact = false,
-    MuseForwardGraphs* graphs = nullptr) {
+    MuseForwardGraphs* graphs = nullptr, std::span<const VisionSpan> images = {}) {
   const auto& g = dw.geom;
+  CheckVisionSpans(images, tokens, g.hidden);
   const int R = int(tokens.size());
   if (R <= 0 || R > ws.max_tokens) throw std::invalid_argument("muse_glimmer: token count exceeds workspace");
   if (logits_mode == ForwardLogitsMode::kAllRows && R > ws.max_logit_rows) {
@@ -406,14 +423,15 @@ inline void EnqueueMuseForwardSingle(
 
   const bool exact = force_exact || crucible::NumericsExact();
 
-  HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), size_t(R) * sizeof(int), hipMemcpyHostToDevice, stream));
+  UploadTargetTokens(ws, tokens, stream, !images.empty());
   const dflash::TreePaths* d_tree = nullptr;
   if (tree) {
     HIP_OK(hipMemcpyAsync(ws.tree_paths, tree, sizeof(dflash::TreePaths), hipMemcpyHostToDevice, stream));
     d_tree = ws.tree_paths;
   }
 
-  if (graphs && !exact && R <= kMaxGraphRowsPerSlot && (stage != nullptr || R == 1)) {
+  // A captured host copy would outlive this request, even for a one-row image chunk.
+  if (images.empty() && graphs && !exact && R <= kMaxGraphRowsPerSlot && (stage != nullptr || R == 1)) {
     HIP_OK(hipMemsetD32Async(ws.pos_dev, uint32_t(pos0), 1, stream));
     const SlotMeta8* meta_dev = nullptr;
     if (stage != nullptr) {
@@ -477,7 +495,7 @@ inline void EnqueueMuseForwardSingle(
     HIP_OK(hipGraphLaunch(entry->handle, stream));
   } else {
     EnqueueMuseForwardSingleBody(dw, R, pos0, st, ws, bf16_act, stream, logits_mode, stage, taps,
-                                 d_tree, force_exact, nullptr, nullptr, -1);
+                                 d_tree, force_exact, nullptr, nullptr, -1, images);
   }
 
   if (stage) {
@@ -494,8 +512,8 @@ inline std::vector<float> ForwardTokensGpu(
     bool bf16_act, hipStream_t stream, ForwardLogitsMode logits_mode = ForwardLogitsMode::kLastRowOnly,
     MuseVerifyStaging* stage = nullptr, MuseDFlashTapBuffer taps = {},
     const dflash::TreePaths* tree = nullptr, bool force_exact = false,
-    MuseForwardGraphs* graphs = nullptr) {
-  EnqueueMuseForwardSingle(dw, tokens, st, ws, bf16_act, stream, logits_mode, stage, taps, tree, force_exact, graphs);
+    MuseForwardGraphs* graphs = nullptr, std::span<const VisionSpan> images = {}) {
+  EnqueueMuseForwardSingle(dw, tokens, st, ws, bf16_act, stream, logits_mode, stage, taps, tree, force_exact, graphs, images);
   // Sleep before sync or pageable D2H copy on long prompt passes so the CPU yields package power to the GPU.
   ws.pass_wait.Sleep(stream);
   if (logits_mode == ForwardLogitsMode::kSkipLogits) {
@@ -661,7 +679,7 @@ inline void EnqueueMuseForwardSlots(
 
   const bool exact = force_exact || crucible::NumericsExact();
 
-  HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), size_t(R) * sizeof(int), hipMemcpyHostToDevice, stream));
+  UploadTargetTokens(ws, tokens, stream);
   const dflash::TreePaths* d_trees = nullptr;
   if (trees) {
     HIP_OK(hipMemcpyAsync(ws.tree_paths, trees->data(), size_t(B) * sizeof(dflash::TreePaths),
@@ -1194,6 +1212,249 @@ inline std::vector<int> ProposeDFlashBlockGpu(
   if (opt.cand_ids) *opt.cand_ids = std::move(cands[0]);
   if (opt.q_rows) *opt.q_rows = std::move(qrows[0]);
   return std::move(res[0]);
+}
+
+// ---- Image encoder ---------------------------------------------------------------------------
+
+__global__ void __launch_bounds__(256) VisionPatchKernel(const uint8_t* rgb, const VisionPatch* order,
+                                                          int cols, float* patches) {
+  constexpr int p = VisionGeometry::patch, plane = VisionGeometry::patch_dim / 2;
+  const int row = int(blockIdx.x), r = order[row].raster;
+  const int start = (r / cols * cols * p + r % cols) * p;
+  for (int i = int(threadIdx.x); i < plane; i += 256) {
+    const int px = start + (i / p % p) * cols * p + i % p;
+    const float value = (float(rgb[3 * px + i / (p * p)]) * (1.0f / 255.0f) - 0.5f) * 2.0f;
+    patches[row * plane * 2 + i] = value;
+    patches[row * plane * 2 + plane + i] = value;
+  }
+}
+
+__global__ void __launch_bounds__(256) VisionPositionKernel(float* x, const float* table, int d,
+                                                             const VisionPatch* order) {
+  const auto& p = order[blockIdx.x];
+  for (int j = int(threadIdx.x); j < d; j += 256) {
+    float pos = 0;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) pos = fmaf(p.weight[t], table[p.position[t] * d + j], pos);
+    x[blockIdx.x * d + j] += pos;
+  }
+}
+
+// LayerNorm uses the population variance. Only the final perception RMSNorm omits centering and gain.
+__global__ void __launch_bounds__(256) VisionNormKernel(const float* x, const float* gain, const float* bias,
+                                                         int d, float* y) {
+  __shared__ float scratch[8];
+  const int tid = int(threadIdx.x), base = int(blockIdx.x) * d;
+  float mean = 0, sum = 0;
+  if (gain) {
+    for (int j = tid; j < d; j += 256) mean += x[base + j];
+    mean = MuseBlockSum256(mean, scratch) / float(d);
+  }
+  for (int j = tid; j < d; j += 256) {
+    const float t = x[base + j] - mean;
+    sum = fmaf(t, t, sum);
+  }
+  const float inv = rsqrtf(MuseBlockSum256(sum, scratch) / float(d) + VisionGeometry::eps);
+  for (int j = tid; j < d; j += 256) {
+    const float t = (x[base + j] - mean) * inv;
+    y[base + j] = gain ? fmaf(t, gain[j], bias[j]) : t;
+  }
+}
+
+__global__ void __launch_bounds__(256) VisionQkvKernel(float* q, float* k, float* v, const float* qb,
+    const float* kb, const float* vb, const VisionPatch* order, int cols, int d, int dim) {
+  const int row = int(blockIdx.x), half = dim / 2;
+  const int raster = order[row].raster;
+  for (int j = int(threadIdx.x); j < d / 2; j += 256) {
+    const int i = j % half, col = j / half * dim + i, a = row * d + col, b = a + half;
+    const int pos = 1 + (i < dim / 4 ? raster % cols : raster / cols);
+    const float angle = float(pos) / powf(VisionGeometry::theta, float(i % (dim / 4)) / (dim / 4));
+    float c, s;
+    sincosf(angle, &s, &c);
+    const float qa = q[a] + qb[col], qz = q[b] + qb[col + half];
+    const float ka = k[a] + kb[col], kz = k[b] + kb[col + half];
+    q[a] = qa * c - qz * s;
+    q[b] = qz * c + qa * s;
+    k[a] = ka * c - kz * s;
+    k[b] = kz * c + ka * s;
+    v[a] += vb[col];
+    v[b] += vb[col + half];
+  }
+}
+
+// One wave owns a query and a head. Online softmax avoids a quadratic score allocation.
+template<int Parts>
+__global__ void __launch_bounds__(128) VisionAttentionKernel(const float* q, const float* k, const float* values,
+    const VisionPatch* order, int patches, int heads, bool full, float* output) {
+  constexpr int dim = Parts * 32;
+  const int wave = int(blockIdx.x) * 4 + int(threadIdx.x) / 32, lane = int(threadIdx.x) & 31;
+  const int row = wave / heads, col = wave % heads * dim + lane;
+  if (row >= patches) return;
+  const int first = full ? 0 : order[row].begin, last = full ? patches : order[row].end;
+  const float scale = rsqrtf(float(dim));
+  float query[Parts], acc[Parts] = {};
+#pragma unroll
+  for (int t = 0; t < Parts; ++t) query[t] = q[wave * dim + t * 32 + lane];
+  float peak = -INFINITY, sum = 0;
+  for (int j = first; j < last; ++j) {
+    const int base = j * heads * dim + col;
+    float dot = 0;
+#pragma unroll
+    for (int t = 0; t < Parts; ++t) dot = fmaf(query[t], k[base + t * 32], dot);
+    const float score = crucible::WaveSum(dot) * scale;
+    const float next = fmaxf(peak, score);
+    const float keep = __expf(peak - next), weight = __expf(score - next);
+    peak = next;
+    sum = fmaf(sum, keep, weight);
+#pragma unroll
+    for (int t = 0; t < Parts; ++t) acc[t] = fmaf(values[base + t * 32], weight, keep * acc[t]);
+  }
+#pragma unroll
+  for (int t = 0; t < Parts; ++t) output[wave * dim + t * 32 + lane] = acc[t] / sum;
+}
+
+__global__ void __launch_bounds__(256) VisionEpilogueKernel(float* x, const float* bias, int d, int n, float* residual) {
+  const int i = int(blockIdx.x) * 256 + int(threadIdx.x);
+  if (i >= n) return;
+  const float val = x[i] + (bias ? bias[i % d] : 0.0f);
+  if (residual) residual[i] += val;
+  else x[i] = val * (0.5f * (1.0f + erff(val * 0.7071067811865475f)));
+}
+
+__global__ void __launch_bounds__(256) VisionShuffleKernel(const float* x, const VisionPatch* order,
+                                                            int cols, int d, float* y) {
+  const int i = int(blockIdx.x), raster = order[i].raster;
+  const int row = raster / cols, c = raster % cols;
+  const int token = row / 2 * (cols / 2) + c / 2;
+  const int start = token * 4 * d + (row % 2) * 2 + c % 2;
+  for (int j = int(threadIdx.x); j < d; j += 256) y[start + j * 4] = x[i * d + j];
+}
+
+// Fuse the vision MLP when the target has room for the up input and either weight matrix.
+// The down panel fits in the MLP buffer: rounding 192 or more rows to 128 needs less than twice the rows.
+inline void LaunchVisionGeluPanel(const MuseLinearRef& up, const float* x, int rows, const float* bias,
+                                  const __half* down_scale, __half* scratch, uint16_t* tile,
+                                  uint16_t* panel, hipStream_t stream) {
+  MusePanelInScales4 scales{};
+  scales.count = 1;
+  scales.in_scales[0] = up.suh;
+  MusePackPanelBatchKernel<<<dim3(up.in_dim / 128, MusePanelRows(rows) / 16), 256, 0, stream>>>(
+      x, scales, reinterpret_cast<crucible::U32x4*>(scratch), up.in_dim, rows);
+  HIP_OK(hipGetLastError());
+  LaunchMuseExpand(up.tiles, up.k, up.front_s, up.in_dim, up.out_dim, tile, stream);
+  const int blocks = ((rows + 255) / 256) * (up.out_dim / 128);
+  VisionGeluPanelKernel<<<blocks, 256, 0, stream>>>(reinterpret_cast<const uint16_t*>(scratch), tile, up.svh,
+      panel, up.out_dim, up.in_dim, rows, bias, down_scale);
+  HIP_OK(hipGetLastError());
+}
+
+inline bool TryVisionMlpPanel(const GpuVisionWeights::Layer& l, VisionWorkspace& buf, MuseDeviceWorkspace& ws,
+                              int rows, bool exact, hipStream_t stream) {
+  if (exact || rows < 192 || crucible::NumericsExact()) return false;
+  auto fits = [&](const MuseLinearRef& p) {
+    return p.IsExl3() && IsMuseFrontExl3K(p.k) && p.front_s > 0 &&
+           size_t(p.in_dim) * p.out_dim * sizeof(uint16_t) <= ws.exl3_fp16_arena.capacity;
+  };
+  const auto& down = l.down;
+  if (!fits(l.up) || !fits(down) || size_t(MusePanelRows(rows)) * l.up.in_dim > ws.exl3_xh_cap_halves) {
+    return false;
+  }
+  auto* tile = reinterpret_cast<uint16_t*>(ws.exl3_fp16_arena.base);
+  auto* panel = reinterpret_cast<uint16_t*>(buf.tmp);
+  LaunchVisionGeluPanel(l.up, buf.norm, rows, l.ub, down.suh, ws.exl3_xh, tile, panel, stream);
+  LaunchMuseExpandTileProduct(down.tiles, down.svh, down.k, down.front_s, down.in_dim, down.out_dim,
+                              down.out_dim, rows, panel, tile, buf.norm, stream);
+  return true;
+}
+
+inline std::vector<float> EncodeVisionGpu(const VisionDeviceWeights& device, VisionWorkspace& buf,
+    MuseDeviceWorkspace& ws, int height, int width, std::span<const uint8_t> rgb, hipStream_t stream,
+    bool exact = false) {
+  const auto& w = device.tower;
+  const auto& v = w.geom;
+  const VisionGrid grid(height, width);
+  const int n = grid.patches, d = v.hidden, rows = grid.tokens;
+  if (v != buf.geom || n > buf.patches || rgb.size() != grid.Bytes()) {
+    throw std::invalid_argument("muse_glimmer: invalid image or vision workspace");
+  }
+  const auto order = VisionWindows(grid, v);
+  std::vector<float> result(size_t(rows) * v.text);
+  HIP_OK(hipMemcpyAsync(buf.rgb, rgb.data(), rgb.size(), hipMemcpyHostToDevice, stream));
+  HIP_OK(hipMemcpyAsync(buf.order, order.data(), order.size() * sizeof(VisionPatch), hipMemcpyHostToDevice, stream));
+  auto linear = [&](const MuseLinearRef& lin, const float* x, int count, float* y) {
+    // Reuse the target's reserved tile only when it fits. Never resize an arena used by a captured graph.
+    auto* tile = size_t(lin.in_dim) * lin.out_dim * sizeof(uint16_t) <= ws.exl3_fp16_arena.capacity
+                     ? reinterpret_cast<uint16_t*>(ws.exl3_fp16_arena.base) : nullptr;
+    LaunchMuseLinear(lin, x, count, y, 0, ws.exl3_xh, ws.exl3_xh_cap_halves, ws.exl3_partial,
+                     ws.exl3_partial_cap_floats, stream, exact, ws.exl3_done, ws.exl3_done_cap, tile);
+  };
+  auto norm = [&](const GpuVisionWeights::Norm& ln, float* y) {
+    VisionNormKernel<<<n, 256, 0, stream>>>(buf.x, ln.weight, ln.bias, d, y);
+    HIP_OK(hipGetLastError());
+  };
+  auto finish = [&](float* x, const float* bias, int count, int cols, float* residual = nullptr) {
+    const int elems = count * cols;
+    VisionEpilogueKernel<<<(elems + 255) / 256, 256, 0, stream>>>(x, bias, cols, elems, residual);
+    HIP_OK(hipGetLastError());
+  };
+  VisionPatchKernel<<<n, 256, 0, stream>>>(buf.rgb, buf.order, grid.cols, buf.tmp);
+  HIP_OK(hipGetLastError());
+  if (w.patch.dense_w && d % 32 == 0) {
+    VisionPatchLinearKernel<<<dim3(d / 32, (n + 7) / 8), 256, 0, stream>>>(buf.tmp, w.patch.dense_w, n, d, buf.x);
+    HIP_OK(hipGetLastError());
+  } else {
+    linear(w.patch, buf.tmp, n, buf.x);
+  }
+  VisionPositionKernel<<<n, 256, 0, stream>>>(buf.x, w.positions, d, buf.order);
+  HIP_OK(hipGetLastError());
+  norm(w.pre, buf.x);
+  float* q = buf.tmp;
+  float* k = q + n * d;
+  float* values = k + n * d;
+  for (int i = 0; i < v.layers; ++i) {
+    const auto& l = w.layers[i];
+    norm(l.norm1, buf.norm);
+    linear(l.q, buf.norm, n, q);
+    linear(l.k, buf.norm, n, k);
+    linear(l.v, buf.norm, n, values);
+    VisionQkvKernel<<<n, 256, 0, stream>>>(q, k, values, l.qb, l.kb, l.vb, buf.order, grid.cols, d, v.HeadDim());
+    HIP_OK(hipGetLastError());
+    if (v.HeadDim() == vision::kDim) {
+      // QKV stay live until attention finishes. Reuse the unused tail of the MLP buffer for packed KV.
+      const size_t used = size_t(3) * n * d;
+      vision::LaunchAttention(q, k, values, buf.order, n, v.q_heads, v.Full(i), buf.tmp + used,
+                              buf.tmp_bytes - used * sizeof(float), buf.norm, exact, stream);
+    } else {
+      VisionAttentionKernel<1><<<(n * v.q_heads + 3) / 4, 128, 0, stream>>>(
+          q, k, values, buf.order, n, v.q_heads, v.Full(i), buf.norm);
+      HIP_OK(hipGetLastError());
+    }
+    linear(l.output, buf.norm, n, buf.tmp);
+    finish(buf.tmp, l.ob, n, d, buf.x);
+    norm(l.norm2, buf.norm);
+    if (!TryVisionMlpPanel(l, buf, ws, n, exact, stream)) {
+      linear(l.up, buf.norm, n, buf.tmp);
+      finish(buf.tmp, l.ub, n, v.intermediate);
+      linear(l.down, buf.tmp, n, buf.norm);
+    }
+    finish(buf.norm, l.db, n, d, buf.x);
+  }
+  norm(w.post, buf.norm);
+  VisionShuffleKernel<<<n, 256, 0, stream>>>(buf.norm, buf.order, grid.cols, d, buf.tmp);
+  HIP_OK(hipGetLastError());
+  linear(w.fc1, buf.tmp, rows, buf.x);
+  finish(buf.x, nullptr, rows, v.projector);
+  linear(w.fc2, buf.x, rows, buf.tmp);
+  finish(buf.tmp, nullptr, rows, v.projector);
+  linear(w.projection, buf.tmp, rows, buf.x);
+  VisionNormKernel<<<rows, 256, 0, stream>>>(buf.x, nullptr, nullptr, v.text, buf.x);
+  HIP_OK(hipGetLastError());
+  HIP_OK(hipMemcpyAsync(result.data(), buf.x, result.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+  HIP_OK(hipStreamSynchronize(stream));
+  if (std::ranges::any_of(result, [](float x) { return !std::isfinite(x); })) {
+    throw std::runtime_error("muse_glimmer: nonfinite image embeddings");
+  }
+  return result;
 }
 
 }  // namespace crucible::muse_glimmer

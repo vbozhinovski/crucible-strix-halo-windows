@@ -11,7 +11,63 @@
 #include <stdlib.h>
 #include <string.h>
 
-static int wic_decode_rgba(const unsigned char *bytes, size_t size,
+static int wic_probe_info(const unsigned char *bytes, size_t size,
+                          unsigned *out_w, unsigned *out_h, int *has_alpha) {
+    HRESULT hr;
+    IWICImagingFactory *factory = NULL;
+    IWICStream *stream = NULL;
+    IWICBitmapDecoder *decoder = NULL;
+    IWICBitmapFrameDecode *frame = NULL;
+    UINT w = 0, h = 0;
+    WICPixelFormatGUID src_fmt;
+    int ok = 0;
+    HRESULT co_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+
+    hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+                          &IID_IWICImagingFactory, (void **)&factory);
+    if (FAILED(hr) || !factory) goto done;
+
+    hr = IWICImagingFactory_CreateStream(factory, &stream);
+    if (FAILED(hr) || !stream) goto done;
+
+    hr = IWICStream_InitializeFromMemory(stream, (BYTE *)bytes, (DWORD)size);
+    if (FAILED(hr)) goto done;
+
+    hr = IWICImagingFactory_CreateDecoderFromStream(
+        factory, (IStream *)stream, NULL, WICDecodeMetadataCacheOnDemand, &decoder);
+    if (FAILED(hr) || !decoder) goto done;
+
+    hr = IWICBitmapDecoder_GetFrame(decoder, 0, &frame);
+    if (FAILED(hr) || !frame) goto done;
+
+    hr = IWICBitmapFrameDecode_GetSize(frame, &w, &h);
+    if (FAILED(hr) || w == 0 || h == 0) goto done;
+
+    if (has_alpha) {
+        *has_alpha = 1;
+        if (SUCCEEDED(IWICBitmapFrameDecode_GetPixelFormat(frame, &src_fmt))) {
+            if (IsEqualGUID(&src_fmt, &GUID_WICPixelFormat24bppRGB) ||
+                IsEqualGUID(&src_fmt, &GUID_WICPixelFormat24bppBGR) ||
+                IsEqualGUID(&src_fmt, &GUID_WICPixelFormat8bppGray)) {
+                *has_alpha = 0;
+            }
+        }
+    }
+
+    *out_w = w;
+    *out_h = h;
+    ok = 1;
+
+done:
+    if (frame) IWICBitmapFrameDecode_Release(frame);
+    if (decoder) IWICBitmapDecoder_Release(decoder);
+    if (stream) IWICStream_Release(stream);
+    if (factory) IWICImagingFactory_Release(factory);
+    if (SUCCEEDED(co_hr)) CoUninitialize();
+    return ok;
+}
+
+static int wic_decode_rgba(const unsigned char *bytes, size_t size, uint64_t max_pixels,
                            unsigned *out_w, unsigned *out_h,
                            unsigned char **out_rgba, int *has_alpha) {
     HRESULT hr;
@@ -45,6 +101,7 @@ static int wic_decode_rgba(const unsigned char *bytes, size_t size,
 
     hr = IWICBitmapFrameDecode_GetSize(frame, &w, &h);
     if (FAILED(hr) || w == 0 || h == 0) goto done;
+    if (max_pixels > 0 && (uint64_t)w * (uint64_t)h > max_pixels) goto done;
 
     if (has_alpha) {
         *has_alpha = 1;
@@ -120,7 +177,7 @@ long pil_jpeg_decode(pil_jpeg *ctx, const unsigned char *buf, size_t bytes, int 
         *errcode = -2;
         return -1;
     }
-    if (!wic_decode_rgba(buf, bytes, &w, &h, &rgba, NULL)) {
+    if (!wic_decode_rgba(buf, bytes, 0, &w, &h, &rgba, NULL)) {
         *errcode = -2;
         return -1;
     }
@@ -155,10 +212,16 @@ typedef struct {
     unsigned char *pixels;
 } pil_webp;
 
-pil_webp *pil_webp_new(const unsigned char *bytes, size_t size) {
+int pil_webp_probe(const unsigned char *bytes, size_t size,
+                   unsigned *width, unsigned *height, int *rgba) {
+    if (!bytes || size == 0 || !width || !height || !rgba) return 0;
+    return wic_probe_info(bytes, size, width, height, rgba);
+}
+
+pil_webp *pil_webp_new(const unsigned char *bytes, size_t size, uint64_t max_pixels) {
     pil_webp *webp = (pil_webp *)calloc(1, sizeof(pil_webp));
     if (!webp) return NULL;
-    if (!wic_decode_rgba(bytes, size, &webp->width, &webp->height, &webp->pixels, &webp->rgba)) {
+    if (!wic_decode_rgba(bytes, size, max_pixels, &webp->width, &webp->height, &webp->pixels, &webp->rgba)) {
         free(webp);
         return NULL;
     }

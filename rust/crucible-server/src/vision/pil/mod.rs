@@ -13,6 +13,7 @@ pub mod convert;
 mod ffi;
 pub mod gif;
 pub mod jpeg;
+mod orientation;
 pub mod png;
 pub mod resample;
 pub mod unpack;
@@ -140,6 +141,14 @@ impl Im {
         Ok(im)
     }
 
+    /// Fallible clone of an image buffer so callers avoid infallible Vec growth on large pixels.
+    pub fn try_clone(&self) -> Res<Im> {
+        let mut data = Vec::new();
+        data.try_reserve_exact(self.data.len()).map_err(|_| PilError::Fail("out of memory".into()))?;
+        data.extend_from_slice(&self.data);
+        Ok(Im { mode: self.mode, xsize: self.xsize, ysize: self.ysize, data, palette: self.palette.clone() })
+    }
+
     pub fn linesize(&self) -> usize {
         self.xsize * self.mode.pixelsize()
     }
@@ -233,16 +242,37 @@ pub struct Opened<'a> {
 enum Loader<'a> {
     Png(png::PngFile<'a>),
     Jpeg(jpeg::JpegFile<'a>),
-    Webp(webp::WebpFile),
+    Webp(webp::WebpFile<'a>),
     Gif(gif::GifFile<'a>),
     Bmp(bmp::BmpFile<'a>),
 }
 
 impl Opened<'_> {
+    pub(super) fn is_animated(&self, raw: &[u8]) -> bool {
+        match &self.loader {
+            Loader::Png(file) => file.is_animated,
+            Loader::Gif(file) => file.has_second_frame(),
+            // In an extended WebP header bit 1 of the VP8X flags denotes animation.
+            Loader::Webp(_) => raw.get(12..16) == Some(b"VP8X") && raw.get(20).is_some_and(|flags| flags & 2 != 0),
+            Loader::Jpeg(_) | Loader::Bmp(_) => false,
+        }
+    }
+
     /// image.load()
     pub fn load(self) -> Res<Loaded> {
         match self.loader {
             Loader::Png(file) => file.load(),
+            Loader::Jpeg(file) => file.load(),
+            Loader::Webp(file) => file.load(),
+            Loader::Gif(file) => file.load(),
+            Loader::Bmp(file) => file.load(),
+        }
+    }
+
+    /// image.load() charging PNG post-IDAT text/profile chunks against a shared request budget.
+    pub fn load_with_text_budget(self, text_budget: &mut usize) -> Res<Loaded> {
+        match self.loader {
+            Loader::Png(file) => file.load_with_text_budget(text_budget),
             Loader::Jpeg(file) => file.load(),
             Loader::Webp(file) => file.load(),
             Loader::Gif(file) => file.load(),
@@ -265,15 +295,24 @@ pub fn bomb_check(width: usize, height: usize, max_image_pixels: u64) -> Res<()>
 /// A plugin that raises SyntaxError (or IndexError, TypeError, struct.error) lets the next format try; the five
 /// accept functions never match the same prefix, so the first match decides. Every other exception ends the open.
 pub fn open(raw: &[u8], max_image_pixels: u64) -> Res<Opened<'_>> {
+    let mut budget = png::MAX_TEXT_MEMORY;
+    open_with_text_budget(raw, max_image_pixels, &mut budget)
+}
+
+pub fn open_with_text_budget<'a>(
+    raw: &'a [u8],
+    max_image_pixels: u64,
+    text_budget: &mut usize,
+) -> Res<Opened<'a>> {
     let prefix = &raw[..raw.len().min(16)];
     let (width, height, mode, loader) = if png::accept(prefix) {
-        let file = png::PngFile::open(raw, max_image_pixels)?;
+        let file = png::PngFile::open_with_text_budget(raw, max_image_pixels, text_budget)?;
         (file.width, file.height, file.mode, Loader::Png(file))
     } else if jpeg::accept(prefix) {
         let file = jpeg::JpegFile::open(raw)?;
         (file.width, file.height, file.mode, Loader::Jpeg(file))
     } else if webp::accept(prefix) {
-        let file = webp::WebpFile::open(raw)?;
+        let file = webp::WebpFile::open(raw, max_image_pixels)?;
         (file.width, file.height, file.mode, Loader::Webp(file))
     } else if gif::accept(prefix) {
         let file = gif::GifFile::open(raw, max_image_pixels)?;

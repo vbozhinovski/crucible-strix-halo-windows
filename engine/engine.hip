@@ -17,6 +17,7 @@
 #include "model/flashnext/model.h"
 #include "model/flashnext/prefill_wide.h"
 #include "runtime/qsa_kv_slab.h"
+#include "runtime/paged_spill_identity.h"
 #include "switches.h"
 #include "compat/meminfo.h"
 #include "runtime/bounds.h"
@@ -336,36 +337,27 @@ class Engine {
   }
 
   std::string PagedSpillIdentityKey(const std::string& checkpoint, bool vision) const {
-    const char* abl_path = crucible::SwitchText("CRUCIBLE_ABLATE");
-    std::string abl_sha;
-    if (abl_path && *abl_path) {
-      std::ifstream in(abl_path, std::ios::binary);
-      if (in) {
-        Sha256 sha;
-        char buf[8192];
-        while (in.read(buf, sizeof(buf)) || in.gcount() > 0) {
-          sha.Update(reinterpret_cast<const uint8_t*>(buf), static_cast<size_t>(in.gcount()));
-        }
-        abl_sha = sha.HexDigest();
-      }
-    }
-    std::ostringstream oss;
-    oss << "qwen4-kv-v1|arch=" << kModelArch << "|layers=" << kLayers << "|hidden=" << kHidden
-        << "|ckpt=" << checkpoint << "|fp8=" << (m_.native_fp8_bf16 ? 1 : 0)
-        << "|exact=" << (NumericsExact() ? 1 : 0) << "|kvl=" << qsa_kv_layout_
-        << "|pool_bf16=" << (qsa_pool_bf16_ ? 1 : 0)
-        << "|gdn_bf16=" << (gdn_state_bf16_ ? 1 : 0)
-        << "|rope_start=" << RopeModeName(rope_.start)
-        << "|rope_forced=" << (rope_.Forced() ? 1 : 0)
-        << "|moe_k=" << moe_routing_.top_k
-        << "|moe_anorm=" << (moe_routing_.alpha_norm ? 1 : 0)
-        << "|abl_req=" << (abl_request_ ? 1 : 0)
-        << "|abl_sha=" << abl_sha << "|lora_sha=" << lm_head_lora_.sha256
-        << "|vision=" << (vision ? 1 : 0);
-    // A long union uses 32-key steps, not the old per-row reduction. Never
-    // restore its recurrent state or K/V across that arithmetic change.
-    if (pf_qsa_union_.list && !NumericsExact()) oss << "|qsa_union=long";
-    return oss.str();
+    crucible::PagedSpillIdentityInput in;
+    in.arch = kModelArch;
+    in.layers = kLayers;
+    in.hidden = kHidden;
+    in.checkpoint = checkpoint;
+    in.environ_list = crucible::SwitchEnvironment();
+    in.prefill_rows = prefill_rows_;
+    in.native_fp8_bf16 = m_.native_fp8_bf16;
+    in.numerics_exact = NumericsExact();
+    in.qsa_kv_layout = qsa_kv_layout_;
+    in.qsa_pool_bf16 = qsa_pool_bf16_;
+    in.gdn_state_bf16 = gdn_state_bf16_;
+    in.rope_start = rope_.start;
+    in.rope_forced = rope_.Forced();
+    in.moe_top_k = moe_routing_.top_k;
+    in.moe_alpha_norm = moe_routing_.alpha_norm;
+    in.abl_request = abl_request_;
+    in.lm_head_lora_sha256 = lm_head_lora_.sha256;
+    in.vision = vision;
+    in.qsa_union_long = pf_qsa_union_.list != nullptr;
+    return crucible::BuildPagedSpillIdentityKey(in);
   }
 
   void ConfigurePagedKvPool(QsaKvPoolOptions opts) {
@@ -415,8 +407,10 @@ class Engine {
           }
           return FoldSequenceSlabPendingGdn(host_buf, s, SequenceState::PendBytes(), fold_rows, was_bf16);
         },
-        [this](int dst_slot, int src_slot) { return CopyPagedSlotState(dst_slot, src_slot); });
+        [this](int dst_slot, int src_slot) { return CopyPagedSlotState(dst_slot, src_slot); },
+        [this](int slot, uint8_t* host_buf, size_t token_pos) { return SavePagedCut(slot, host_buf, token_pos); });
     paged_kv_ctrl_ = std::make_unique<QsaUnifiedKvController>(*paged_kv_slab_, opts);
+    AllocatePagedCut();
 
     for (int slot = 0; slot < opts.max_slots; ++slot) {
       SequenceState& s = *sequences_[size_t(slot)];
@@ -443,33 +437,7 @@ class Engine {
   // ForkSlot). The bytes and the flags go verbatim: a lazy GDN scale stays lazy, so the first decode row of each slot
   // materializes it as a cold run does. The raw ring holds the keys of the open 4-row group, which no page has yet.
   // Every check comes before the first write. The copies run on the null stream, in order with the passes around them.
-  bool CopyPagedSlotState(int dst_slot, int src_slot) {
-    if (dst_slot == src_slot) return false;
-    SequenceState& dst = *sequences_.at(size_t(dst_slot));
-    const SequenceState& src = *sequences_.at(size_t(src_slot));
-    const auto rows = src.retained.Fields();
-    if (rows[0] != rows[1] || rows[0] != src.hist.size() || src.hist.empty() || src.rope_mode != dst.rope_mode ||
-        !src.borrowed_qsa_layers.empty() || !src.borrowed_gdn_layers.empty() || !dst.borrowed_qsa_layers.empty() ||
-        !dst.borrowed_gdn_layers.empty() || !src.FixedSlabBytes() || src.FixedSlabBytes() != dst.FixedSlabBytes())
-      return false;
-    std::vector<std::pair<float*, const float*>> rings;
-    for (const auto& [layer, cache] : src.qc) {
-      if (QsaUnifiedKvSlab::TrunkQsaIndex(layer) < 0) continue;
-      const auto found = dst.qc.find(layer);
-      if (found == dst.qc.end() || cache.raw_slots != kQsaRawSlots || found->second.raw_slots != kQsaRawSlots) return false;
-      rings.emplace_back(found->second.ik_raw, cache.ik_raw);
-    }
-    HIP_OK(hipMemcpyAsync(const_cast<uint8_t*>(dst.FixedSlabBase()), src.FixedSlabBase(), src.FixedSlabBytes(),
-                          hipMemcpyDeviceToDevice, 0));
-    for (const auto& [to, from] : rings)
-      HIP_OK(hipMemcpyAsync(to, from, size_t(kQsaRawSlots) * kQsaRawDim * sizeof(float), hipMemcpyDeviceToDevice, 0));
-    dst.gdn_lazy = src.gdn_lazy;
-    dst.gdn_bf16 = src.gdn_bf16;
-    dst.gdn_bf16_unknown = src.gdn_bf16_unknown;
-    dst.hist = src.hist;
-    dst.retained = src.retained;
-    return true;
-  }
+  bool CopyPagedSlotState(int dst_slot, int src_slot);
 
   void RestorePagedPrefixState(int slot, std::span<const int> prefix_tokens) {
     SequenceState& s = *sequences_.at(size_t(slot));
@@ -1597,6 +1565,13 @@ class Engine {
     pf_join_ = std::move(spec);
     pf_join_set_ = true;
   }
+  // x4-tail with paged KV (paged_slot_state.inc): the next launch of the active stream copies its fixed state at the cut
+  // that ends at `token_pos`, and SavePagedCut gives that copy as the checkpoint of the page boundary.
+  bool PagedCutAvailable() const;
+  std::vector<crucible::PrefillCutCopy> PagedCutCopies(size_t token_pos);
+  bool SavePagedCut(int slot, uint8_t* host_buf, size_t token_pos);
+  size_t PagedCutBytes() const;  // the device bytes of that copy, for the memory plan (0: the engine holds none)
+  void AllocatePagedCut();
   // PrefillRows() trunk stacks for MTP prompt pairing (nullptr without prefill).
   float* PromptStacks() const { return pf_prompt_stacks_; }
 
@@ -2299,16 +2274,18 @@ class Engine {
     }
   }
 
-  // y is in abl_y_; post_ holds the inject gates of the current HC read.
-  void AblateWrite(const float* ab, int rank, float* H, int ldh, int R) {
+  // y is in abl_y_; post_ holds the inject gates of the current HC read. h_fp16: H is the fp16 stream of a bulk prefill.
+  void AblateWrite(const float* ab, int rank, float* H, int ldh, int R, bool h_fp16 = false) {
     CheckAblRows(R);
-    if (rank == 2) LaunchAblateWriteRank2(R, abl_y_, ab, post_, H, ldh, abl_now_.stock);
+    if (h_fp16) AblateWriteFp16(ab, rank, H, ldh, R);
+    else if (rank == 2) LaunchAblateWriteRank2(R, abl_y_, ab, post_, H, ldh, abl_now_.stock);
     else LaunchAblateWrite(R, abl_y_, ab, post_, H, ldh, abl_now_.stock);
   }
+  void AblateWriteFp16(const float* ab, int rank, float* H, int ldh, int R);
 
   // The attention site of layer li; x is the output projection's input (F16 rows of kMixerOutWidth), which only
   // abl_attn_in reads.
-  void AblateWriteAttn(int li, const float* ab, const __half* x, float* H, int ldh, int R) {
+  void AblateWriteAttn(int li, const float* ab, const __half* x, float* H, int ldh, int R, bool h_fp16 = false) {
     const int rank = abl_attn_rank_[li];
 #ifdef QWEN4_ABLATE_EXT_WRITE
     if (AblAttnIn(li)) {
@@ -2319,12 +2296,12 @@ class Engine {
     }
 #endif
     (void)x;
-    AblateWrite(ab, rank, H, ldh, R);
+    AblateWrite(ab, rank, H, ldh, R, h_fp16);
   }
 
   // The MoE site of layer li; ys is the shared expert output before its gate (rows of ldys), which only
   // abl_routed and abl_shexp read.
-  void AblateWriteMoe(int li, const float* ab, const float* ys, int ldys, float* H, int ldh, int R) {
+  void AblateWriteMoe(int li, const float* ab, const float* ys, int ldys, float* H, int ldh, int R, bool h_fp16 = false) {
     const int rank = abl_mlp_rank_[li];
 #ifdef QWEN4_ABLATE_EXT_WRITE
     if (AblMoeExt(li)) {
@@ -2341,7 +2318,7 @@ class Engine {
 #endif
     (void)ys;
     (void)ldys;
-    AblateWrite(ab, rank, H, ldh, R);
+    AblateWrite(ab, rank, H, ldh, R, h_fp16);
   }
 
   // Opt-in (CRUCIBLE_PERSISTENT_GDN=1): one persistent kernel runs the R=1
@@ -4352,6 +4329,9 @@ class Engine {
   // x4-tail: the spec of the next Prefill call, and the cut of the running call with its copies done.
   crucible::PrefillJoinSpec pf_join_{}, pf_cut_{};
   bool pf_join_set_ = false;
+  crucible::ScopedFixedSlab paged_cut_;  // PagedCutCopies: the state at a cut, from the launch to its SavePagedCut
+  const SequenceState* paged_cut_owner_ = nullptr;
+  size_t paged_cut_pos_ = 0;
   std::vector<char> pf_cut_done_;
   size_t xh_capacity_, partial_capacity_, partial_plan_floats_ = 0;  // floats; the plan size is the old partial size
   // Budget: 1 GiB and 16 entries, or one oversized custom plan. Keyed by {rows, h_fp16} so
@@ -4417,10 +4397,8 @@ class Engine {
   bool last_prefill_h_fp16_ = false;
   float* PrefillH(int R) const { return R > kMaxRows && pf_H_ ? pf_H_ : H_; }
   int PrefillHStride(int R) const { return R > kMaxRows && pf_H_ ? pf_hstride_ : kWide; }
-  bool CanUseFp16PrefillH(int R, bool pass_ablated) const {
-    return pf_h_fp16_ && crucible::PrefillFp16ResidualAllowed(abl_y_ != nullptr, abl_request_, pass_ablated) &&
-           R > kMaxRows && pf_H_ != nullptr && pf_tiles_.Out(R).rm <= 8;
-  }
+  bool CanUseFp16PrefillH(int R, bool pass_ablated) const;
+  bool AblateFp16Sites() const;
   bool UseFp16PrefillH(int R) const {
     return pf_pass_h_fp16_ && R > kMaxRows && pf_H_ != nullptr && pf_tiles_.Out(R).rm <= 8;
   }
@@ -4529,6 +4507,7 @@ class Engine {
   int abl_rows_ = 0;
   // CRUCIBLE_ABLATE_MODE=request: the mode of each stream's request, and the rows of the current pass.
   bool abl_request_ = false;
+  bool abl_fp16_ = false;  // ablated bulk prefill passes keep the fp16 residual stream (InitPrefill)
   std::vector<uint8_t> stream_ablate_;
   AblPassRows abl_now_;
   std::vector<AddonSet> stream_addons_;
@@ -5044,6 +5023,7 @@ class Engine {
 };
 
 #include "runtime/prefill_engine.inc"
+#include "runtime/paged_slot_state.inc"
 
 std::vector<int> ParseIds(const std::string& s) {
   std::vector<int> v;

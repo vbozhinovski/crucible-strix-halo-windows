@@ -408,6 +408,11 @@ target_link_libraries(inkling2_prefix_cache_test PRIVATE crucible_host Threads::
 target_compile_options(inkling2_prefix_cache_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME inkling2_prefix_cache_test COMMAND inkling2_prefix_cache_test)
 
+add_executable(inkling2_prefix_cache_idle_test tests/inkling2/test_inkling2_prefix_cache_idle.cc)
+target_link_libraries(inkling2_prefix_cache_idle_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(inkling2_prefix_cache_idle_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME inkling2_prefix_cache_idle_test COMMAND inkling2_prefix_cache_idle_test)
+
 add_executable(inkling2_graph_cache_test tests/inkling2/test_inkling2_graph_cache.cc)
 target_include_directories(inkling2_graph_cache_test PRIVATE "${CMAKE_SOURCE_DIR}")
 target_compile_options(inkling2_graph_cache_test PRIVATE -O2 -UNDEBUG)
@@ -928,7 +933,7 @@ add_custom_command(
 add_custom_target(crucible_plugin DEPENDS "${CRUCIBLE_PLUGIN_SO}")
 
 # Opt-in Qwen4 plugin target in the default (QWEN4_MODEL_TARGET=OFF) build graph so tools/build_release_plugins.sh
-# builds all seven release plugins in one Ninja invocation while compiling xgrammar, crucible_host, and crucible_c_api once.
+# builds all eight release plugins in one Ninja invocation while compiling xgrammar, crucible_host, and crucible_c_api once.
 if(NOT QWEN4_MODEL_TARGET)
   set(CRUCIBLE_QWEN4_MODEL_DEFS ${CRUCIBLE_MODEL_DEFS} -DQWEN4_MODEL_TARGET=1)
   set(CRUCIBLE_QWEN4_KERNEL_TU_OBJS "")
@@ -976,6 +981,26 @@ if(NOT QWEN4_MODEL_TARGET)
     COMMAND_EXPAND_LISTS
   )
   add_custom_target(crucible_plugin_qwen4 DEPENDS "${CRUCIBLE_PLUGIN_QWEN4_SO}")
+
+  # Offline reference drivers use custom targets without ALL. They are separate from the plugins.
+  add_hip_tu_in(crucible_kld_qwen4_obj tests/qualification/kld_qwen4.hip KLD_QWEN4_OBJ "hip_objs_qwen4" "${CRUCIBLE_QWEN4_MODEL_DEFS}")
+  set(KLD_QWEN4 "${CMAKE_BINARY_DIR}/bin/crucible-kld-qwen4")
+  add_custom_command(OUTPUT "${KLD_QWEN4}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+    COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+            "${KLD_QWEN4_OBJ}" ${CRUCIBLE_QWEN4_KERNEL_TU_OBJS}
+            -Wl,--start-group
+            "$<TARGET_FILE:crucible_host>"
+            "$<TARGET_FILE:crucible_constraint>"
+            "$<TARGET_FILE:crucible_xgr_core>"
+            -Wl,--end-group
+            ${CRUCIBLE_LINK_RPATH} -pthread -o "${KLD_QWEN4}"
+    DEPENDS "${KLD_QWEN4_OBJ}" ${CRUCIBLE_QWEN4_KERNEL_TU_OBJS}
+            crucible_host crucible_constraint crucible_xgr_core
+    COMMENT "LINK bin/crucible-kld-qwen4"
+    COMMAND_EXPAND_LISTS)
+  add_custom_target(crucible_kld_qwen4 DEPENDS "${KLD_QWEN4}")
+  set_property(TARGET crucible_kld_qwen4 PROPERTY EXCLUDE_FROM_ALL TRUE)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -1284,6 +1309,28 @@ add_custom_command(
 )
 add_custom_target(test_glm5next_f16_tiles_gpu DEPENDS "${TEST_GLM5NEXT_F16_TILES_GPU_BIN}")
 
+# Kernel parity against the CPU reference, and the synthetic model run of the release qualification, which loads the
+# plugin from its first argument (built offline, run on the GPU host).
+foreach(test test_glm5next_gpu_parity test_glm5next_e2e_synthetic)
+  set(bin "${CMAKE_BINARY_DIR}/bin/${test}")
+  add_hip_tu(${test}_obj tests/glm5next/${test}.hip obj)
+  add_custom_command(
+    OUTPUT "${bin}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+    COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+            "${obj}"
+            -Wl,--start-group
+            "$<TARGET_FILE:crucible_host>"
+            -Wl,--end-group
+            ${CRUCIBLE_LINK_RPATH} -pthread -ldl
+            -o "${bin}"
+    DEPENDS ${test}_obj crucible_host "${obj}"
+    COMMENT "LINK ${bin}"
+    COMMAND_EXPAND_LISTS
+  )
+  add_custom_target(${test} DEPENDS "${bin}")
+endforeach()
+
 # ---------------------------------------------------------------------------
 # 8. DeepSeek-V4.1-Flash (deepseek_v41) per-family dynamic engine plugin:
 #    - crucible_plugin_deepseekv41: lib/libcrucible_deepseekv41.so (HIP gfx1151, independent of engine.hip)
@@ -1511,6 +1558,16 @@ add_custom_command(OUTPUT "${NEMO_KLD_LONG}"
           "${NEMO_KLD_LONG_OBJ}" "${NEMO_DFLASH2}" ${CRUCIBLE_LINK_RPATH} -o "${NEMO_KLD_LONG}"
   DEPENDS "${NEMO_KLD_LONG_OBJ}" "${NEMO_DFLASH2}" VERBATIM)
 add_custom_target(nemochonk_kld_long_gpu DEPENDS "${NEMO_KLD_LONG}")
+# Offline reference driver. Only build it on request.
+add_hip_tu(crucible_kld_nemochonk_obj tests/qualification/kld_nemochonk.hip KLD_NEMOCHONK_OBJ)
+set(KLD_NEMOCHONK "${CMAKE_BINARY_DIR}/bin/crucible-kld-nemochonk")
+add_custom_command(OUTPUT "${KLD_NEMOCHONK}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${KLD_NEMOCHONK_OBJ}" "${NEMO_DFLASH2}" ${CRUCIBLE_LINK_RPATH} -pthread -o "${KLD_NEMOCHONK}"
+  DEPENDS "${KLD_NEMOCHONK_OBJ}" "${NEMO_DFLASH2}" VERBATIM)
+add_custom_target(crucible_kld_nemochonk DEPENDS "${KLD_NEMOCHONK}")
+set_property(TARGET crucible_kld_nemochonk PROPERTY EXCLUDE_FROM_ALL TRUE)
 add_executable(nemochonk_kld_long_test tests/nemochonk/test_kld_long.cc)
 target_compile_options(nemochonk_kld_long_test PRIVATE -UNDEBUG)
 add_test(NAME nemochonk_kld_long_test COMMAND nemochonk_kld_long_test)
@@ -1619,6 +1676,11 @@ add_executable(kv_page_pool_test tests/kv_page_pool_test.cpp)
 target_compile_options(kv_page_pool_test PRIVATE -UNDEBUG)
 target_include_directories(kv_page_pool_test PRIVATE "${CMAKE_SOURCE_DIR}")
 add_test(NAME kv_page_pool_test COMMAND kv_page_pool_test)
+
+add_executable(kv_eviction_property_test tests/kv_eviction_property_test.cpp)
+target_compile_options(kv_eviction_property_test PRIVATE -UNDEBUG)
+target_include_directories(kv_eviction_property_test PRIVATE "${CMAKE_SOURCE_DIR}")
+add_test(NAME kv_eviction_property_test COMMAND kv_eviction_property_test)
 
 add_executable(kv_transition_test tests/kv_transition_test.cpp)
 target_compile_options(kv_transition_test PRIVATE -UNDEBUG)
