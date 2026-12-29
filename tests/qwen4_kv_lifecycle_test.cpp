@@ -6,10 +6,28 @@
 #include "spill_test_helpers.h"
 
 #include <array>
+#include <cstdlib>
 #include <filesystem>
 #include <map>
+#include <new>
 #include <random>
 #include <unistd.h>
+
+// ASan-safe allocation-countdown OOM injector for host-OOM tests.
+static thread_local long g_fail_after = -1;
+
+[[gnu::noinline]] void* operator new(size_t bytes) {
+  if (g_fail_after >= 0 && g_fail_after-- == 0) throw std::bad_alloc();
+  if (void* p = std::malloc(bytes ? bytes : 1)) return p;
+  throw std::bad_alloc();
+}
+[[gnu::noinline]] void* operator new(size_t bytes, const std::nothrow_t&) noexcept {
+  if (g_fail_after >= 0 && g_fail_after-- == 0) return nullptr;
+  return std::malloc(bytes ? bytes : 1);
+}
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete(void* p, size_t) noexcept { ::operator delete(p); }
+[[gnu::noinline]] void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
 
 using namespace crucible;
 
@@ -43,8 +61,9 @@ struct Rig {
   explicit Rig(const QsaKvPoolOptions& opts) : slab(kPageBytes, kStateBytes, opts.max_slots), ctrl(slab, opts) {
     ctrl.SetHostPressureOverrideForTest(HostWith(64ULL << 30));
   }
-  QsaOpenResult Open(uint64_t id, int slot, const std::vector<int32_t>& ids, const char* cache = "auto") {
-    return ctrl.OpenRequest(id, slot, id, kLocalTenant, ids, {}, cache);
+  QsaOpenResult Open(uint64_t id, int slot, const std::vector<int32_t>& ids, const char* cache = "auto",
+                     size_t shared_start = 0) {
+    return ctrl.OpenRequest(id, slot, id, kLocalTenant, ids, {}, cache, std::numeric_limits<size_t>::max(), shared_start);
   }
   // A pass wrote the rows below `rows`. At a page end the state gets a checkpoint.
   void Write(int slot, size_t rows, uint8_t state = 0) {
@@ -198,16 +217,17 @@ struct Chats {
     rig.ctrl.SaveRecurrentCheckpointAt(0, end);
   }
   // Runs one request as the server does: a checkpoint at the end of each prefill launch, one near the end of the prompt
-  // and one near the end of the answer. Returns how many tokens of the prompt it computed.
-  size_t Ask(Text& text, size_t answer) {
-    const auto open = rig.Open(++request, 0, text);
+  // and one near the end of the answer. `shared` is the page boundary at the end of the shared start: the prefill cuts
+  // there too. Returns how many tokens of the prompt it computed.
+  size_t Ask(Text& text, size_t answer, size_t shared = 0) {
+    const auto open = rig.Open(++request, 0, text, "auto", shared);
     CHECK(open.ok);
     rig.ctrl.RestoreSlotRecurrentCheckpoint(0);
     if (open.matched_tokens) CHECK(rig.slab.ReadGdn(0)[0] == uint8_t(text[open.matched_tokens - 1]));
     const size_t computed = text.size() - open.matched_tokens;
     const size_t cut = (text.size() - 1) / kKvPageTokens * kKvPageTokens;
     for (size_t row = open.matched_tokens; row < cut;) {
-      row = std::min(row + kLaunchRows, cut);
+      row = std::min(row + kLaunchRows, row < shared ? std::min(shared, cut) : cut);
       rig.ctrl.CanonicalizeCompleted(0, row);
       Save(text, row);
     }
@@ -288,6 +308,131 @@ void TestSharedStartSavedLateKeepsItsCheckpoint() {
   auto fresh = start;
   chats.Add(fresh, 100);
   CHECK(chats.Ask(fresh, 10) <= 100 + kKvPageTokens);
+}
+
+// One chat grows and its client then compacts it: the next prompt is the shared start, a summary and the last messages. No
+// other request goes back to the end of the start, so the tree does not show that it is an end. The request names it.
+// Without that, the store drops the checkpoint there and the client computes the start again. In the second round another
+// client names a new start with each message, so the chat keeps its place in the reserve only because it uses it.
+void TestCompactedChatFindsItsSharedStart() {
+  constexpr size_t kStart = 204 * kKvPageTokens;
+  Chats chats(14);
+  const auto start = chats.New(kStart);
+  auto chat = start;
+  chats.Add(chat, 2000);
+  CHECK(chats.Ask(chat, 130, kStart) == kStart + 2000);
+  for (int compaction = 0; compaction < 2; ++compaction) {
+    for (int message = 0; message < 60; ++message) {
+      chats.Add(chat, 1500);
+      CHECK(chats.Ask(chat, 130, kStart) <= 1500 + 130 + kKvPageTokens);
+      if (compaction) {
+        auto other = chats.New(1024);
+        chats.Add(other, 100);
+        chats.Ask(other, 70, 1024);
+      }
+      CHECK(chats.rig.ctrl.CheckpointStoreSizeForTest() <= 14);
+    }
+    chat = start;
+    chats.Add(chat, 5000);
+    CHECK(chats.Ask(chat, 130, kStart) == 5000);
+  }
+  chats.rig.ctrl.Pool().CheckInvariants();
+}
+
+// Each request of a chat counts as a use of its start: an append on a held slot, and an open that matches a later
+// checkpoint. The starts of other requests come later and would else take the two places that this store reserves.
+void TestEachRequestUsesItsSharedStart() {
+  for (const bool holds_slot : {true, false}) {
+    auto opts = SmallPool(2, 256, 1);
+    opts.cache_budget_bytes = 8 * kStateBytes;
+    Rig rig(opts);
+    const auto start = MakeTokens(1, 320);
+    auto chat = start;
+    for (const int token : MakeTokens(5000, 321)) chat.push_back(token);
+    CHECK(rig.Open(1, 0, chat, "auto", 320).ok);
+    rig.Write(0, 320, 1);
+    rig.Write(0, 640, 2);
+    rig.ctrl.CanonicalizeCompleted(0, chat.size());
+    for (int i = 0; i < 12; ++i) {
+      CHECK(rig.Open(uint64_t(10 + i), 1, MakeTokens(1000 * (i + 10), 640), "auto", 256).ok);
+      rig.Write(1, 256, 3);
+      rig.Write(1, 640, 4);
+      rig.ctrl.ReleaseSlot(1, 640, /*keep_in_cache=*/true);
+      if (holds_slot) {
+        CHECK(rig.ctrl.ExtendPrompt(0, MakeTokens(90000 + 10 * i, 10)));
+      } else {
+        rig.ctrl.ReleaseSlot(0, chat.size(), /*keep_in_cache=*/true);
+        CHECK(rig.Open(uint64_t(100 + i), 0, chat, "auto", 320).matched_tokens == 640);
+        rig.ctrl.CanonicalizeCompleted(0, chat.size());
+      }
+      CHECK(LinksOf(rig.ctrl, start).contains(320) && rig.ctrl.CheckpointStoreSizeForTest() <= 8);
+    }
+  }
+}
+
+// Clients that name many different starts get only the reserve, a quarter of the store. The newest ones stay, the others
+// compete as every checkpoint does, and the store never passes its cap.
+void TestManySharedStartsGetOnlyTheReserve() {
+  Chats chats(12);
+  auto chat = chats.New(20000);
+  chats.Ask(chat, 130);
+  std::vector<Chats::Text> starts;
+  for (int i = 0; i < 20; ++i) {
+    starts.push_back(chats.New(1024));
+    auto text = starts.back();
+    chats.Add(text, 100);
+    CHECK(chats.Ask(text, 70, 1024) == 1124);
+    CHECK(chats.rig.ctrl.CheckpointStoreSizeForTest() <= 12);
+  }
+  chats.Add(chat, 50);
+  CHECK(chats.Ask(chat, 130) <= 50 + 130 + kKvPageTokens);  // the reserve leaves room for a chat that names no start
+  for (int message = 0; message < 60; ++message) {
+    chats.Add(chat, 3000);
+    CHECK(chats.Ask(chat, 130) <= 3000 + kKvPageTokens);
+    CHECK(chats.rig.ctrl.CheckpointStoreSizeForTest() == 12);
+  }
+  for (size_t i = 0; i < starts.size(); ++i)
+    CHECK(LinksOf(chats.rig.ctrl, starts[i]).contains(1024) == (i + 3 >= starts.size()));
+  chats.rig.ctrl.Pool().CheckInvariants();
+}
+
+// A shared start outside the reserve counts in full, as each end of a text does: here it is far before the end of its chat,
+// and it saves more tokens than the newer request that leaves in its place.
+void TestASharedStartOutsideTheReserveCountsInFull() {
+  for (const bool named : {true, false}) {
+    Rig rig(SmallPool(1, 256, 1));
+    const auto chat = MakeTokens(1, 8832), other = MakeTokens(20000, 64), quick = MakeTokens(30000, 192);
+    CHECK(rig.Open(1, 0, chat, "auto", named ? 640 : 0).ok);
+    rig.Write(0, 640, 1);
+    rig.Write(0, 8832, 2);
+    rig.ctrl.ReleaseSlot(0, 8832, /*keep_in_cache=*/true);
+    CHECK(rig.Open(2, 0, other, "auto", 64).ok);  // it takes the only place of the reserve
+    rig.Write(0, 64, 3);
+    rig.ctrl.ReleaseSlot(0, 64, /*keep_in_cache=*/true);
+    rig.Seed(3, quick, 4);
+    rig.Seed(4, MakeTokens(40000, 192), 5);
+    CHECK(rig.ctrl.CheckpointStoreSizeForTest() == 4 && LinksOf(rig.ctrl, other).contains(64));
+    CHECK(LinksOf(rig.ctrl, chat).contains(640) == named && LinksOf(rig.ctrl, quick).contains(192) != named);
+  }
+}
+
+// The reserve gives way when each other checkpoint is in use: the store must not pass its cap for a shared start.
+void TestTheReserveGoesBeforeTheCap() {
+  Rig rig(SmallPool(4, 64, 1));
+  const auto start = MakeTokens(500, 320);
+  CHECK(rig.Open(1, 0, start, "auto", 320).ok);
+  rig.Write(0, 320, 1);
+  rig.ctrl.ReleaseSlot(0, 320, /*keep_in_cache=*/true);
+  for (int i = 1; i <= 3; ++i) {
+    auto ids = MakeTokens(1000 * i, 64);
+    rig.Seed(uint64_t(1 + i), ids, uint8_t(1 + i));
+    ids.push_back(7);
+    CHECK(rig.Open(uint64_t(10 + i), i, ids).matched_tokens == 64);
+  }
+  CHECK(LinksOf(rig.ctrl, start).contains(320) && rig.ctrl.CheckpointStoreSizeForTest() == 4);
+  rig.Seed(20, MakeTokens(9000, 64), 20);
+  CHECK(!LinksOf(rig.ctrl, start).contains(320) && rig.ctrl.CheckpointStoreSizeForTest() == 4);
+  for (int i = 1; i <= 3; ++i) rig.ctrl.RestoreSlotRecurrentCheckpoint(i);
 }
 
 // Short requests that no client continues fill the store. A long conversation saves more tokens than any of them.
@@ -819,6 +964,103 @@ void TestPsiContractionPolicy() {
   }
 }
 
+// CRU-H6: StoreCheckpointPayload must never leave a singular std::list iterator or inconsistent links on host OOM,
+// both during SaveRecurrentCheckpointAt (including interior relinking and cap eviction) and during OpenRequest's
+// disk-checkpoint reload path (FindPrefixCheckpointMatch, which runs outside DeviceUpdate).
+void TestStoreCheckpointPayloadOomKeepsLruSound() {
+  // Part 1: SaveRecurrentCheckpointAt OOM sweep with interior link + cap eviction.
+  {
+    Rig rig(SmallPool(2, 16, 1));
+    const auto chain = MakeTokens(100, 3 * kKvPageTokens + 1);
+    // Seed endpoints at blocks 0 (pos 64) and 2 (pos 192) so saving block 1 (pos 128) relinks block 2.
+    CHECK(rig.Open(1, 0, chain).ok);
+    rig.Write(0, 64, 11);
+    rig.Write(0, 192, 13);
+    rig.ctrl.ReleaseSlot(0, chain.size(), /*keep_in_cache=*/true);
+    // Fill remaining two slots of the 4-entry checkpoint cap so the next insert triggers eviction.
+    rig.Seed(2, MakeTokens(500, kKvPageTokens), 21);
+    rig.Seed(3, MakeTokens(700, kKvPageTokens), 22);
+    CHECK(rig.ctrl.CheckpointStoreSizeForTest() == 4 && rig.ctrl.CheckpointOrderSoundForTest());
+
+    CHECK(rig.Open(4, 0, chain).ok);
+    CHECK(rig.ctrl.Pool().HasSequence(rig.ctrl.Pool().NewestActiveSequence().value()));
+    rig.ctrl.CanonicalizeCompleted(0, 128);
+    rig.slab.StampGdn(0, 12);
+
+    size_t oom_hits = 0;
+    bool saved = false;
+    for (long after = 0; after < 128; ++after) {
+      g_fail_after = after;
+      try {
+        rig.ctrl.SaveRecurrentCheckpointAt(0, 128);
+        saved = true;
+      } catch (const std::bad_alloc&) {
+        ++oom_hits;
+      }
+      g_fail_after = -1;
+      CHECK(rig.ctrl.CheckpointOrderSoundForTest());
+      if (saved) break;
+    }
+    CHECK(oom_hits > 0 && saved);
+    CHECK(rig.ctrl.CheckpointStoreSizeForTest() == 4 && rig.ctrl.CheckpointLruSizeForTest() == 4);
+    rig.ctrl.ReleaseSlot(0, chain.size(), /*keep_in_cache=*/true);
+    // Touch and evict stored checkpoints to verify every lru_it is spliceable and erasable with zero UB.
+    const auto reopened = rig.Open(5, 0, chain);
+    CHECK(reopened.ok && reopened.matched_tokens == 192);
+    rig.ctrl.RestoreSlotRecurrentCheckpoint(0);
+    rig.ctrl.ReleaseSlot(0, chain.size(), /*keep_in_cache=*/false);
+    CHECK(rig.ctrl.CheckpointOrderSoundForTest());
+  }
+
+  // Part 2: OpenRequest -> FindPrefixCheckpointMatch disk-checkpoint reload OOM sweep.
+  {
+    DiskRig disk(SmallPool(2, 16, 1), "qwen4-ckpt-reload-oom");
+    Rig& rig = disk.rig;
+    const auto target_seed = MakeTokens(1000, kKvPageTokens);
+    const auto target = MakeTokens(1000, kKvPageTokens + 1);
+    rig.Seed(1, target_seed, 77);
+    // Flush target's page + checkpoint to disk via write-through (promote by reusing once).
+    CHECK(rig.Open(2, 0, target).ok);
+    rig.ctrl.ReleaseSlot(0, target.size(), /*keep_in_cache=*/true);
+    rig.ctrl.FlushSpills();
+    // Evict target's host checkpoint while keeping its KV page resident in the pool.
+    for (int i = 0; i < 5; ++i) rig.Seed(uint64_t(10 + i), MakeTokens(2000 + i * 200, kKvPageTokens), uint8_t(30 + i));
+    CHECK(rig.ctrl.CheckpointOrderSoundForTest());
+
+    // Occupy the remaining 15 pages on slot 1 so OpenRequest runs FindPrefixCheckpointMatch
+    // (including disk checkpoint reload -> StoreCheckpointPayload) and returns busy before OpenSequence.
+    const auto blocker = MakeTokens(9000, 15 * kKvPageTokens);
+    CHECK(rig.Open(50, 1, blocker, "bypass").ok);
+
+    size_t oom_hits = 0;
+    QsaOpenResult probe{};
+    for (long after = 0; after < 256; ++after) {
+      g_fail_after = after;
+      try {
+        probe = rig.Open(99, 0, target);
+      } catch (const std::bad_alloc&) {
+        ++oom_hits;
+        probe = {};
+      }
+      g_fail_after = -1;
+      CHECK(rig.ctrl.CheckpointOrderSoundForTest());
+      CHECK(!rig.ctrl.SlotActive(0));
+      if (probe.busy) break;
+    }
+    CHECK(oom_hits > 0 && probe.busy);
+    rig.ctrl.ReleaseSlot(1, 0, /*keep_in_cache=*/false);
+
+    // Unthrottled open must reuse the reloaded host checkpoint cleanly with zero UB.
+    const auto opened = rig.Open(100, 0, target);
+    CHECK(opened.ok && opened.matched_tokens == kKvPageTokens);
+    rig.ctrl.RestoreSlotRecurrentCheckpoint(0);
+    CHECK(rig.slab.ReadGdn(0)[0] == 77);
+    rig.ctrl.ReleaseSlot(0, target.size(), /*keep_in_cache=*/false);
+    rig.ctrl.FlushSpills();
+    rig.ctrl.Pool().CheckInvariants();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -828,6 +1070,11 @@ int main() {
       {"IdleConversationKeepsItsCheckpoint", TestIdleConversationKeepsItsCheckpoint},
       {"SharedStartKeepsItsCheckpoint", TestSharedStartKeepsItsCheckpoint},
       {"SharedStartSavedLateKeepsItsCheckpoint", TestSharedStartSavedLateKeepsItsCheckpoint},
+      {"CompactedChatFindsItsSharedStart", TestCompactedChatFindsItsSharedStart},
+      {"EachRequestUsesItsSharedStart", TestEachRequestUsesItsSharedStart},
+      {"ManySharedStartsGetOnlyTheReserve", TestManySharedStartsGetOnlyTheReserve},
+      {"ASharedStartOutsideTheReserveCountsInFull", TestASharedStartOutsideTheReserveCountsInFull},
+      {"TheReserveGoesBeforeTheCap", TestTheReserveGoesBeforeTheCap},
       {"ShortRequestsKeepALongConversation", TestShortRequestsKeepALongConversation},
       {"OldConversationsLeaveTheStore", TestOldConversationsLeaveTheStore},
       {"TheNextCheckpointTakesOverTheTokens", TestTheNextCheckpointTakesOverTheTokens},
@@ -847,6 +1094,7 @@ int main() {
       {"RepeatedPromptWritesItsCheckpointOnce", TestRepeatedPromptWritesItsCheckpointOnce},
       {"RetainedPrefixFieldsRoundTrip", TestRetainedPrefixFieldsRoundTrip},
       {"PsiContractionPolicy", TestPsiContractionPolicy},
+      {"StoreCheckpointPayloadOomKeepsLruSound", TestStoreCheckpointPayloadOomKeepsLruSound},
   };
   // With CRUCIBLE_TEST_ONLY, one test runs: a failed CHECK ends the process, so this shows each failure of an old tree.
   const char* const only = std::getenv("CRUCIBLE_TEST_ONLY");

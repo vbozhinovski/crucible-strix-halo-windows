@@ -1,6 +1,6 @@
-# Windows 11 Port — Crucible v0.61.0+ (AMD Strix Halo `gfx1151`)
+# Windows 11 Port — Crucible v0.63.0+ (AMD Strix Halo `gfx1151`)
 
-Native Windows 11 port of [`jaedync/crucible-strix-halo`](https://github.com/jaedync/crucible-strix-halo) (synced to **v0.61.0+**, commit `7447e332`), building on [`Rokumaehn/crucible-strix-halo`](https://github.com/Rokumaehn/crucible-strix-halo)'s original Windows POSIX shim and `xgrammar` worker port.
+Native Windows 11 port of [`jaedync/crucible-strix-halo`](https://github.com/jaedync/crucible-strix-halo) (synced to **v0.63.0+**, commit `8ae42606`), building on [`Rokumaehn/crucible-strix-halo`](https://github.com/Rokumaehn/crucible-strix-halo)'s original Windows POSIX shim and `xgrammar` worker port.
 
 Unlike the earlier `.NET` server prototype from v0.42.13, this port builds upstream's **unified Rust server (`crucible.exe`)** and dynamically loads the native HIP **NemoChonk plugin (`build/lib/crucible_nemochonk.dll`)** plus **`build/crucible_grammar_helper.exe`** directly on Windows 11 + ROCm.
 

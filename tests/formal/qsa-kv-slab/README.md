@@ -6,7 +6,8 @@ This folder holds a checked model of the unified KV pool of Qwen4. The model is 
 tables, the reference counts, prefix sharing, eviction, segments, and the recurrent checkpoints. TLC checks each order of
 events inside the bounds of a check. A replay runs the same event orders on the real C++ classes.
 
-**State:** The model matches commit `f437a2a` (synced from `7810208` after `#564`). It includes the CK1 fix (`#474`) and the changes for `#297` and `#375`. The first version followed `d0c65b3`.
+**State:** The model covers `8dd7a77`. PR #622 stages host data before the device writes. The modeled page and slot transitions stay the same.
+The previous sync at `e4dc421` included #544, #570, #575, #584, #590, #597 and #603. It includes the CK1 fix (`#474`) and the changes for `#297` and `#375`. The first version followed `d0c65b3`. Prompts without `shared_prefix_tokens` keep the modeled eviction order after `#584`.
 The runs below name the code `1b4fcaa`. That is the commit of #523 on its branch, before the squash. The covered files are the same in both.
 The checks use Quint 0.33.1 and TLC. From `cdc765a` to `b7698da` (#491), `kv_page_pool.h` added `FindNode` and `NodeTokens` for tree reads.
 In the same change, `kv_spill_policy.h` added a callback for each checkpoint dropped during a prune.
@@ -22,7 +23,8 @@ Commit `1b4fcaa` (#297, #375) gave the pool new rules for a contraction and for 
   first, then the least recently used ones. Proven and unproven pages have one order here.
 - The pages of one release have one use stamp, so a conversation leaves from its last page back.
 
-TLC did not run all checks again on this commit. The section Checks and bounds names the ones that ran.
+At `8dd7a77`, TLC verified `sharing` in 2,175 states and `gdn-bf16` in 73 states.
+Both controls, `defect-stop-then-promote` and `defect-gdn-bf16`, violated their target properties.
 
 | File | Content |
 | --- | --- |
@@ -130,7 +132,7 @@ The fixes keep the classes correct for later callers.
 - **F4 came earlier.** An FP32 engine read the BF16 state of a snapshot without the unpack step. `#417` fixed it before `d0c65b3`.
   `defect-gdn-bf16` keeps the event order.
 - **F6 is a rule, not a defect.** A thinking route can differ from the native route only in `think_moe_alpha_norm`. A pass can then
-  cross the end of the thought, because the router ignores the normalization at the native width (`engine.hip:1206`).
+  cross the end of the thought, because the router ignores the normalization at the native width (`engine.hip:1178`).
   `think-route` has this rule, and `mutant-native-width-uses-alpha` shows why the code needs it.
 - **F7c is open.** `PagedPrefillCut` misses two possible checkpoints. A shared prefix ending fewer than 8 rows after the cursor leaves the bulk kernels. An image spanning the last page end also removes the cut. The output stays correct, but a later request reuses fewer tokens. `repro.cpp` shows both cases.
 
@@ -171,7 +173,7 @@ have room for the 4 of the code. Slots with equal rules are interchangeable, so 
 The model leaves out these parts:
 
 - **`WaitForAdmissionSpills` and `ExtendPrompt`.** Unit tests cover them. Qwen4 uses the four-argument call
-  (`qwen4_kv_pool.h:345,521`). The wrapper sets a one-second deadline for the entire wait (`kv_spill_policy.h:177-208`).
+  (`qwen4_kv_pool.h:351,529`). The wrapper sets a one-second deadline for the entire wait (`kv_spill_policy.h:186-217`).
 - **A checkpoint that an open loads from the SSD.** It takes its place in the store with the same function as a saved one.
   `ACheckpointThatComesBackGetsItsPlace` and `LinksFollowTheTreeInEachOrder` cover it.
 - **Checkpoint cost rounding.** Integer comparisons in the model preserve the double-precision ranking within these bounds.

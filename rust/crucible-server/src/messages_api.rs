@@ -43,7 +43,7 @@ pub const CONVERTED: [&str; 7] = anthropic::CONVERTED;
 pub const BLOCKS: [&str; 6] = ["text", "image", "tool_use", "tool_result", "thinking", "redacted_thinking"];
 /// BLOCK_LIST: errors never repeat the client's value.
 pub const BLOCK_LIST: &str = "text, image, tool_use, tool_result, thinking, and redacted_thinking";
-pub const MAX_STOP_SEQUENCES: usize = 4;
+pub const MAX_STOP_SEQUENCES: usize = 64;
 
 type R<T> = Result<T, ApiError>;
 
@@ -230,6 +230,31 @@ impl MessagesSink {
         }
     }
 
+    // Chat stores reasoning and text separately. The sites are byte offsets in the original, unredacted strings.
+    fn leading_blocks(&self, message: &Value, out: &OutView) -> (Vec<Value>, usize) {
+        let mut blocks = vec![];
+        let Some(thought) = message.get("reasoning_content").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            return (blocks, 0);
+        };
+        let thinking = |part: &str| {
+            let shown = if self.omit_thinking { "" } else { part };
+            Value::Dict(dict! {"type" => "thinking", "thinking" => shown, "signature" => ""})
+        };
+        let text = message.get("content").and_then(Value::as_str).unwrap_or("");
+        let (mut text_at, mut thought_at) = (0, 0);
+        for &(next_text, next_thought) in &out.reasoning_sites {
+            if thought_at < next_thought {
+                blocks.push(thinking(&thought[thought_at..next_thought]));
+            }
+            blocks.push(Value::Dict(dict! {"type" => "text", "text" => &text[text_at..next_text]}));
+            (text_at, thought_at) = (next_text, next_thought);
+        }
+        if thought_at < thought.len() {
+            blocks.push(thinking(&thought[thought_at..]));
+        }
+        (blocks, text_at)
+    }
+
     fn start(&mut self, wire: &mut Wire, out: &OutView) -> Res<()> {
         if self.started {
             return Ok(());
@@ -384,12 +409,8 @@ impl Sink for MessagesSink {
         let null = Value::Null;
         let choice = body.get("choices").and_then(Value::as_list).and_then(|l| l.first()).unwrap_or(&null);
         let message = choice.get("message").unwrap_or(&null);
-        let mut content = vec![];
-        if let Some(reasoning) = message.get("reasoning_content").filter(|v| v.truthy()) {
-            let text = if self.omit_thinking { Value::str("") } else { reasoning.clone() };
-            content.push(Value::Dict(dict! {"type" => "thinking", "thinking" => text, "signature" => ""}));
-        }
-        for part in out.parts(message) {
+        let (mut content, from) = self.leading_blocks(message, out);
+        for part in out.parts_from(message, from) {
             content.push(Value::Dict(match part {
                 Part::Text(text) => dict! {"type" => "text", "text" => text},
                 Part::Call(call) => {
@@ -425,7 +446,7 @@ impl Adapter for Messages {
     }
     fn prompt_request(&self, mut request: Request, api_body: &Value) -> Result<Request, ApiError> {
         request.cache_breakpoints =
-            anthropic::extract_cache_breakpoints_with_messages(api_body, &request.messages);
+            anthropic::try_extract_cache_breakpoints_with_messages(api_body, &request.messages)?;
         Ok(request)
     }
     /// output(handler, service, request, prompt_ids): the sink of the request's CompletionResponse.
@@ -446,6 +467,9 @@ impl Adapter for Messages {
     }
     fn error_body(&self, error: &ApiError) -> Value {
         error_body(error)
+    }
+    fn max_stop_sequences(&self) -> usize {
+        MAX_STOP_SEQUENCES
     }
     fn stream_error(&self, wire: &mut Wire, error: &ApiError) -> Res<()> {
         stream_error(wire, error)
@@ -608,10 +632,14 @@ mod tests {
     }
 
     #[test]
-    fn stop_sequences_take_at_most_four() {
-        let error = refused(&base(r#", "stop_sequences": ["a", "b", "c", "d", "e"]"#));
-        assert_eq!(error.message, "stop_sequences takes at most four strings.");
-        assert!(chat_body(&base(r#", "stop_sequences": ["a", "b", "c", "d"]"#)).is_ok());
+    fn stop_sequences_take_at_most_64() {
+        let stops = |count: usize| {
+            let list: Vec<String> = (0..count).map(|i| format!("\"s{i}\"")).collect();
+            base(&format!(r#", "stop_sequences": [{}]"#, list.join(",")))
+        };
+        let error = refused(&stops(65));
+        assert_eq!(error.message, "stop_sequences takes at most 64 strings.");
+        assert_eq!(chat_body(&stops(64)).unwrap().get("stop").and_then(Value::as_list).map(<[Value]>::len), Some(64));
     }
 
     #[test]
@@ -1048,5 +1076,37 @@ event: message_stop\ndata: {{\"type\": \"message_stop\"}}\n\n"
                 crate::request::CacheBreakpoint::Message(2),
             ]
         );
+    }
+
+    #[test]
+    fn prompt_request_handles_large_reordered_tool_results_and_rejects_overflow() {
+        use crate::request::CacheBreakpoint::Message;
+        const RESULTS: usize = 4_096;
+        let body = |marked: &[usize]| {
+            let mut blocks: Vec<Value> = (0..RESULTS)
+                .map(|i| Value::Dict(dict! {"type" => "tool_result", "tool_use_id" => format!("call_{i}")}))
+                .collect();
+            for &at in marked {
+                let Value::Dict(block) = &mut blocks[at] else { unreachable!("a block is a dict") };
+                block.insert("cache_control".into(), Value::Dict(dict! {"type" => "ephemeral"}));
+            }
+            let turn = |content: Value| Value::Dict(dict! {"role" => "user", "content" => content});
+            Value::Dict(dict! {"messages" => vec![turn(Value::str("start")), turn(Value::List(blocks))]})
+        };
+        let mut request = Request::new("chat", "m", 16, 0);
+        request.messages.push(Value::Dict(dict! {"role" => "user", "content" => "start"}));
+        request.messages.extend(
+            (0..RESULTS)
+                .rev()
+                .map(|i| Value::Dict(dict! {"role" => "tool", "tool_call_id" => format!("call_{i}"), "content" => ""})),
+        );
+        let run = |marked: &[usize]| adapter().prompt_request(request.clone(), &body(marked));
+
+        let marked = run(&[0, RESULTS / 2, RESULTS - 1]).expect("three marks");
+        assert_eq!(marked.cache_breakpoints, [Message(0), Message(0), Message(1)]);
+        let sixteen: Vec<usize> = (RESULTS - 16..RESULTS).collect();
+        assert_eq!(run(&sixteen).expect("sixteen marks").cache_breakpoints.len(), 16);
+        let Err(error) = run(&[&[0], &sixteen[..]].concat()) else { panic!("the seventeenth mark must fail") };
+        assert_eq!((error.status, error.param.as_deref()), (400, Some("cache_control")));
     }
 }

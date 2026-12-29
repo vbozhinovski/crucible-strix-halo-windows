@@ -399,6 +399,80 @@ proptest! {
     }
 }
 
+fn message_blocks(pieces: &[&str], display: &str, stream: bool) -> Vec<(String, String)> {
+    let body = json(&format!(
+        r#"{{"messages":[{{"role":"user","content":"Go"}}],"max_tokens":64,"stream":{stream},"thinking":{{"type":"adaptive","display":"{display}"}}}}"#
+    ));
+    let trace = serve(MESSAGES_PATH, &body, false, |_| Nano {
+        pieces: pieces.iter().map(|s| s.to_string()).collect(),
+        reason: "stop",
+    });
+    assert_eq!(trace.status, [200], "{:?}", trace.writes);
+    if !stream {
+        let reply = json(&trace.writes.concat());
+        return reply
+            .get("content")
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .map(|block| {
+                let kind = string(block, "type");
+                if kind == "thinking" {
+                    assert_eq!(block.get("signature").and_then(Value::as_str), Some(""));
+                }
+                (kind.into(), string(block, kind).into())
+            })
+            .collect();
+    }
+    let mut blocks: Vec<(String, String)> = vec![];
+    for event in trace.events() {
+        match string(&event, "type") {
+            "content_block_start" => {
+                blocks.push((string(event.get("content_block").unwrap(), "type").into(), String::new()))
+            }
+            "content_block_delta" => {
+                let (kind, value) = blocks.last_mut().unwrap();
+                value.push_str(string(event.get("delta").unwrap(), kind));
+            }
+            _ => {}
+        }
+    }
+    blocks
+}
+
+#[test]
+fn messages_interleave_thinking_and_text_like_the_stream() {
+    let pieces = [
+        "[THINK]", "水", "[/THINK]", "a", "β", "[THINK]", "two", "[/THINK]", "🚀", "[THINK]", "三", "[/THINK]", "end",
+        "",
+    ];
+    for display in ["summarized", "omitted"] {
+        for start in [0, 3] {
+            let stream = message_blocks(&pieces[start..], display, true);
+            assert_eq!(stream.len(), if start == 0 { 6 } else { 5 });
+            assert_eq!(message_blocks(&pieces[start..], display, false), stream);
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+    #[test]
+    fn messages_interleave_arbitrary_channel_runs(thoughts in prop::collection::vec(any::<bool>(), 1..12)) {
+        let mut pieces = vec![];
+        for thought in thoughts {
+            if thought {
+                pieces.extend(["[THINK]", "水", "[/THINK]"]);
+            } else {
+                pieces.push("β");
+            }
+        }
+        pieces.push("");
+        prop_assert_eq!(message_blocks(&pieces, "summarized", false), message_blocks(&pieces, "summarized", true));
+    }
+}
+
 #[test]
 fn responses_and_messages_deliver_the_fallback_as_text() {
     let bad = ["Look: ", "[TOOL_CALLS]", "run", "[ARGS]", r#"{"x":"#, ""];
@@ -732,5 +806,87 @@ fn only_an_ended_strict_call_is_a_grammar_violation() {
             let line = trace.logs.iter().find(|l| l.starts_with("crucible_error ")).unwrap();
             assert_eq!(line.contains("constraint_violation"), violation, "{line}");
         }
+    }
+}
+
+struct Muse {
+    pieces: Vec<String>,
+    reason: &'static str,
+}
+
+impl Tokenizer for Muse {
+    fn has(&self, _: &str) -> bool {
+        false
+    }
+    fn flag(&self, name: &str) -> bool {
+        name == "muse_glimmer"
+    }
+    fn encode(&self, _: &Request) -> Res<Vec<i64>> {
+        Ok(vec![1])
+    }
+    fn encode_images(&self, _: &Request) -> Res<(Vec<i64>, Vec<i64>)> {
+        unreachable!()
+    }
+    fn render_chat(&self, _: &Request) -> Res<String> {
+        unreachable!()
+    }
+    fn stream(&self) -> Res<StreamState> {
+        Ok(Value::Null.into())
+    }
+    fn step(&self, _: &StreamState, token: i64) -> Res<String> {
+        Ok(self.pieces[token as usize].clone())
+    }
+    fn decode(&self, ids: &[i64]) -> Res<String> {
+        Ok(ids.iter().map(|&id| self.pieces[id as usize].as_str()).collect())
+    }
+}
+
+impl Backend for Muse {
+    fn submit(&self, ids: &[i64], _: &Request, _: &Dict) -> Res<JobRef> {
+        Ok(events(0..self.pieces.len() as i64, ids.len(), self.reason))
+    }
+}
+
+#[test]
+fn muse_glimmer_feed_splits_on_start_assistant_enforcing_stop_and_run_order() {
+    let lookup_tool = r#","tools":[{"type":"function","function":{"name":"lookup"}}]"#;
+    let call_seg = r#" to=lookup<|message|><atem:function_calls><atem:invoke name="lookup"></atem:invoke></atem:function_calls>"#;
+
+    let run_muse = |extra: &str, pieces: &[String], stream: bool| {
+        let trace = serve(
+            CHAT,
+            &chat_body(&format!(r#"{lookup_tool},"max_tokens":4096{extra}"#), stream),
+            false,
+            |_| Muse { pieces: pieces.to_vec(), reason: "stop" },
+        );
+        Reply::read(&trace, stream)
+    };
+
+    // Subcase 1: STOP in Run 1 after Call 1 and before Call 2 in a single chunk with `<|start|>assistant` (no `<|eom|>`).
+    let with_stop = format!(
+        "{call_seg}<|start|>assistant to=user<|message|>Run1 STOP<|start|>assistant{call_seg}<|start|>assistant to=user<|message|>Run2<|eot|>"
+    );
+    let chars_stop: Vec<String> = with_stop.chars().map(String::from).collect();
+    for stream in [false, true] {
+        let whole = run_muse(r#","stop":["STOP"]"#, std::slice::from_ref(&with_stop), stream);
+        let split = run_muse(r#","stop":["STOP"]"#, &chars_stop, stream);
+        assert_eq!(whole, split, "combined chunk must match 1-char split (stream={stream})");
+        assert_eq!(whole.content, "Run1 ");
+        assert_eq!(whole.reason, "stop");
+        assert!(whole.calls.is_empty(), "STOP in Run 1 must stop before Call 2");
+    }
+
+    // Subcase 2: Stop sequence "12" split across Run 1 ("Run1") + Call 2 + Run 2 ("2Run") must stay separate.
+    let split_stop = format!(
+        "{call_seg}<|start|>assistant to=user<|message|>Run1<|start|>assistant{call_seg}<|start|>assistant to=user<|message|>2Run<|eot|>"
+    );
+    let chars_no_stop: Vec<String> = split_stop.chars().map(String::from).collect();
+    for stream in [false, true] {
+        let whole = run_muse(r#","stop":["12"]"#, std::slice::from_ref(&split_stop), stream);
+        let split = run_muse(r#","stop":["12"]"#, &chars_no_stop, stream);
+        assert_eq!(whole, split, "held_prose runs must not merge across Call 2 (stream={stream})");
+        assert_eq!(whole.content, "Run12Run");
+        assert_eq!(whole.reason, "tool_calls");
+        assert_eq!(whole.calls.len(), 2);
     }
 }

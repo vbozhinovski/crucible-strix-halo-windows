@@ -19,12 +19,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <type_traits>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "../exl3/safetensors.h"
@@ -347,6 +349,103 @@ inline void DFlashSelectorGreedyWalkRef(const int* cand_ids, const float* unary_
 // sampled loops share one implementation).
 using ::crucible::DFlashAdaptiveProposalCount;
 using ::crucible::DFlashProposalCount;
+
+inline constexpr uint64_t kDFlashMaxHeaderBytes = 64ull << 20;
+inline constexpr size_t kDFlashMaxTensorRank = 16, kDFlashMaxTensorEntries = 4096;
+struct DFlashTensorEntry {
+  std::string dtype;
+  std::vector<int64_t> shape;
+  uint64_t begin = 0, end = 0;
+};
+struct DFlashMappedSafetensors {
+  void* ptr = nullptr;
+  size_t size = 0, data_bytes = 0;
+  uint64_t hdr_len = 0;
+  std::unordered_map<std::string, DFlashTensorEntry> entries;
+  DFlashMappedSafetensors() = default;
+  DFlashMappedSafetensors(const DFlashMappedSafetensors&) = delete;
+  DFlashMappedSafetensors& operator=(const DFlashMappedSafetensors&) = delete;
+  DFlashMappedSafetensors(DFlashMappedSafetensors&& o) noexcept
+      : ptr(std::exchange(o.ptr, nullptr)), size(std::exchange(o.size, 0)), data_bytes(o.data_bytes),
+        hdr_len(o.hdr_len), entries(std::move(o.entries)) {}
+  DFlashMappedSafetensors& operator=(DFlashMappedSafetensors&& o) noexcept {
+    if (this != &o) {
+      if (ptr && ptr != MAP_FAILED) ::munmap(ptr, size);
+      ptr = std::exchange(o.ptr, nullptr); size = std::exchange(o.size, 0);
+      data_bytes = o.data_bytes; hdr_len = o.hdr_len; entries = std::move(o.entries);
+    }
+    return *this;
+  }
+  ~DFlashMappedSafetensors() { if (ptr && ptr != MAP_FAILED) ::munmap(ptr, size); }
+  const uint8_t* Payload() const { return static_cast<const uint8_t*>(ptr) + 8 + hdr_len; }
+};
+inline DFlashMappedSafetensors OpenAndParseDFlash2Safetensors(const std::string& path) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) throw std::runtime_error("DFlash2: cannot open " + path);
+  struct stat st_buf{};
+  if (::fstat(fd, &st_buf) != 0 || !S_ISREG(st_buf.st_mode) || st_buf.st_size < 16) {
+    ::close(fd);
+    throw std::runtime_error("DFlash2: invalid safetensors file " + path);
+  }
+  const size_t fsize = static_cast<size_t>(st_buf.st_size);
+  void* base_ptr = ::mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+  ::close(fd);
+  if (base_ptr == MAP_FAILED) throw std::runtime_error("DFlash2: mmap failed for " + path);
+  DFlashMappedSafetensors out;
+  out.ptr = base_ptr; out.size = fsize;
+  std::memcpy(&out.hdr_len, base_ptr, sizeof(out.hdr_len));
+  if (out.hdr_len == 0 || out.hdr_len > kDFlashMaxHeaderBytes || out.hdr_len > fsize - 8)
+    throw std::runtime_error("DFlash2: corrupt safetensors header length");
+  out.data_bytes = fsize - (8 + static_cast<size_t>(out.hdr_len));
+  st::Scanner sc(std::string_view(static_cast<const char*>(base_ptr) + 8, out.hdr_len), path, /*recover=*/true);
+  sc.Expect('{');
+  while (!sc.Peek('}')) {
+    const std::string name = sc.Str();
+    sc.Expect(':');
+    if (name == "__metadata__") { sc.Skip(); }
+    else {
+      if (out.entries.size() >= kDFlashMaxTensorEntries) throw std::runtime_error("DFlash2: too many safetensors entries");
+      DFlashTensorEntry e;
+      sc.Expect('{');
+      while (!sc.Peek('}')) {
+        const std::string k = sc.Str();
+        sc.Expect(':');
+        if (k == "dtype") e.dtype = sc.Str();
+        else if (k == "shape") {
+          sc.Expect('[');
+          while (!sc.Peek(']')) {
+            if (e.shape.size() >= kDFlashMaxTensorRank) throw std::runtime_error("DFlash2: tensor rank exceeds limit");
+            e.shape.push_back(sc.Int());
+            sc.Separator(']');
+          }
+          sc.Expect(']');
+        } else if (k == "data_offsets") {
+          sc.Expect('['); e.begin = sc.Uint(); sc.Expect(','); e.end = sc.Uint(); sc.Expect(']');
+        } else { sc.Skip(); }
+        sc.Separator('}');
+      }
+      sc.Expect('}');
+      if (!out.entries.emplace(name, std::move(e)).second) throw std::runtime_error("DFlash2: duplicate tensor key " + name);
+    }
+    sc.Separator('}');
+  }
+  sc.Expect('}');
+  sc.Finish();
+  return out;
+}
+
+// Grows a device aux_concat buffer [cap, kDFlashAuxWidth] of floats. Clears ptr and cap before releasing the previous
+// allocation and commits both only after alloc succeeds so a hipMalloc OOM never double-frees in FreeArenas.
+template <class AllocFn, class FreeFn>
+inline void EnsureDFlashAuxCapacity(float*& ptr, int& cap, int rows, AllocFn&& alloc, FreeFn&& free_fn) {
+  if (rows <= cap) return;
+  if (ptr) { float* old = std::exchange(ptr, nullptr); cap = 0; free_fn(old); }
+  const int next_cap = std::max(rows, 64);
+  float* next = nullptr;
+  alloc(&next, static_cast<size_t>(next_cap) * kDFlashAuxWidth * sizeof(float));
+  ptr = next;
+  cap = next_cap;
+}
 
 #ifdef __HIPCC__
 
@@ -1323,95 +1422,43 @@ class DFlash2Drafter {
     DFlashQ4Matrix down_proj{};
   };
 
-  struct TensorEntry {
-    std::string dtype;
-    std::vector<int64_t> shape;
-    uint64_t begin = 0, end = 0;
-  };
+  using TensorEntry = DFlashTensorEntry;
 
   void EnsureAuxCapacity(int R) {
-    if (R <= aux_cap_) return;
-    if (aux_concat_) HIP_OK(hipFree(aux_concat_));
-    aux_cap_ = std::max(R, 64);
-    HIP_OK(hipMalloc(&aux_concat_, (size_t)aux_cap_ * kDFlashAuxWidth * sizeof(float)));
+    EnsureDFlashAuxCapacity(aux_concat_, aux_cap_, R,
+                            [](float** out, size_t n) { HIP_OK(hipMalloc(out, n)); },
+                            [](float* p) noexcept { HIP_OK_CLEANUP(hipFree(p)); });
   }
 
   void Load(const std::string& dir) {
     const std::string path = dir + "/model.safetensors";
-    const int fd = open(path.c_str(), O_RDONLY);
-    if (fd < 0) throw std::runtime_error("DFlash2: cannot open " + path);
-    struct stat st_buf{};
-    if (fstat(fd, &st_buf) != 0 || st_buf.st_size < 16) {
-      close(fd);
-      throw std::runtime_error("DFlash2: invalid safetensors file " + path);
-    }
-    const size_t fsize = (size_t)st_buf.st_size;
-    void* base_ptr = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (base_ptr == MAP_FAILED) throw std::runtime_error("DFlash2: mmap failed for " + path);
-    struct MmapGuard {
-      void* ptr = nullptr;
-      size_t sz = 0;
-      ~MmapGuard() { if (ptr && ptr != MAP_FAILED) munmap(ptr, sz); }
-    };
-    MmapGuard guard{base_ptr, fsize};
-    const uint8_t* bytes = static_cast<const uint8_t*>(base_ptr);
-    uint64_t hdr_len = 0;
-    std::memcpy(&hdr_len, bytes, sizeof(hdr_len));
-    if (hdr_len > fsize - 8) {
-      throw std::runtime_error("DFlash2: corrupt safetensors header length");
-    }
-    const size_t data_bytes = fsize - (8 + (size_t)hdr_len);
-    std::unordered_map<std::string, TensorEntry> entries;
-    {
-      st::Scanner sc(std::string_view(reinterpret_cast<const char*>(bytes + 8), hdr_len), path);
-      sc.Expect('{');
-      while (!sc.Peek('}')) {
-        const std::string name = sc.Str();
-        sc.Expect(':');
-        if (name == "__metadata__") {
-          sc.Skip();
-        } else {
-          TensorEntry e;
-          sc.Expect('{');
-          while (!sc.Peek('}')) {
-            const std::string k = sc.Str();
-            sc.Expect(':');
-            if (k == "dtype") e.dtype = sc.Str();
-            else if (k == "shape") {
-              sc.Expect('[');
-              while (!sc.Peek(']')) { e.shape.push_back(sc.Int()); sc.Separator(']'); }
-              sc.Expect(']');
-            } else if (k == "data_offsets") {
-              sc.Expect('[');
-              e.begin = sc.Uint();
-              sc.Expect(',');
-              e.end = sc.Uint();
-              sc.Expect(']');
-            } else {
-              sc.Skip();
-            }
-            sc.Separator('}');
-          }
-          sc.Expect('}');
-          entries.emplace(name, std::move(e));
-        }
-        sc.Separator('}');
-      }
-      sc.Expect('}');
-      sc.Finish();
+    const DFlashMappedSafetensors mapped = OpenAndParseDFlash2Safetensors(path);
+    const size_t data_bytes = mapped.data_bytes;
+    const auto& entries = mapped.entries;
+    const uint8_t* payload = mapped.Payload();
+    if (!payload) {
+      throw std::runtime_error("DFlash2: invalid safetensors mapping for " + path);
     }
 
     auto need = [&](const std::string& name, std::vector<int64_t> shape) -> const TensorEntry& {
       auto it = entries.find(name);
-      if (it == entries.end()) throw std::runtime_error("DFlash2: missing tensor " + name);
-      if (it->second.dtype != "BF16" || it->second.shape != shape)
+      if (it == entries.end()) {
+        throw std::runtime_error("DFlash2: missing tensor " + name);
+      }
+      if (it->second.dtype != "BF16" || it->second.shape != shape) {
         throw std::runtime_error("DFlash2: unexpected dtype/shape for " + name);
+      }
       size_t expected = 2;
-      for (int64_t dim : shape) expected *= (size_t)dim;
+      for (int64_t dim : shape) {
+        if (dim <= 0 || expected > std::numeric_limits<size_t>::max() / static_cast<size_t>(dim)) {
+          throw std::runtime_error("DFlash2: invalid tensor shape for " + name);
+        }
+        expected *= static_cast<size_t>(dim);
+      }
       if (it->second.begin > it->second.end || it->second.end > data_bytes ||
-          (size_t)(it->second.end - it->second.begin) != expected)
+          static_cast<size_t>(it->second.end - it->second.begin) != expected) {
         throw std::runtime_error("DFlash2: out-of-bounds tensor offsets for " + name);
+      }
       return it->second;
     };
 
@@ -1504,7 +1551,6 @@ class DFlash2Drafter {
     }
 
     HIP_OK(hipMalloc(&weights_arena_, total_bytes));
-    const uint8_t* payload = bytes + 8 + hdr_len;
     for (const auto& item : plan) {
       uint8_t* dst = static_cast<uint8_t*>(weights_arena_) + item.off;
       HIP_OK(hipMemcpy(dst, payload + item.e->begin, (size_t)(item.e->end - item.e->begin), hipMemcpyHostToDevice));
@@ -1646,8 +1692,8 @@ class DFlash2Drafter {
     void* ptrs[] = {weights_arena_, q8_arena_, q4_arena_, kv_arena_, work_arena_, static_cast<void*>(aux_concat_)};
     weights_arena_ = q8_arena_ = q4_arena_ = kv_arena_ = work_arena_ = nullptr;
     aux_concat_ = nullptr;
-    for (void* p : ptrs)
-      if (p) HIP_OK_CLEANUP(hipFree(p));
+    aux_cap_ = 0;
+    for (void* p : ptrs) if (p) HIP_OK_CLEANUP(hipFree(p));
   }
 
   bool use_quant_ = true;
@@ -1683,29 +1729,13 @@ class DFlash2Drafter {
   float* aux_concat_ = nullptr;
   int aux_cap_ = 0;
 
-  float* ctx_proj_ = nullptr;
-  float* ctx_hidden_ = nullptr;
-  float* ctx_k_ = nullptr;
-  float* ctx_v_ = nullptr;
-  float* blk_res_ = nullptr;
-  float* blk_h_ = nullptr;
-  float* blk_tmp_ = nullptr;
-  float* blk_conv_p_ = nullptr;
-  float* blk_d1_ = nullptr;
-  float* blk_q_ = nullptr;
-  float* blk_k_ = nullptr;
-  float* blk_v_ = nullptr;
-  float* blk_attn_ = nullptr;
-  float* blk_mlp_mid_ = nullptr;
-  float* sel_proj_ = nullptr;
-  float* cand_vals_ = nullptr;
-  int* cand_ids_ = nullptr;
-  float* topk_tmp_vals_ = nullptr;
-  int* topk_tmp_ids_ = nullptr;
+  float *ctx_proj_ = nullptr, *ctx_hidden_ = nullptr, *ctx_k_ = nullptr, *ctx_v_ = nullptr;
+  float *blk_res_ = nullptr, *blk_h_ = nullptr, *blk_tmp_ = nullptr, *blk_conv_p_ = nullptr, *blk_d1_ = nullptr;
+  float *blk_q_ = nullptr, *blk_k_ = nullptr, *blk_v_ = nullptr, *blk_attn_ = nullptr, *blk_mlp_mid_ = nullptr;
+  float *sel_proj_ = nullptr, *cand_vals_ = nullptr, *topk_tmp_vals_ = nullptr;
+  int *cand_ids_ = nullptr, *topk_tmp_ids_ = nullptr;
   DFlashWalkOut* walk_out_dev_ = nullptr;
-  float* rope_inv_freq_ = nullptr;
-  float* attn_part_acc_ = nullptr;
-  float* attn_part_ml_ = nullptr;
+  float *rope_inv_freq_ = nullptr, *attn_part_acc_ = nullptr, *attn_part_ml_ = nullptr;
 };
 
 #endif  // __HIPCC__

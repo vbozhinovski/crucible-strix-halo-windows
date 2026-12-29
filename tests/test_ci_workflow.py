@@ -36,14 +36,64 @@ class CiWorkflowTests(unittest.TestCase):
         # Gate must require all split Rust jobs, C++ shards, pytest shards, and misc.
         for req in ("CPP_CONSTRAINT", "CPP", "RUST_BUILD", "RUST_CLIPPY", "RUST_TEST", "RUST_ASAN", "TESTS", "MISC"):
             self.assertIn(f'test "${req}" = success', text, f"tests-ok missing required check {req}")
-        # Cargo caches must include github.sha (no immutable Cargo.lock-only key) and save only on main.
-        cargo_keys = re.findall(r"key:\s+(cargo-[^\n]+)", text)
-        self.assertGreaterEqual(len(cargo_keys), 8)
-        for key in cargo_keys:
-            self.assertIn("${{ github.sha }}", key, f"immutable Cargo cache key: {key}")
-        # Every cache/save step must be gated to main (never pollute cache quota from PRs).
         import yaml
         doc = yaml.safe_load(text)
+        jobs = doc["jobs"]
+        main = "github.ref == 'refs/heads/main'"
+        platform = "${{ runner.os }}-${{ runner.arch }}-"
+        registry = "cargo-registry-v1-" + platform + "${{ hashFiles('rust/Cargo.lock') }}"
+        registry_paths = ["~/.cargo/registry/index", "~/.cargo/registry/cache", "~/.cargo/git/db"]
+        for key in re.findall(r"key:\s+(cargo-[^\n]+)", text):
+            self.assertNotIn("${{ github.sha }}", key)
+        for kind in ("build", "clippy", "test", "asan"):
+            steps = jobs[f"rust-{kind}"]["steps"]
+            by_id = {s["id"]: s for s in steps if "id" in s}
+            install = next(s for s in steps if "bash .ci/apt_install.sh" in s.get("run", ""))
+            self.assertIn("lld", install["run"].split())
+            probe = by_id["rustc"]
+            self.assertLess(steps.index(install), steps.index(probe))
+            for part in ("rustc -vV", "ld.lld", "sha256sum", "hash=", "GITHUB_OUTPUT"):
+                self.assertIn(part, probe["run"])
+            run = next(s["run"] for s in steps if "cargo fetch" in s.get("run", ""))
+            self.assertRegex(run, r"if command -v ld\.lld[^\n]*; then\s+export RUSTFLAGS=.*-C link-arg=-fuse-ld=lld")
+            self.assertLess(run.index("-fuse-ld=lld"), run.index("cargo fetch"))
+
+            target = "rust/target-asan" if kind == "asan" else "rust/target"
+            prefix = f"cargo-target-{kind}-v4-" + platform + "${{ steps.rustc.outputs.hash }}-"
+            key = prefix + "${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml') }}"
+            caches = (("cargo-registry", registry, registry_paths), ("cargo-cache", key, [target]))
+            for cache_id, cache_key, paths in caches:
+                restore = by_id[cache_id]
+                self.assertTrue(restore["uses"].startswith("actions/cache/restore@"))
+                self.assertEqual(restore["with"]["key"], cache_key)
+                self.assertEqual(restore["with"]["path"].splitlines(), paths)
+                saves = [s for s in steps if s.get("uses", "").startswith("actions/cache/save@")
+                         and s["with"]["path"].splitlines() == paths]
+                if cache_id == "cargo-registry" and kind != "build":
+                    self.assertEqual(saves, [])
+                    continue
+                self.assertEqual(len(saves), 1)
+                self.assertEqual(saves[0]["with"]["key"], cache_key)
+                guard = f"{main} && steps.{cache_id}.outputs.cache-hit != 'true'"
+                self.assertEqual(saves[0]["if"], guard)
+                if cache_id == "cargo-cache":
+                    self.assertEqual(restore["with"]["restore-keys"].strip(), prefix)
+                    prune = next(s for s in steps if "cargo clean" in s.get("run", ""))
+                    self.assertLess(steps.index(prune), steps.index(saves[0]))
+                    self.assertEqual(prune["if"], guard)
+                    self.assertIn("-p crucible-ffi -p crucible-chat -p crucible-server", prune["run"])
+                    if kind == "asan":
+                        self.assertIn('CARGO_TARGET_DIR="$PWD/rust/target-asan"', prune["run"])
+
+        for name in ("cpp-constraint", "cpp", "rust-test", "rust-asan"):
+            steps = jobs[name]["steps"]
+            build = next(s for s in steps if s.get("id") == "build")
+            self.assertIn("ccache --print-stats", build["run"])
+            self.assertIn('[ -n "${GITHUB_OUTPUT:-}" ]', build["run"])
+            save = next(s for s in steps if s.get("name") == "Save ccache")
+            self.assertEqual(save["if"], f"{main} && steps.ccache.outputs.cache-hit != 'true' && "
+                                         "steps.build.outputs.ccache_has_misses == 'true'")
+        # Every cache/save step must be gated to main (never pollute cache quota from PRs).
         save_steps = [
             step
             for job in doc["jobs"].values()
@@ -55,6 +105,30 @@ class CiWorkflowTests(unittest.TestCase):
             cond = str(step.get("if", ""))
             self.assertTrue(cond, f"actions/cache/save step missing if: guard: {step}")
             self.assertIn("refs/heads/main", cond, f"cache/save not restricted to main: {cond}")
+
+    def test_ccache_save_gating_emits_misses_flag(self):
+        import yaml
+        steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["cpp"]["steps"]
+        run = next(s["run"] for s in steps if "Build and run C++ shard" in s.get("name", ""))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "make").write_text("#!/bin/sh\necho build/tests/other_test\n")
+            (root / "ccache").write_text(
+                '#!/bin/sh\nif [ "$1" = --print-stats ]; then printf "cache_miss\\t%s\\n" "$MISSES"; fi\n'
+            )
+            for tool in ("ccache", "make"):
+                (root / tool).chmod(0o755)
+            for misses, flag in (("0", "false"), ("3", "true")):
+                with self.subTest(misses=misses):
+                    output = root / f"outputs-{misses}"
+                    output.touch()
+                    env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", CCACHE_DIR=str(root / "cache"),
+                               SANITIZERS="", SHARD_FILES='["build/tests/build_only"]', MISSES=misses,
+                               GITHUB_OUTPUT=str(output))
+                    subprocess.run(["bash", "-euo", "pipefail", "-c", run], cwd=ROOT, env=env,
+                                   capture_output=True, text=True, check=True)
+                    self.assertEqual(output.read_text().splitlines(),
+                                     [f"ccache_misses={misses}", f"ccache_has_misses={flag}"])
 
     def test_workflow_shell_scripts_parse_cleanly(self):
         text = WORKFLOW.read_text()
@@ -856,6 +930,147 @@ class CiWorkflowTests(unittest.TestCase):
             self.assertIn(must_exist, discovered)
             plan = self._run_plan_pr("pull_request", changed=(must_exist,))
             self.assertTrue(plan["run_misc"], f"{must_exist} did not enable run_misc in plan_pr")
+
+    def test_checkout_credentials_cache_split_and_hash_pinned_python_venvs(self):
+        import yaml
+
+        workflow_expected = {
+            ".github/workflows/cpu.yml": 11,
+            ".github/workflows/ghcr.yml": 1,
+            ".github/workflows/hygiene.yml": 1,
+        }
+        total_checkouts = 0
+        for rel, expected_count in workflow_expected.items():
+            doc = yaml.safe_load((ROOT / rel).read_text(encoding="utf-8"))
+            checkouts = [
+                step
+                for job in doc["jobs"].values()
+                for step in job.get("steps", [])
+                if str(step.get("uses", "")).startswith("actions/checkout@")
+            ]
+            self.assertEqual(len(checkouts), expected_count, f"{rel} checkout count mismatch")
+            for step in checkouts:
+                self.assertIs(
+                    step.get("with", {}).get("persist-credentials"),
+                    False,
+                    f"{rel} checkout missing persist-credentials: false: {step}",
+                )
+            total_checkouts += len(checkouts)
+        self.assertEqual(total_checkouts, 13)
+
+        cpu_text = WORKFLOW.read_text(encoding="utf-8")
+        cpu = yaml.safe_load(cpu_text)
+        combined_cache = [
+            (jname, step)
+            for jname, job in cpu["jobs"].items()
+            for step in job.get("steps", [])
+            if str(step.get("uses", "")).startswith("actions/cache@")
+        ]
+        self.assertEqual(combined_cache, [], f"Found combined actions/cache@ steps: {combined_cache}")
+
+        save_steps = [
+            (jname, step)
+            for jname, job in cpu["jobs"].items()
+            for step in job.get("steps", [])
+            if str(step.get("uses", "")).startswith("actions/cache/save@")
+        ]
+        self.assertGreaterEqual(len(save_steps), 11, f"Expected >= 11 actions/cache/save@ steps, got {len(save_steps)}")
+        for jname, step in save_steps:
+            self.assertIn("refs/heads/main", str(step.get("if", "")), f"{jname} cache/save missing main guard")
+
+        venv_save_jobs = {
+            jname
+            for jname, step in save_steps
+            if str(step.get("with", {}).get("path", "")).strip() in (".venv-ci", ".venv-ref")
+        }
+        self.assertEqual(venv_save_jobs, {"plan", "misc-and-reference"})
+        for jname in ("plan", "misc-and-reference"):
+            venv_saves = [
+                step for j, step in save_steps
+                if j == jname and str(step.get("with", {}).get("path", "")).strip() in (".venv-ci", ".venv-ref")
+            ]
+            self.assertEqual(len(venv_saves), 1, f"{jname} should save venv once")
+            cond = str(venv_saves[0].get("if", ""))
+            self.assertIn("github.ref == 'refs/heads/main'", cond)
+            self.assertIn("steps.venv.outputs.cache-hit != 'true'", cond)
+
+        self.assertNotIn("venv-cpu-v1-", cpu_text)
+        self.assertNotIn("venv-ref-v1-", cpu_text)
+        self.assertNotIn("pip install --upgrade pip", cpu_text)
+        self.assertNotIn("hashFiles('requirements-cpu.txt')", cpu_text)
+        self.assertNotIn("'torch>=2.4,<3'", cpu_text)
+        self.assertNotIn("'safetensors>=0.4,<1'", cpu_text)
+
+        for jname, want_req, want_key_prefix in (
+            ("plan", ".ci/requirements-cpu.txt", "venv-cpu-v2-"),
+            ("pytest-tests", ".ci/requirements-cpu.txt", "venv-cpu-v2-"),
+            ("misc-and-reference", ".ci/requirements-ref.txt", "venv-ref-v2-"),
+            ("affected", ".ci/requirements-cpu.txt", "venv-cpu-v2-"),
+        ):
+            steps = cpu["jobs"][jname]["steps"]
+            restore = next(s for s in steps if s.get("id") == "venv")
+            self.assertTrue(str(restore.get("uses", "")).startswith("actions/cache/restore@"))
+            key = str(restore.get("with", {}).get("key", ""))
+            self.assertTrue(key.startswith(want_key_prefix), f"{jname} key={key}")
+            self.assertIn(f"hashFiles('{want_req}')", key)
+            install = next(s for s in steps if "pip install" in str(s.get("run", "")))
+            run_body = install["run"]
+            pip_lines = [ln.strip() for ln in run_body.splitlines() if "pip install" in ln]
+            self.assertEqual(len(pip_lines), 1, f"{jname} unexpected pip install lines: {pip_lines}")
+            for flag in ("--no-cache-dir", "--no-deps", "--only-binary=:all:", "--require-hashes", f"-r {want_req}"):
+                self.assertIn(flag, pip_lines[0], f"{jname} missing {flag}: {pip_lines[0]}")
+            self.assertIn("pip check", run_body, f"{jname} missing pip check")
+
+        def norm_pkg(name: str) -> str:
+            return re.sub(r"[-_.]+", "-", name).lower()
+
+        direct_reqs = {
+            norm_pkg(re.split(r"[<>=!~;\s\[]", ln.strip(), maxsplit=1)[0])
+            for ln in (ROOT / "requirements-cpu.txt").read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        }
+        self.assertTrue(direct_reqs)
+
+        def parse_lockfile(path: Path) -> dict[str, tuple[str, list[str]]]:
+            self.assertTrue(path.is_file(), f"Missing CI lockfile: {path}")
+            entries: list[str] = []
+            buf = ""
+            for raw in path.read_text(encoding="utf-8").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.endswith("\\"):
+                    buf += line[:-1].strip() + " "
+                else:
+                    entries.append((buf + line).strip())
+                    buf = ""
+            self.assertFalse(buf, f"Dangling line continuation in {path}")
+            self.assertTrue(entries, f"Empty CI lockfile: {path}")
+            locked: dict[str, tuple[str, list[str]]] = {}
+            for entry in entries:
+                self.assertFalse(entry.startswith("-"), f"Unexpected pip option in {path}: {entry}")
+                parts = entry.split()
+                spec = parts[0]
+                m = re.fullmatch(r"([A-Za-z0-9._-]+)==([A-Za-z0-9._+-]+)", spec)
+                self.assertIsNotNone(m, f"Unpinned requirement in {path}: {entry}")
+                hashes = [p for p in parts[1:] if p.startswith("--hash=sha256:")]
+                self.assertTrue(hashes, f"Missing sha256 hash in {path}: {entry}")
+                self.assertEqual(len(hashes), len(parts) - 1, f"Unexpected extra tokens in {path}: {entry}")
+                for h in hashes:
+                    self.assertRegex(h, r"^--hash=sha256:[0-9a-f]{64}$", f"Invalid hash in {path}: {h}")
+                locked[norm_pkg(m.group(1))] = (m.group(2), hashes)
+            return locked
+
+        cpu_lock = parse_lockfile(CI_DIR / "requirements-cpu.txt")
+        ref_lock = parse_lockfile(CI_DIR / "requirements-ref.txt")
+        for pkg in direct_reqs:
+            self.assertIn(pkg, cpu_lock, f"{pkg} missing from .ci/requirements-cpu.txt")
+            self.assertIn(pkg, ref_lock, f"{pkg} missing from .ci/requirements-ref.txt")
+        self.assertIn("pyyaml", cpu_lock)
+        self.assertIn("pyyaml", ref_lock)
+        self.assertIn("torch", ref_lock)
+        self.assertIn("+cpu", ref_lock["torch"][0])
+        self.assertIn("safetensors", ref_lock)
 
 
 if __name__ == "__main__":

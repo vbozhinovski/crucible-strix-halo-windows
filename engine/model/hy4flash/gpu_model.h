@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstring>
 #include <numeric>
 #include <span>
 #include <vector>
@@ -87,6 +88,7 @@ class Hy4GpuModel {
   }
 
   void CommitVerify(std::span<const int> committed) {
+    state_.wait.Begin(false);
     if (!pass_.verify || int(committed.size()) != pass_.batch.slots)
       throw std::logic_error("Hy4.1: invalid commit batch");
     for (int i = 0; i < pass_.batch.slots; ++i)
@@ -99,6 +101,7 @@ class Hy4GpuModel {
   }
 
   std::vector<int> Propose(int physical, int anchor, int limit) {
+    state_.wait.Begin(false);
     if (pass_.verify || !weights_.draft || limit < 1 || limit > kDflyMaxDraft)
       throw std::logic_error("Hy4.1: invalid proposal");
     auto& slot = Slot(physical);
@@ -116,7 +119,7 @@ class Hy4GpuModel {
     state_.Finish();
     std::vector<int> ids(limit);
     HIP_OK(hipMemcpyWithStream(ids.data(), state_.proposals, limit * sizeof(int), hipMemcpyDeviceToHost, Stream()));
-    if (draft.use_confidence) {
+    if (draft.use_confidence && !draft.exact_mode && !NumericsExact()) {
       std::array<float, kDflyMaxDraft> confidence;
       HIP_OK(hipMemcpyWithStream(confidence.data(), state_.confidence, limit * sizeof(float), hipMemcpyDeviceToHost,
                                  Stream()));
@@ -129,6 +132,72 @@ class Hy4GpuModel {
       }
     }
     return ids;
+  }
+
+  std::vector<std::vector<int>> ProposeBatch(std::span<const Hy4DflyBatchSlotReq> reqs) {
+    state_.wait.Begin(false);
+    if (pass_.verify || !weights_.draft || reqs.empty() || reqs.size() > size_t(state_.Slots()))
+      throw std::logic_error("Hy4.1: invalid batch proposal");
+    const int limit = reqs.front().limit;
+    if (limit < 1 || limit > kDflyMaxDraft) throw std::logic_error("Hy4.1: invalid batch proposal");
+    const int count = int(reqs.size());
+    const int stride = mode_.exact_mode ? kDflyMaxDraft : limit;
+    const auto& w = state_.workspace.layout;
+    Hy4DflyBatchPass draft{.slots = count, .rows = stride, .paging = paging_,
+        .proposals = state_.proposals, .confidence = state_.confidence, .logits = state_.Ptr(w.logits),
+        .exact_mode = mode_.exact_mode, .use_confidence = mode_.draft_confidence,
+        .workspace = state_.workspace, .stream = Stream()};
+    for (int s = 0; s < count; ++s) {
+      const auto& req = reqs[s];
+      if (req.limit != limit || req.anchor < 0 || req.anchor >= kVocab ||
+          req.physical < 0 || req.physical >= state_.Slots())
+        throw std::logic_error("Hy4.1: invalid batch proposal");
+      for (int j = 0; j < s; ++j)
+        if (reqs[j].physical == req.physical) throw std::logic_error("Hy4.1: duplicate physical slot in batch proposal");
+    }
+    for (int s = 0; s < count; ++s) {
+      const auto& req = reqs[s];
+      auto& slot = Slot(req.physical);
+      slot.UploadPosition(Stream());
+      const auto& d = slot.device;
+      draft.slot[s] = {.physical = req.physical, .seed_id = req.anchor, .history_indices = d.draft_indices,
+          .accepted_hidden = d.accepted_hidden, .page_ids = d.page_ids, .pos_dev = d.pos_dev,
+          .rotary = d.rotary, .tables = d.tables, .draft_kv = d.draft_kv};
+    }
+    RunHy4DflyProposeBatchTu(weights_.target, *weights_.draft, draft);
+    state_.Finish();
+    const size_t total = size_t(count) * size_t(stride);
+    const size_t cap = state_.DraftCapacity();
+    const bool apply_conf = draft.use_confidence && !draft.exact_mode && !NumericsExact();
+    // Proposals and confidence occupy adjacent ranges in metadata_, so one D2H read covers both.
+    static_assert(sizeof(int32_t) == sizeof(uint32_t) && sizeof(float) == sizeof(uint32_t));
+    const size_t words = apply_conf ? cap + total : total;
+    std::vector<uint32_t> raw(words);
+    HIP_OK(hipMemcpyWithStream(raw.data(), state_.proposals, words * sizeof(uint32_t), hipMemcpyDeviceToHost, Stream()));
+    std::vector<std::vector<int>> out;
+    out.reserve(size_t(count));
+    constexpr float kKeepProbability = 0.5f;
+    for (int s = 0; s < count; ++s) {
+      const size_t base = size_t(s) * size_t(stride);
+      int keep = limit;
+      if (apply_conf) {
+        for (int i = 0; i < limit; ++i) {
+          float prob = 0.f;
+          std::memcpy(&prob, &raw[cap + base + size_t(i)], sizeof(prob));
+          if (prob >= kKeepProbability) continue;
+          keep = std::max(1, i);
+          break;
+        }
+      }
+      std::vector<int> ids(static_cast<size_t>(keep));
+      for (int i = 0; i < keep; ++i) {
+        int32_t token = 0;
+        std::memcpy(&token, &raw[base + size_t(i)], sizeof(token));
+        ids[size_t(i)] = token;
+      }
+      out.push_back(std::move(ids));
+    }
+    return out;
   }
 
   // Keep the common single-pass image on the device. A split image may be
@@ -160,12 +229,25 @@ class Hy4GpuModel {
   }
 
   void StageImage(std::span<const float> saved, int first_row, int count) {
-    const auto& region = state_.workspace.layout.vision_embeddings;
-    const size_t bytes = size_t(count) * region.stride_bytes, offset = size_t(first_row) * region.stride_bytes;
-    if (first_row < 0 || count < 1 || bytes > region.bytes || (saved.empty() && first_row != 0) ||
-        (!saved.empty() && offset + bytes > saved.size_bytes())) throw std::logic_error("Hy4.1: invalid image slice");
-    if (!saved.empty()) state_.Upload(state_.Ptr(region), saved.data() + offset / sizeof(float), bytes);
-    std::vector<int> indices(count);
+    const auto& layout = state_.workspace.layout;
+    const auto& region = layout.vision_embeddings;
+    if (first_row < 0 || count < 1 || count > layout.rows || !weights_.vision || !region.stride_bytes ||
+        (region.stride_bytes % sizeof(float)) != 0 || (saved.empty() && first_row != 0) ||
+        size_t(count) > region.bytes / region.stride_bytes) {
+      throw std::logic_error("Hy4.1: invalid image slice");
+    }
+    const size_t bytes = size_t(count) * region.stride_bytes;
+    if (!saved.empty()) {
+      if (size_t(first_row) > saved.size_bytes() / region.stride_bytes) {
+        throw std::logic_error("Hy4.1: invalid image slice");
+      }
+      const size_t offset = size_t(first_row) * region.stride_bytes;
+      if (bytes > saved.size_bytes() - offset) {
+        throw std::logic_error("Hy4.1: invalid image slice");
+      }
+      state_.Upload(state_.Ptr(region), saved.data() + offset / sizeof(float), bytes);
+    }
+    std::vector<int> indices(static_cast<size_t>(count));
     std::iota(indices.begin(), indices.end(), 0);
     state_.Upload(state_.image_rows, indices.data(), indices.size() * sizeof(int));
   }

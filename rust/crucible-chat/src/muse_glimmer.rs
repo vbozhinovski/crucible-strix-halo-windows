@@ -19,9 +19,7 @@ use crate::tools::schema::{resolve, WorkBudget};
 use crate::tools::{held_suffix, new_call_id};
 use crate::value::{Dict, Value};
 use crate::{Error, Result};
-use regex::Regex;
 use std::borrow::Cow;
-use std::sync::LazyLock;
 
 pub const MODEL_TYPE: &str = "muse_glimmer";
 pub const TEXT_MODEL_TYPE: &str = "muse_glimmer_text";
@@ -107,19 +105,15 @@ pub const DEFAULT_REASONING_EFFORT: &str = "xhigh";
 pub const START_ASSISTANT: &str = "<|start|>assistant";
 pub const MAX_HEADER_BYTES: usize = 256;
 
-const BETWEEN_PREFIX_TAGS: [&str; 7] =
-    [EOS_TOKEN, EOT_TOKEN, EOM_TOKEN, START_ASSISTANT, " to=", "to=", ATEM_CALLS_OPEN];
+const BETWEEN_OPEN_TAGS: [&str; 3] = [" to=", "to=", ATEM_CALLS_OPEN];
 
 const SEGMENT_CLOSE_TAGS: [&str; 4] = [EOM_TOKEN, EOT_TOKEN, EOS_TOKEN, START_ASSISTANT];
 const SEGMENT_CLOSE_MAX_LEN: usize = START_ASSISTANT.len();
 
-static INVOKE_OPEN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"<atem:invoke\b[^>]*?\bname=(?:"([^"]*)"|'([^']*)')[^>]*>"#).expect("invoke regex"));
-
-static PARAM_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?s)<atem:parameter\b[^>]*?\bname=(?:"([^"]*)"|'([^']*)')[^>]*>(.*?)</atem:parameter>"#)
-        .expect("param regex")
-});
+/// Byte offset right after the earliest segment close tag in `text`, or `text.len()`.
+pub fn next_segment_end(text: &str) -> usize {
+    find_earliest(text, &SEGMENT_CLOSE_TAGS).map_or(text.len(), |(at, tag)| at + tag.len())
+}
 
 /// Return true if `model_type` identifies Muse-Glimmer.
 pub fn is_model_type(model_type: Option<&str>) -> bool {
@@ -295,6 +289,210 @@ pub fn parse_atem_invokes(payload: &str) -> std::result::Result<Vec<(String, Str
     parse_atem_with_schema(payload, None)
 }
 
+fn skip_xml_ws(text: &str, mut pos: usize) -> usize {
+    let bytes = text.as_bytes();
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    pos
+}
+
+fn parse_atem_open_tag(text: &str, pos: usize, tag: &str) -> std::result::Result<(usize, String), &'static str> {
+    if !text[pos..].starts_with(tag) {
+        return Err("malformed ATEM opening tag");
+    }
+    let bytes = text.as_bytes();
+    let mut i = pos + tag.len();
+    if i >= bytes.len() {
+        return Err(UNTERMINATED_CALL);
+    }
+    if !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+        return Err("malformed ATEM opening tag");
+    }
+    let mut name: Option<String> = None;
+    loop {
+        i = skip_xml_ws(text, i);
+        if i >= bytes.len() {
+            return Err(UNTERMINATED_CALL);
+        }
+        if bytes[i] == b'>' {
+            return name.map(|n| (i + 1, n)).ok_or("ATEM opening tag missing name attribute");
+        }
+        let attr_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-' | b':')) {
+            i += 1;
+        }
+        if i == attr_start {
+            return Err("malformed ATEM attribute");
+        }
+        let attr_name = &text[attr_start..i];
+        i = skip_xml_ws(text, i);
+        if i >= bytes.len() {
+            return Err(UNTERMINATED_CALL);
+        }
+        if bytes[i] != b'=' {
+            return Err("malformed ATEM attribute");
+        }
+        i = skip_xml_ws(text, i + 1);
+        if i >= bytes.len() {
+            return Err(UNTERMINATED_CALL);
+        }
+        let quote = bytes[i];
+        if quote != b'"' && quote != b'\'' {
+            return Err("malformed ATEM attribute value");
+        }
+        let val_start = i + 1;
+        let Some(rel) = text[val_start..].find(quote as char) else {
+            return Err(UNTERMINATED_CALL);
+        };
+        if attr_name == "name" {
+            if name.is_some() {
+                return Err("duplicate name attribute on ATEM tag");
+            }
+            name = Some(unescape_xml_attr(&text[val_start..val_start + rel]));
+        }
+        i = val_start + rel + 1;
+        if i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+            return Err("malformed ATEM attribute");
+        }
+    }
+}
+
+fn is_atem_param_open(s: &str) -> bool {
+    s.starts_with("<atem:parameter")
+        && s.as_bytes().get("<atem:parameter".len()).is_none_or(|b| b.is_ascii_whitespace() || *b == b'>')
+}
+
+/// True when `close_pos` (at `ATEM_PARAM_CLOSE`) is followed by optional whitespace and a sibling
+/// ATEM parameter, invoke close, or calls close tag.
+fn is_atem_sibling_boundary(text: &str, close_pos: usize) -> bool {
+    let after = skip_xml_ws(text, close_pos + ATEM_PARAM_CLOSE.len());
+    let tail = &text[after..];
+    is_atem_param_open(tail) || tail.starts_with(ATEM_INVOKE_CLOSE) || tail.starts_with(ATEM_CALLS_CLOSE)
+}
+
+fn spans_atem_boundary(text: &str, start: usize, end: usize) -> bool {
+    let mut scan = start;
+    while scan < end {
+        let Some(rel) = text[scan..end].find(ATEM_PARAM_CLOSE) else {
+            return false;
+        };
+        let pos = scan + rel;
+        if is_atem_sibling_boundary(text, pos) {
+            return true;
+        }
+        scan = pos + ATEM_PARAM_CLOSE.len();
+    }
+    false
+}
+
+/// Accept a strict JSON span past `first_close` only when the full slice parses as finite strict
+/// JSON and does not cross a sibling `</atem:parameter>` boundary.
+fn atem_json_value_close(text: &str, val_start: usize, first_close: usize) -> Option<(usize, Value)> {
+    if !text[val_start..].starts_with(['{', '[', '"']) || is_atem_sibling_boundary(text, first_close) {
+        return None;
+    }
+    let crate::glm5next::JsonScan::At(jend) = crate::glm5next::json_end_strict(text, val_start) else {
+        return None;
+    };
+    if jend <= first_close || !text[jend..].starts_with(ATEM_PARAM_CLOSE) {
+        return None;
+    }
+    if spans_atem_boundary(text, first_close, jend) {
+        return None;
+    }
+    let after = skip_xml_ws(text, jend + ATEM_PARAM_CLOSE.len());
+    let tail = &text[after..];
+    let tail_ok = tail.is_empty()
+        || is_atem_param_open(tail)
+        || tail.starts_with(ATEM_INVOKE_CLOSE)
+        || "<atem:parameter".starts_with(tail)
+        || ATEM_INVOKE_CLOSE.starts_with(tail);
+    if !tail_ok {
+        return None;
+    }
+    let val = pyjson::loads_with(&text[val_start..jend], strict_json_options()).ok()?;
+    check_finite_json(&val).ok()?;
+    Some((jend, val))
+}
+
+fn parse_atem_param(
+    text: &str,
+    pos: usize,
+    root: Option<&Value>,
+    props: Option<&Value>,
+    budget: &mut WorkBudget,
+    args: &mut Dict,
+) -> std::result::Result<usize, String> {
+    let (val_start, key) = parse_atem_open_tag(text, pos, "<atem:parameter").map_err(str::to_string)?;
+    if key.is_empty() {
+        return Err("ATEM <atem:parameter> missing non-empty name attribute".into());
+    }
+    if args.contains_key(&key) {
+        return Err(format!("duplicate ATEM parameter {key:?}"));
+    }
+    let is_string = match (root, props.and_then(|p| p.get(&key))) {
+        (Some(root), Some(schema)) => raw_string(schema, root, budget).map_err(|e| e.to_string())?,
+        _ => false,
+    };
+    let Some(first_close) = text[val_start..].find(ATEM_PARAM_CLOSE).map(|r| val_start + r) else {
+        let rem = &text[val_start..];
+        if rem.contains(ATEM_INVOKE_CLOSE) || rem.contains(ATEM_CALLS_CLOSE) {
+            return Err("malformed or unterminated <atem:parameter> block".into());
+        }
+        return Err(UNTERMINATED_CALL.into());
+    };
+    let (close, value) = if !is_string {
+        if let Some((jend, val)) = atem_json_value_close(text, val_start, first_close) {
+            (jend, val)
+        } else {
+            (first_close, decode_atem_value(&text[val_start..first_close]))
+        }
+    } else {
+        (first_close, Value::str(&text[val_start..first_close]))
+    };
+    args.insert(key, value);
+    Ok(close + ATEM_PARAM_CLOSE.len())
+}
+
+fn parse_atem_invoke(
+    text: &str,
+    pos: usize,
+    definitions: Option<&Definitions>,
+    budget: &mut WorkBudget,
+) -> std::result::Result<(usize, (String, String)), String> {
+    let (mut i, name) = parse_atem_open_tag(text, pos, "<atem:invoke").map_err(str::to_string)?;
+    if name.trim().is_empty() {
+        return Err("ATEM <atem:invoke> missing non-empty name attribute".into());
+    }
+    let root = definitions.and_then(|defs| defs.get(&name)).and_then(|f| f.get("parameters"));
+    let props = root
+        .map(|schema| resolve(schema, schema, 0, budget))
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .and_then(|schema| schema.get("properties"));
+    let mut args = Dict::new();
+    loop {
+        i += text[i..].len() - text[i..].trim_start().len();
+        if i >= text.len() {
+            return Err(UNTERMINATED_CALL.into());
+        }
+        let rest = &text[i..];
+        if rest.starts_with(ATEM_INVOKE_CLOSE) {
+            let args_json =
+                pyjson::dumps_compact(&Value::Dict(args)).map_err(|e| format!("tool call args dump failed: {e}"))?;
+            return Ok((i + ATEM_INVOKE_CLOSE.len(), (name, args_json)));
+        }
+        if is_atem_param_open(rest) {
+            i = parse_atem_param(text, i, root, props, budget, &mut args)?;
+        } else if "<atem:parameter".starts_with(rest) || ATEM_INVOKE_CLOSE.starts_with(rest) {
+            return Err(UNTERMINATED_CALL.into());
+        } else {
+            return Err("unexpected text inside <atem:invoke> block".into());
+        }
+    }
+}
+
 fn parse_atem_with_schema(
     payload: &str,
     definitions: Option<&Definitions>,
@@ -304,62 +502,53 @@ fn parse_atem_with_schema(
     if trimmed.is_empty() {
         return Err("empty ATEM tool call block".into());
     }
-    if let Some(open_pos) = trimmed.find(ATEM_CALLS_OPEN) {
-        if trimmed[open_pos + ATEM_CALLS_OPEN.len()..].find(ATEM_CALLS_CLOSE).is_none() {
-            return Err(UNTERMINATED_CALL.into());
-        }
-    }
-
+    let (wrapped, mut i) = if trimmed.starts_with(ATEM_CALLS_OPEN) {
+        (true, ATEM_CALLS_OPEN.len())
+    } else if ATEM_CALLS_OPEN.starts_with(trimmed) {
+        return Err(UNTERMINATED_CALL.into());
+    } else {
+        (false, 0)
+    };
     let mut calls = Vec::new();
-    let mut cursor = 0usize;
-    while let Some(m) = INVOKE_OPEN_RE.find_at(trimmed, cursor) {
-        let caps = INVOKE_OPEN_RE
-            .captures(&trimmed[m.start()..m.end()])
-            .ok_or_else(|| "malformed <atem:invoke> opening tag".to_string())?;
-        let raw_name = caps.get(1).or_else(|| caps.get(2)).map_or("", |c| c.as_str());
-        let name = unescape_xml_attr(raw_name);
-        if name.trim().is_empty() {
-            return Err("ATEM <atem:invoke> missing non-empty name attribute".into());
-        }
-        let body_start = m.end();
-        let Some(rel_close) = trimmed[body_start..].find(ATEM_INVOKE_CLOSE) else {
-            return Err(UNTERMINATED_CALL.into());
-        };
-        let body = &trimmed[body_start..body_start + rel_close];
-        // Guard against an unclosed <atem:parameter ...> tag inside this invoke block.
-        let root = definitions.and_then(|defs| defs.get(&name))
-            .and_then(|function| function.get("parameters"));
-        let properties = root.map(|schema| resolve(schema, schema, 0, &mut budget))
-            .transpose().map_err(|e| e.to_string())?.and_then(|schema| schema.get("properties"));
-        let mut param_count = 0usize;
-        let mut args = Dict::new();
-        for pcaps in PARAM_RE.captures_iter(body) {
-            let raw_key = pcaps.get(1).or_else(|| pcaps.get(2)).map_or("", |c| c.as_str());
-            let key = unescape_xml_attr(raw_key);
-            if key.is_empty() {
-                return Err("ATEM <atem:parameter> missing non-empty name attribute".into());
+    loop {
+        i += trimmed[i..].len() - trimmed[i..].trim_start().len();
+        if i >= trimmed.len() {
+            if wrapped {
+                return Err(UNTERMINATED_CALL.into());
             }
-            let raw_val = pcaps.get(3).map_or("", |c| c.as_str());
-            // The template writes string values verbatim, including quotes and JSON-looking text.
-            let string = match (root, properties.and_then(|p| p.get(&key))) {
-                (Some(root), Some(schema)) => raw_string(schema, root, &mut budget).map_err(|e| e.to_string())?,
-                _ => false,
+            break;
+        }
+        let rest = &trimmed[i..];
+        if wrapped && rest.starts_with(ATEM_CALLS_CLOSE) {
+            i += ATEM_CALLS_CLOSE.len();
+            if !trimmed[i..].trim().is_empty() {
+                return Err("unexpected trailing text after </atem:function_calls>".into());
+            }
+            break;
+        }
+        if rest.starts_with("<atem:invoke") {
+            let (next, call) = parse_atem_invoke(trimmed, i, definitions, &mut budget)?;
+            calls.push(call);
+            i = next;
+        } else if "<atem:invoke".starts_with(rest) || (wrapped && ATEM_CALLS_CLOSE.starts_with(rest)) {
+            return Err(UNTERMINATED_CALL.into());
+        } else if wrapped && calls.is_empty() {
+            let Some(rel) = rest.find("<atem:invoke") else {
+                let err = if rest.contains(ATEM_CALLS_CLOSE) {
+                    "malformed or incomplete <atem:invoke> block"
+                } else {
+                    UNTERMINATED_CALL
+                };
+                return Err(err.into());
             };
-            args.insert(key, if string { Value::str(raw_val) } else { decode_atem_value(raw_val) });
-            param_count += 1;
+            let gap = &rest[..rel];
+            if gap.contains("<atem:") || gap.contains("</atem:") {
+                return Err("malformed or incomplete <atem:invoke> block".into());
+            }
+            i += rel;
+        } else {
+            return Err("malformed or incomplete <atem:invoke> block".into());
         }
-        let open_param_tags = body.matches("<atem:parameter").count();
-        if open_param_tags != param_count {
-            return Err("malformed or unterminated <atem:parameter> block".into());
-        }
-        let args_json =
-            pyjson::dumps_compact(&Value::Dict(args)).map_err(|e| format!("tool call args dump failed: {e}"))?;
-        calls.push((name, args_json));
-        cursor = body_start + rel_close + ATEM_INVOKE_CLOSE.len();
-    }
-
-    if trimmed.matches("<atem:invoke").count() != calls.len() {
-        return Err("malformed or incomplete <atem:invoke> block".into());
     }
     if calls.is_empty() {
         return Err("missing <atem:invoke> block in tool call segment".into());
@@ -471,6 +660,7 @@ enum ParserState {
 pub struct MuseGlimmerStreamParser {
     definitions: Option<std::rc::Rc<Definitions>>,
     state: ParserState,
+    ignore_eos: bool,
     eos_seen: bool,
     finish_reason: Option<String>,
     buf: String,
@@ -498,6 +688,7 @@ impl MuseGlimmerStreamParser {
         MuseGlimmerStreamParser {
             definitions: None,
             state: ParserState::Between,
+            ignore_eos: false,
             eos_seen: false,
             finish_reason: None,
             buf: String::new(),
@@ -520,6 +711,12 @@ impl MuseGlimmerStreamParser {
         self
     }
 
+    /// Ignore stop IDs and keep literal stop markers as text. Message framing stays active.
+    pub fn with_ignore_eos(mut self, ignore_eos: bool) -> Self {
+        self.ignore_eos = ignore_eos;
+        self
+    }
+
     pub fn stopped(&self) -> bool {
         self.eos_seen
     }
@@ -536,18 +733,25 @@ impl MuseGlimmerStreamParser {
 
     /// Feed a decoded text piece together with its optional vocabulary token ID.
     ///
-    /// If `token_id` is `<|end_of_text|>` (`200001`) or `<|eot|>` (`200008`) and `text` does not already
-    /// include that stop marker, injects it so callers using `skip_special_tokens=true` still stop cleanly.
+    /// By default, inject missing stop markers for decoders that skip special tokens.
+    /// In ignore mode, remove only the matching suffix so any decoded prefix survives.
     pub fn feed_token(&mut self, token_id: Option<u32>, text: &str) -> MuseGlimmerDelta {
         let mut delta = MuseGlimmerDelta::default();
         if self.state == ParserState::Stopped {
             return delta;
         }
-        self.buf.push_str(text);
-        if token_id == Some(EOT_TOKEN_ID) && !text.contains(EOT_TOKEN) {
-            self.buf.push_str(EOT_TOKEN);
-        } else if token_id == Some(EOS_TOKEN_ID) && !text.contains(EOS_TOKEN) {
-            self.buf.push_str(EOS_TOKEN);
+        let stop = match token_id {
+            Some(EOS_TOKEN_ID) => Some(EOS_TOKEN),
+            Some(EOT_TOKEN_ID) => Some(EOT_TOKEN),
+            _ => None,
+        };
+        match stop {
+            Some(tag) if self.ignore_eos => self.buf.push_str(text.strip_suffix(tag).unwrap_or(text)),
+            Some(tag) if !text.contains(tag) => {
+                self.buf.push_str(text);
+                self.buf.push_str(tag);
+            }
+            _ => self.buf.push_str(text),
         }
         self.pump(&mut delta);
         delta
@@ -683,7 +887,7 @@ impl MuseGlimmerStreamParser {
         if self.buf.is_empty() {
             return false;
         }
-        if self.buf.starts_with(EOS_TOKEN) || self.buf.starts_with(EOT_TOKEN) {
+        if !self.ignore_eos && (self.buf.starts_with(EOS_TOKEN) || self.buf.starts_with(EOT_TOKEN)) {
             self.stop_on_eos();
             return false;
         }
@@ -703,7 +907,8 @@ impl MuseGlimmerStreamParser {
             self.enter_state(ParserState::ToolAtem);
             return true;
         }
-        if BETWEEN_PREFIX_TAGS.iter().any(|tag| tag.starts_with(self.buf.as_str())) {
+        let mut prefixes = self.segment_close_tags().iter().chain(&BETWEEN_OPEN_TAGS);
+        if prefixes.any(|tag| tag.starts_with(self.buf.as_str())) {
             return false;
         }
         // Not a structured framing prefix: enter plain content state so later chunks cannot hijack into a header.
@@ -762,11 +967,20 @@ impl MuseGlimmerStreamParser {
         true
     }
 
+    fn segment_close_tags(&self) -> &'static [&'static str] {
+        if self.ignore_eos {
+            &[EOM_TOKEN, START_ASSISTANT]
+        } else {
+            &SEGMENT_CLOSE_TAGS
+        }
+    }
+
     fn step_body(&mut self, delta: &mut MuseGlimmerDelta, is_reasoning: bool) -> bool {
         if self.buf.is_empty() {
             return false;
         }
-        if let Some((pos, tag)) = find_earliest(&self.buf, &SEGMENT_CLOSE_TAGS) {
+        let tags = self.segment_close_tags();
+        if let Some((pos, tag)) = find_earliest(&self.buf, tags) {
             if pos > 0 {
                 if is_reasoning {
                     self.emit_reasoning(delta, pos);
@@ -782,7 +996,7 @@ impl MuseGlimmerStreamParser {
             self.state = ParserState::Between;
             return true;
         }
-        let hold = held_suffix(&self.buf, &SEGMENT_CLOSE_TAGS);
+        let hold = held_suffix(&self.buf, tags);
         let emit_len = self.buf.len() - hold;
         if emit_len > 0 {
             if is_reasoning {
@@ -796,7 +1010,7 @@ impl MuseGlimmerStreamParser {
 
     fn step_tool_atem(&mut self, delta: &mut MuseGlimmerDelta) -> bool {
         let scan_start = self.tool_scan_from.min(self.buf.len());
-        let Some((rel_pos, tag)) = find_earliest(&self.buf[scan_start..], &SEGMENT_CLOSE_TAGS) else {
+        let Some((rel_pos, tag)) = find_earliest(&self.buf[scan_start..], self.segment_close_tags()) else {
             let mut next = self.buf.len().saturating_sub(SEGMENT_CLOSE_MAX_LEN - 1);
             while next > 0 && !self.buf.is_char_boundary(next) {
                 next -= 1;
@@ -900,5 +1114,108 @@ fn check_finite_json(value: &Value) -> std::result::Result<(), String> {
             Ok(())
         }
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_stops_on_token_ids_and_literal_markers() {
+        for (id, tag) in [(EOS_TOKEN_ID, EOS_TOKEN), (EOT_TOKEN_ID, EOT_TOKEN)] {
+            for (token, text) in [(Some(id), ""), (Some(id), tag), (None, tag)] {
+                for prefix in ["", "before"] {
+                    let mut parser = MuseGlimmerStreamParser::new();
+                    parser.feed(prefix);
+                    parser.feed_token(token, text);
+                    assert!(parser.stopped());
+                    assert!(parser.feed("after").content.is_empty());
+                    let result = parser.finish("length");
+                    assert_eq!(result.content, prefix);
+                    assert_eq!(result.finish_reason, "stop");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ignored_stop_prefixes_stream_as_soon_as_they_are_unambiguous() {
+        for partial in ["<|end", "<|eot"] {
+            let mut parser = MuseGlimmerStreamParser::new().with_ignore_eos(true);
+            assert_eq!(parser.feed(partial).content, partial);
+            assert_eq!(parser.feed(partial).content, partial);
+            assert_eq!(parser.finish("length").content, partial.repeat(2));
+        }
+    }
+
+    fn check_stream(id: Option<u32>, text: &str, kept: &str, width: usize) {
+        let mut parser = MuseGlimmerStreamParser::new().with_ignore_eos(true);
+        let mut stream = MuseGlimmerDelta::default();
+        let mut feed = |token, piece: &str| {
+            let delta = parser.feed_token(token, piece);
+            assert!(!parser.stopped());
+            stream.content.push_str(&delta.content);
+            stream.reasoning_content.push_str(&delta.reasoning_content);
+            stream.tool_calls.extend(delta.tool_calls);
+        };
+        let open = r#"c<|eom|> to=f<|message|><atem:function_calls><atem:invoke name="f"><atem:parameter name="x">X"#;
+        let close = "x</atem:parameter></atem:invoke></atem:function_calls><|start|>assistant to=user<|message|>done";
+        let parts = ["B<|eom|> to=self<|message|>R", "r<|start|>assistant to=user<|message|>C", open, close];
+        // A decoded token is atomic. The literal ASCII stream can split at any byte.
+        let mut feed_part = |piece: &str| {
+            if id.is_some() {
+                feed(id, text);
+            }
+            for chunk in piece.as_bytes().chunks(width) {
+                feed(None, std::str::from_utf8(chunk).unwrap());
+            }
+        };
+        if id.is_some() {
+            parts.into_iter().for_each(feed_part);
+        } else {
+            feed_part(&format!("{text}{}", parts.join(text)));
+        }
+        let result = parser.finish("length");
+        assert!(!parser.stopped());
+        assert_eq!(result.finish_reason, "length");
+        assert!(result.malformed.is_empty(), "{:?}", result.malformed);
+        assert_eq!(result.content, format!("{kept}BC{kept}cdone"));
+        assert_eq!(result.reasoning_content, format!("R{kept}r"));
+        assert_eq!(stream.content, result.content);
+        assert_eq!(stream.reasoning_content, result.reasoning_content);
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(stream.tool_calls.len(), 1);
+        let delta = &stream.tool_calls[0].get("tool_calls").unwrap().as_list().unwrap()[0];
+        for call in [&result.tool_calls[0], delta] {
+            let f = call.get("function").unwrap();
+            assert_eq!(f.get("name").unwrap().as_str(), Some("f"));
+            assert_eq!(f.get("arguments").unwrap().as_str().unwrap(), format!(r#"{{"x":"X{kept}x"}}"#));
+        }
+    }
+
+    #[test]
+    fn ignore_eos_preserves_frames_in_every_state() {
+        for width in [1, usize::MAX] {
+            for (id, tag) in [(EOS_TOKEN_ID, EOS_TOKEN), (EOT_TOKEN_ID, EOT_TOKEN)] {
+                check_stream(Some(id), "", "", width);
+                check_stream(Some(id), tag, "", width);
+                check_stream(Some(id), &format!("\u{FFFD}{tag}"), "\u{FFFD}", width);
+                check_stream(None, tag, tag, width);
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn ignore_eos_strips_only_the_matching_suffix(width in 1usize..100, eos in proptest::bool::ANY) {
+            let (id, tag, other) = if eos {
+                (EOS_TOKEN_ID, EOS_TOKEN, EOT_TOKEN)
+            } else {
+                (EOT_TOKEN_ID, EOT_TOKEN, EOS_TOKEN)
+            };
+            check_stream(Some(id), other, other, width);
+            check_stream(Some(id), &format!("{tag}{tag}"), tag, width);
+        }
     }
 }

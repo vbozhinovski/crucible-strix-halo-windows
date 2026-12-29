@@ -72,9 +72,7 @@
 #include "runtime/verify_dispatch.h"
 
 #include "layers/gdn_rows.h"
-#ifdef QWEN4_MODEL_TARGET
 #include "layers/gdn_verify_split.h"
-#endif
 #include "layers/persistent_decode.h"
 #include "layers/persistent_gdn.h"
 #include "layers/ablation_device.h"
@@ -144,6 +142,14 @@ class Engine {
   Engine(const std::string& dir, int max_ctx, int prefill_rows = 0, int mtp_rows = 0, bool phase_routing = false,
          bool paged_kv = false, DeepConfReadout* confidence = nullptr)
       : paged_kv_(paged_kv), ctx_(max_ctx), mtp_rows_(mtp_rows), confidence_(confidence) {
+    struct InitGuard {
+      Engine* self;
+      bool armed = true;
+      ~InitGuard() { if (armed) self->ReleaseOwnedResources(); }
+    } init_guard{this};
+    if (const char* route_path = crucible::SwitchText("CRUCIBLE_ROUTE_DUMP")) {
+      route_dump_ = std::fopen(route_path, "ab");
+    }
     // The start switch checks (runtime/engine_start_switches.h, shared with the C ABI's CPU fake): a bad value is
     // fatal (exit 2 in the CLI, CRUCIBLE_E_CONFIG in a C ABI load).
     const EngineStartSwitches start = ReadEngineStartSwitches(hc_wmma_, ctx_);
@@ -298,34 +304,16 @@ class Engine {
     qsa_sync_ = Zeros<unsigned>(4);
     hcw_ = HcW2Alloc();
     hcw_.hi_only = hc_mix_hi_;
-#ifdef QWEN4_MODEL_TARGET
     gdn_split_ = GdnSplitAlloc();
-#endif
     LoadAblation(capacity);
     if (prefill_rows_) InitPrefill();
     InitHeadScreen();
-    std::fprintf(stderr, "weights %.2f GB, context %d, prefill rows %d\n", m_.bytes / 1e9, ctx_, prefill_rows_);
-    std::fprintf(stderr, "prefill: %s\n", prefill_path_.c_str());
-    if (compact_state_)
-      std::fprintf(stderr, "sequence storage: CRUCIBLE_COMPACT_STATE=1 raw_slots=%d mtp=lazy logical_state_bytes=%zu fixed_state_bytes=%zu\n",
-                   kQsaRawSlots, SequenceState::Bytes(ctx_, true, false, mtp_rows_, 0, 0, qsa_pool_bf16_, qsa_kv_layout_), SequenceState::FixedBytes());
-    if (qsa_kv_layout_ != kQsaKvLayoutFp16) {
-      const auto kvd = KvqLayoutDesc(qsa_kv_layout_);
-      const char* lbl = qsa_kv_layout_ == kQsaKvLayoutQ8Q4_1 ? "q8-q4_1" : "q8";
-      std::fprintf(stderr, "qsa kv cache: CRUCIBLE_QSA_KV_QUANT=%s layout=%d k_head=%zu v_head=%zu pos_bytes=%zu\n",
-                   lbl, qsa_kv_layout_, kvd.k_head_bytes, kvd.v_head_bytes, kvd.TotalPosBytes());
-    }
-    if (loop_loaded_)
-      std::fprintf(stderr, "looped sequence storage: extra_gdn=%d extra_qsa=%d pooled_banks=%d loop_ctx=%d logical_state_bytes=%zu fixed_state_bytes=%zu\n",
-                   SlotLoopExtraGdn(), SlotLoopExtraQsa(), loop_pool_banks_, LoopContext(),
-                   SequenceState::Bytes(ctx_, compact_state_, false, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa(), qsa_pool_bf16_, qsa_kv_layout_),
-                   SequenceState::FixedBytesWithExtra(SlotLoopExtraGdn()));
-    if (mtp_rows_ > 0 && mtp_rows_ < ctx_) std::fprintf(stderr, "sequence storage: mtp_rows=%d of context %d\n", mtp_rows_, ctx_);
-    const char* warmup = crucible::SwitchText("CRUCIBLE_WARMUP");
-    if (!paged_kv_ && (!warmup || std::string(warmup) != "0")) WarmUp();
-    else if (warmup && std::string(warmup) == "0") std::fprintf(stderr, "warmup disabled by CRUCIBLE_WARMUP=0\n");
-    ReportMemory("ready");
+    FinishEngineStart();
+    init_guard.armed = false;
   }
+  Engine(const Engine&) = delete;
+  Engine& operator=(const Engine&) = delete;
+  ~Engine() { ReleaseOwnedResources(); }
 
   bool PagedKvEnabled() const noexcept { return paged_kv_ && paged_kv_ctrl_ != nullptr; }
   QsaUnifiedKvController* PagedKvController() noexcept { return paged_kv_ctrl_.get(); }
@@ -452,17 +440,13 @@ class Engine {
   void DraftHead(const std::vector<int>& blocks, bool last_only, bool dense = false, bool adapt = false) {
     // A resident harness reconfigures the head between requests. Dense mode
     // owns its uploaded selection; block mode's mapping belongs to block_head_.
-    if (draft_dense_) {
-      HIP_OK(hipFree(draft_dense_));
-      if (draft_blocks_) HIP_OK(hipFree(draft_blocks_));
-    }
+    ClearDraftGroups();
+    if (__half* p = std::exchange(draft_dense_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (int* p = std::exchange(draft_dense_blocks_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
 #ifdef QWEN4_MODEL_TARGET
     // Captured nodes own the current draft head's device addresses.
     draft_graph_.Clear();
-    if (bf16_draft_blocks_dev_) {
-      HIP_OK(hipFree(bf16_draft_blocks_dev_));
-      bf16_draft_blocks_dev_ = nullptr;
-    }
+    if (int* p = std::exchange(bf16_draft_blocks_dev_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
     bf16_draft_q_.reset();
     bf16_draft_active_ = false;
     bf16_draft_dense_ = false;
@@ -473,7 +457,6 @@ class Engine {
     draft_q_.reset();  // it reads the block head's tiles
     block_head_.reset();
     draft_blocks_ = nullptr;
-    draft_dense_ = nullptr;
     draft_size_ = 0;
     draft_head_.O = 0;
     draft_last_only_ = last_only || !blocks.empty();
@@ -485,13 +468,20 @@ class Engine {
     }
 #ifdef QWEN4_MODEL_TARGET
     if (m_.head.IsBf16()) {
+      const size_t cap = dense ? blocks.size() : (adapt ? (size_t)(kVocab / 128) : blocks.size());
+      int* dev_blocks = nullptr;
+      HIP_OK(hipMalloc(&dev_blocks, cap * sizeof(int)));
+      try {
+        HIP_OK(hipMemcpy(dev_blocks, blocks.data(), blocks.size() * sizeof(int), hipMemcpyHostToDevice));
+      } catch (...) {
+        HIP_OK_CLEANUP(hipFree(dev_blocks));
+        throw;
+      }
       bf16_draft_active_ = true;
       bf16_draft_dense_ = dense;
       bf16_draft_adaptive_ = !dense && adapt;
       bf16_draft_blocks_host_ = blocks;
-      const size_t cap = dense ? blocks.size() : (adapt ? (size_t)(kVocab / 128) : blocks.size());
-      HIP_OK(hipMalloc(&bf16_draft_blocks_dev_, cap * sizeof(int)));
-      HIP_OK(hipMemcpy(bf16_draft_blocks_dev_, blocks.data(), blocks.size() * sizeof(int), hipMemcpyHostToDevice));
+      bf16_draft_blocks_dev_ = dev_blocks;
       draft_blocks_ = bf16_draft_blocks_dev_;
       if (dense) {
         draft_size_ = (int)blocks.size();
@@ -526,9 +516,18 @@ class Engine {
 #endif
     if (m_.head.IsBf16()) return;
     if (dense) {
-      draft_blocks_ = Upload(blocks);
+      int* blocks_dev = crucible::Upload(blocks);
+      __half* dense_dev = nullptr;
+      try {
+        dense_dev = PackDraftDense(m_.head, blocks);
+      } catch (...) {
+        HIP_OK_CLEANUP(hipFree(blocks_dev));
+        throw;
+      }
+      draft_dense_blocks_ = blocks_dev;
+      draft_blocks_ = blocks_dev;
       draft_size_ = (int)blocks.size();
-      draft_dense_ = PackDraftDense(m_.head, blocks);
+      draft_dense_ = dense_dev;
       std::fprintf(stderr, "draft head %d tokens, %.2f MB, fp16 selected rows\n",
                    draft_size_, (double)draft_size_ * kHidden * sizeof(__half) / 1e6);
       return;
@@ -757,7 +756,8 @@ class Engine {
     head_screen_ws_.active = false;
     head_screen_plan_ = nullptr;
     head_screen_hint_ = crucible::HeadScreenHint::kTopK;
-    for (auto& mark : marks_) HIP_OK(hipEventDestroy(mark.first));
+    for (auto& mark : marks_)
+      if (hipEvent_t ev = std::exchange(mark.first, nullptr)) HIP_OK_CLEANUP(hipEventDestroy(ev));
     marks_.clear();
     prof_ = false;
     ptime_.clear();
@@ -1283,6 +1283,52 @@ class Engine {
   }
   bool HasVision() const { return vision_ != nullptr; }
 
+  // Frees the embeddings of encoded images that end at or before prompt row `cursor`: no later chunk reads them.
+  void ReleaseImageRows(SequenceState& state, size_t cursor) {
+    bool synced = false;
+    for (size_t i = 0; i < state.vision_next; ++i) {
+      auto& bound = state.vision_images[i];
+      if (!bound.embeds || size_t(bound.image.End()) > cursor) continue;
+      if (!synced) { HIP_OK(hipDeviceSynchronize()); synced = true; }
+      uint16_t* ptr = std::exchange(bound.embeds, nullptr);
+      state.image_spans[i].embeds = nullptr;
+      HIP_OK_CLEANUP(hipFree(ptr));
+    }
+  }
+  void ClearImages(SequenceState& state) {
+    const bool held = state.vision_x || std::any_of(state.vision_images.begin(), state.vision_images.end(),
+                                                    [](const auto& bound) { return bound.embeds != nullptr; });
+    if (held) HIP_OK(hipDeviceSynchronize());
+    for (size_t i = 0; i < state.vision_images.size(); ++i) {
+      if (uint16_t* p = std::exchange(state.vision_images[i].embeds, nullptr)) {
+        if (i < state.image_spans.size()) state.image_spans[i].embeds = nullptr;
+        HIP_OK_CLEANUP(hipFree(p));
+      }
+    }
+    if (float* p = std::exchange(state.vision_x, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    state.vision_images.clear();
+    std::vector<uint8_t>().swap(state.vision_rgb);
+    state.image_spans.clear();
+    state.vision_next = 0;
+    state.vision_slice = 0;
+    state.mrope_on = false;
+  }
+  // Test hook: encoder output of one image, bf16 rows copied to the host.
+  std::vector<uint16_t> EncodeImage(const ImageInput& image, const std::vector<uint8_t>& rgb) {
+    if (!vision_) throw std::runtime_error("vision is not enabled");
+    struct OutGuard {
+      uint16_t* ptr = nullptr;
+      ~OutGuard() {
+        if (uint16_t* p = std::exchange(ptr, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+      }
+    } out;
+    HIP_OK(hipMalloc(&out.ptr, size_t(image.Tokens()) * kHidden * sizeof(uint16_t)));
+    vision_->Encode(image, rgb.data(), out.ptr);
+    std::vector<uint16_t> host(size_t(image.Tokens()) * kHidden);
+    HIP_OK(hipMemcpy(host.data(), out.ptr, host.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+    return host;
+  }
+
   // Binds a request's images to state before its prompt runs. Images that end inside the first
   // `cached` prompt tokens come from a restored snapshot: they need no encoder pass and no pixels.
   // Deferred binding leaves the encoder work to EncodeVisionSlice (batch serve runs it between other
@@ -1343,8 +1389,7 @@ class Engine {
       state.vision_slice = 0;
     }
     if (state.vision_next == state.vision_images.size() && state.vision_x) {
-      HIP_OK(hipFree(state.vision_x));
-      state.vision_x = nullptr;
+      HIP_OK_CLEANUP(hipFree(std::exchange(state.vision_x, nullptr)));
     }
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   }
@@ -1353,32 +1398,6 @@ class Engine {
   void PrepareVisionPixels(SequenceState& state) const {
     if (state.vision_next >= state.vision_images.size() || state.vision_slice || !state.vision_rgb.empty()) return;
     state.vision_rgb = ReadImagePixels(state.vision_images[state.vision_next].image);
-  }
-  // Frees the embeddings of encoded images that end at or before prompt row `cursor`: no later chunk reads them.
-  void ReleaseImageRows(SequenceState& state, size_t cursor) {
-    bool synced = false;
-    for (size_t i = 0; i < state.vision_next; ++i) {
-      auto& bound = state.vision_images[i];
-      if (!bound.embeds || size_t(bound.image.End()) > cursor) continue;
-      if (!synced) { HIP_OK(hipDeviceSynchronize()); synced = true; }
-      HIP_OK(hipFree(bound.embeds));
-      bound.embeds = nullptr;
-      state.image_spans[i].embeds = nullptr;
-    }
-  }
-  void ClearImages(SequenceState& state) {
-    const bool held = state.vision_x || std::any_of(state.vision_images.begin(), state.vision_images.end(),
-                                                    [](const auto& bound) { return bound.embeds != nullptr; });
-    if (held) HIP_OK(hipDeviceSynchronize());
-    for (const auto& bound : state.vision_images) if (bound.embeds) HIP_OK(hipFree(bound.embeds));
-    if (state.vision_x) HIP_OK(hipFree(state.vision_x));
-    state.vision_x = nullptr;
-    state.vision_images.clear();
-    std::vector<uint8_t>().swap(state.vision_rgb);
-    state.image_spans.clear();
-    state.vision_next = 0;
-    state.vision_slice = 0;
-    state.mrope_on = false;
   }
   // Startup admission (train13-audit L1): the encoder scratch at the largest image, and per slot the residual stream
   // and the embeddings of the images that can overlap one bulk launch (a merged launch can pass the grid).
@@ -1390,17 +1409,6 @@ class Engine {
     bytes -= std::min<uint64_t>(bytes, vision_->ScratchBytes());
     for (const int context : slot_contexts) bytes += VisionSlotBytes(context, chunk, kHidden);
     return bytes;
-  }
-  // Test hook: encoder output of one image, bf16 rows copied to the host.
-  std::vector<uint16_t> EncodeImage(const ImageInput& image, const std::vector<uint8_t>& rgb) {
-    if (!vision_) throw std::runtime_error("vision is not enabled");
-    uint16_t* out = nullptr;
-    HIP_OK(hipMalloc(&out, size_t(image.Tokens()) * kHidden * sizeof(uint16_t)));
-    vision_->Encode(image, rgb.data(), out);
-    std::vector<uint16_t> host(size_t(image.Tokens()) * kHidden);
-    HIP_OK(hipMemcpy(host.data(), out, host.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
-    HIP_OK(hipFree(out));
-    return host;
   }
   void ResetMtp() {
     ResetQsaCache(sequence_->qc, kLayers, sequence_->mtp_capacity,
@@ -1662,13 +1670,13 @@ class Engine {
 
   template <class T> T* Zeros(size_t n) {
     T* pointer = crucible::Zeros<T>(n);
-    buffers_.push_back({pointer, n * sizeof(T)});
+    TrackOwned(pointer, n * sizeof(T));
     return pointer;
   }
 
   template <class T> T* Scratch(size_t n) {
     T* pointer = crucible::Scratch<T>(n);
-    buffers_.push_back({pointer, n * sizeof(T)});
+    TrackOwned(pointer, n * sizeof(T));
     return pointer;
   }
 
@@ -1737,7 +1745,7 @@ class Engine {
 
   template <class T> T* Upload(const std::vector<T>& values) {
     T* pointer = crucible::Upload(values);
-    if (pointer) buffers_.push_back({pointer, values.size() * sizeof(T)});
+    TrackOwned(pointer, values.size() * sizeof(T));
     return pointer;
   }
 
@@ -1799,14 +1807,39 @@ class Engine {
   };
   // output_abl: CRUCIBLE_ABLATE_MODE=request only, the ablated output projection (output is then the stock one).
   // sh_gu, sh_dn: CRUCIBLE_LOOP_ADAPTER bulk shared-expert prefill GEMMs for layers with shared-expert LoRAs.
-  struct PrefillLayer { PrefillLinear input, output, output_abl, sh_gu, sh_dn; };
+  struct PrefillLayer {
+    PrefillLinear input, output, output_abl, sh_gu, sh_dn;
+    void Free() noexcept {
+      input.Free();
+      output.Free();
+      output_abl.Free();
+      sh_gu.Free();
+      sh_dn.Free();
+    }
+  };
   // The bulk MTP warm-up of one row count: fc_embedding and fc_hidden groups, and the MTP layer's input projections.
   struct MtpPrefillPlan {
     std::vector<PrefillLinear> fuse;
     PrefillLayer layer;
+    MtpPrefillPlan() = default;
+    MtpPrefillPlan(const MtpPrefillPlan&) = delete;
+    MtpPrefillPlan& operator=(const MtpPrefillPlan&) = delete;
+    ~MtpPrefillPlan() { Free(); }
+    void Free() noexcept {
+      for (auto& g : fuse) g.Free();
+      fuse.clear();
+      layer.Free();
+    }
   };
   struct PrefillPlans {
     PrefillLayer layers[kLayers];
+    PrefillPlans() = default;
+    PrefillPlans(const PrefillPlans&) = delete;
+    PrefillPlans& operator=(const PrefillPlans&) = delete;
+    ~PrefillPlans() { Free(); }
+    void Free() noexcept {
+      for (auto& layer : layers) layer.Free();
+    }
     size_t DeviceBytes() const {
       size_t bytes = 0;
       for (const auto& layer : layers)
@@ -1821,7 +1854,12 @@ class Engine {
     Group head, mtp_in;
     // Spill-free fused WMMA plan for wide-verify LM head projections.
     PrefillLinear head_wmma;
+    Plans() = default;
+    Plans(const Plans&) = delete;
+    Plans& operator=(const Plans&) = delete;
     ~Plans() {
+      const FatalMode mode = CurrentFatalMode();
+      const FatalScope scope(mode == FatalMode::kExit ? mode : FatalMode::kRecord);
       for (auto& layer : L) layer.a_in_wmma.Free();
       head_wmma.Free();
     }
@@ -1840,19 +1878,12 @@ class Engine {
       return;
     }
 #endif
-    for (void* p : {(void*)draft_group_.d_jobs, (void*)draft_group_.d_items,
-                    (void*)draft_group_.d_in, (void*)draft_group_.d_out})
-      if (p) HIP_OK(hipFree(p));
-    for (auto& group : draft_groups_) {
-      if (!group) continue;
-      for (void* p : {(void*)group->d_jobs, (void*)group->d_items, (void*)group->d_in, (void*)group->d_out})
-        if (p) HIP_OK(hipFree(p));
-      group.reset();
-    }
+    ClearDraftGroups();
     draft_head_ = block_head_->Front();
     draft_blocks_ = block_head_->Mapping();
     Build(draft_group_, {Job(draft_head_, x_, kHidden, logits_, draft_head_.O,
-                              kEpiStore, nullptr, 1)}, 1, true, 0, {draft_head_.front_s});
+                              kEpiStore, nullptr, 1)}, 1, true, 0, {draft_head_.front_s},
+          8, -1, 0, false, nullptr, 0, 0, /*tracked=*/false);
   }
 
   // front_s: one entry per job for dense decode groups that may use the front
@@ -1882,7 +1913,8 @@ class Engine {
 
   void Build(Group& g, std::vector<LinJob> jobs, int R, bool fixedS, size_t poff0 = 0,
              const std::vector<int>& front_s = {}, int item_blocks = 8, int shared_job = -1, size_t xoff0 = 0,
-             bool use_front_splits = false, ExpertTable* experts = nullptr, int pass_rows = 0, int stride = 0) {
+             bool use_front_splits = false, ExpertTable* experts = nullptr, int pass_rows = 0, int stride = 0,
+             bool tracked = true) {
     std::vector<std::pair<int, int>> io;
     for (const LinJob& j : jobs) io.push_back({j.I, j.O});
     const bool pin_front = use_front_splits && !fixedS && !front_s.empty() && front_s[0] > 0;
@@ -1927,29 +1959,14 @@ class Engine {
       std::fprintf(stderr, "scratch overflow\n");
       std::exit(1);
     }
-    g.jobs = jobs;
-    g.has_k6 = std::any_of(jobs.begin(), jobs.end(), [](const LinJob& j) { return j.K == 6; });
-    g.wide = std::any_of(jobs.begin(), jobs.end(), [](const LinJob& j) { return WideDecodeK(j.K); });
-    g.d_jobs = Upload(jobs);
     const bool loaded_front = !front_s.empty() && front_s[0] > 0;
     for (size_t i = 0; loaded_front && i < jobs.size(); ++i)
       if (front_s[i] != jobs[i].S) {
         std::fprintf(stderr, "front tile order split %d differs from decode split %d\n", front_s[i], jobs[i].S);
         std::exit(1);
       }
-    if (loaded_front) g.d_front = g.d_jobs;
-    if (experts && phase_routing_) BuildExpertTable(*experts, g, items, item_blocks, pass_rows, stride);
-    else g.d_items = shared_job<0?Upload(items):Upload(MoeSharedFirstItems(items,shared_job));
-    g.d_in = need_xf ? Upload(in) : nullptr;
-    g.d_out = need_xf ? Upload(out) : nullptr;
-    if (!experts || !phase_routing_) g.nitems = (int)items.size();
-    g.nin = (int)in.size();
-    g.nout = (int)out.size();
-    g.R = R;
-    g.lds = (size_t)R * maxspan * 32;
-    g.aligned = std::all_of(jobs.begin(), jobs.end(), [](const LinJob& j) { return (j.I / 16 / j.S) % kPrefetch == 0; });
-    g.aligned_chunk = std::all_of(jobs.begin(), jobs.end(),
-                                  [](const LinJob& j) { return (j.I / 16 / j.S) % lin_ring::kChunk == 0; });
+    CommitBuiltGroup(g, jobs, items, in, out, R, maxspan, loaded_front, need_xf, item_blocks, shared_job, experts,
+                     pass_rows, stride, tracked);
   }
 
   static_assert(kHcWRows == kHcWRowsMax);
@@ -2334,8 +2351,14 @@ class Engine {
     auto& b = pgdn_items_[li];
     if (!b[0].items) {
       const int grid = PersistentGdnBlocks(lds);
-      b[0] = BuildBalancedItems(G.a_in.jobs, grid, true);
-      b[1] = BuildBalancedItems(G.a_out.jobs, grid, true);
+      BalancedItems in_items = BuildBalancedItems(G.a_in.jobs, grid, true);
+      try {
+        b[1] = BuildBalancedItems(G.a_out.jobs, grid, true);
+      } catch (...) {
+        FreeBalancedItems(in_items);
+        throw;
+      }
+      b[0] = in_items;
     }
     // The grid barriers need every block resident; lookahead blocks take CU slots.
     if (PlansFor(1).policy.blocks != 0) {
@@ -2630,7 +2653,6 @@ class Engine {
                                     post_, R, true, true);
     } else
 #endif
-#ifdef QWEN4_MODEL_TARGET
     {
       const Group& aout = abl_attn && abl_request_ ? G.a_out_abl : G.a_out;
       if (!NumericsExact() && R > ring_rows::kRingChunkRows && R <= kPackedRows && ReadsFront(aout) &&
@@ -2645,9 +2667,6 @@ class Engine {
         RunGroup(aout, false, true);
       }
     }
-#else
-    RunGroup(abl_attn && abl_request_ ? G.a_out_abl : G.a_out, false, true);
-#endif
     if (loop_active_passes_ > 0 && li < kLayers) {
       const LoopTarget out_t = L.attn ? LoopTarget::kQsaO : LoopTarget::kGdnOut;
       const int out_in = L.attn ? kQsaOutWidth : kGdnValueWidth;
@@ -3185,7 +3204,7 @@ class Engine {
   // True when an EXL3 dense group in wide verify fits the fused packed WMMA path:
   // Qwen4 uses R > 16 (RM=2); Flash-Next uses R > 8 (RM=1 for R=9..16, RM=2 for R=17..32).
   static bool CanUseVerifyWmma(const std::vector<LinJob>& jobs, const std::vector<int>& front_s) {
-    constexpr int kMinWmmaRows = ring_rows::kRingChunkRows;
+    constexpr int kMinWmmaRows = VerifyWmmaMinRows(ring_rows::kRingChunkRows);
     if (NumericsExact() || jobs.empty() || jobs[0].R <= kMinWmmaRows) return false;
     std::vector<int> widths;
     widths.reserve(jobs.size());
@@ -4098,25 +4117,6 @@ class Engine {
     }
   }
 
-  // R rows of stride ldh as one tight device block: H itself, or a copy in the debug staging buffer.
-  const float* TightRows(const float* H, int ldh, int R, bool h_fp16 = false) {
-    if (ldh == kWide && !h_fp16) return H;
-    const size_t floats = (size_t)R * kWide;
-    if (dump_pack_floats_ < floats) {
-      if (dump_pack_) HIP_OK(hipFree(dump_pack_));
-      HIP_OK(hipMalloc(&dump_pack_, floats * sizeof(float)));
-      dump_pack_floats_ = floats;
-    }
-    if (h_fp16) {
-      Fp16RowsToFp32Kernel<<<dim3(kWide / 1024, R), 256>>>(
-          reinterpret_cast<const uint16_t*>(H), ldh, dump_pack_, kWide, R);
-      return dump_pack_;
-    }
-    HIP_OK(hipMemcpy2D(dump_pack_,kWide*sizeof(float),H,ldh*sizeof(float),
-                       kWide*sizeof(float),R,hipMemcpyDeviceToDevice));
-    return dump_pack_;
-  }
-
   void Dump(const std::string& dir, int idx, int R, const float* H = nullptr, int ldh = kWide, bool h_fp16 = false) {
 #if CRUCIBLE_DEBUG_NONFINITE & 13
     DebugAfterLayer(idx, R, const_cast<float*>(H ? H : H_), ldh);
@@ -4137,31 +4137,9 @@ class Engine {
                  h.data() + (size_t)r * kWide, kWide);
   }
 
-  void Mark(const char* name) {
-#ifdef CRUCIBLE_QSA_TRACE
-    StageTrace(name);
-#endif
-    if (!prof_) return;
-    hipEvent_t e;
-    HIP_OK(hipEventCreate(&e));
-    HIP_OK(hipEventRecord(e, 0));
-    marks_.push_back({e, profile_scope_ + name});
-  }
-  void Collect() {
-    if (!prof_ || marks_.empty()) return;
-    HIP_OK(hipEventSynchronize(marks_.back().first));
-    for (size_t i = 1; i < marks_.size(); ++i) {
-      float ms;
-      HIP_OK(hipEventElapsedTime(&ms, marks_[i - 1].first, marks_[i].first));
-      ptime_[marks_[i].second] += ms;
-    }
-    for (auto& m : marks_) HIP_OK(hipEventDestroy(m.first));
-    marks_.clear();
-  }
-
   // CRUCIBLE_ROUTE_DUMP=FILE (analysis only; it synchronizes): appends one record per trunk MoE call:
   // int32 layer, int32 R, then R x kTopK int32 expert IDs.
-  FILE* route_dump_ = crucible::SwitchText("CRUCIBLE_ROUTE_DUMP") ? std::fopen(crucible::SwitchText("CRUCIBLE_ROUTE_DUMP"), "ab") : nullptr;
+  FILE* route_dump_ = nullptr;
   void DumpRoutes(int li, int R) {
     std::vector<int> ids(size_t(R) * moe_top_k_);
     HIP_OK(hipMemcpy(ids.data(), sel_moe_, ids.size() * sizeof(int), hipMemcpyDeviceToHost));
@@ -4210,6 +4188,7 @@ class Engine {
   std::unique_ptr<DraftQuantHead> draft_q_;
   Lin draft_head_;
   __half* draft_dense_ = nullptr;
+  int* draft_dense_blocks_ = nullptr;
   int draft_size_ = 0;
   Group draft_group_;
   DraftChoice* choice_ = nullptr;
@@ -4252,6 +4231,7 @@ class Engine {
   PinnedBuffer<int, kPackedRows> host_ids_;
   bool prof_ = false, warming_ = false;
   std::vector<DeviceSpan> buffers_;
+  std::vector<void*> owned_allocs_;
   std::vector<std::pair<hipEvent_t, std::string>> marks_;
   std::map<std::string, double> ptime_;
   Model m_;
@@ -4285,13 +4265,18 @@ class Engine {
       return *this;
     }
     ~LoopPassBankStorage() { Free(); }
-    void Free() {
-      for (const auto& c : qsa)
-        for (void* p : {(void*)c.k, (void*)c.v, (void*)c.ik_raw, (void*)c.ik_pool})
-          if (p) HIP_OK_CLEANUP(hipFree(p));
-      for (const auto& g : gdn)
-        for (void* p : {(void*)g.state, (void*)g.hist, (void*)g.pend})
-          if (p) HIP_OK_CLEANUP(hipFree(p));
+    void Free() noexcept {
+      for (auto& c : qsa) {
+        if (__half* p = std::exchange(c.k, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+        if (__half* p = std::exchange(c.v, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+        if (float* p = std::exchange(c.ik_raw, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+        if (QsaPoolElem* p = std::exchange(c.ik_pool, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+      }
+      for (auto& g : gdn) {
+        if (float* p = std::exchange(g.state, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+        if (float* p = std::exchange(g.hist, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+        if (float* p = std::exchange(g.pend, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+      }
       qsa.clear();
       gdn.clear();
     }
@@ -4458,8 +4443,8 @@ class Engine {
   // CRUCIBLE_GDN_VERIFY (gdn_verify_switch.h): resolved here so a bad value stops the engine at start, not at the first
   // GDN launch. The launch paths read the same value through GdnVerifyOn.
   [[maybe_unused]] const int gdn_verify_ = GdnVerifyMinRows();
-  // CRUCIBLE_GDN_STATE_BF16 (layers/gdn_state_bf16.h): BF16 recurrent state storage (100% FP32 arithmetic;
-  // default on for Qwen4 in numerics B, opt-in on Flash-Next, off under CRUCIBLE_EXACT=1).
+  // CRUCIBLE_GDN_STATE_BF16=auto selects BF16 state on Qwen4 and Flash-Next in numerics B.
+  // CRUCIBLE_EXACT=1 or CRUCIBLE_PERSISTENT_GDN=1 keeps auto on FP32.
   const bool gdn_state_bf16_ = [this] {
     const bool on = GdnStateBf16On(use_pgdn_);
     if (on && use_pgdn_) {
@@ -4492,9 +4477,7 @@ class Engine {
   bool hc_mix_hi_ = false;
   HcWScratch hcw_{};
   unsigned hcw_epoch_ = 0;
-#ifdef QWEN4_MODEL_TARGET
   GdnSplitScratch gdn_split_{};
-#endif
   float *H_, *x_, *dots_, *ss_, *post_, *qkv_, *z_, *q_, *k_, *v_, *idx_, *rlog_, *wts_;
   // CRUCIBLE_ABLATE: per layer [a; b] (or Rank-2 [a0; b0; a1; b1]) on the device, or null; y scratch [rows][kHidden].
   std::array<const float*, kLayers> abl_attn_{}, abl_mlp_{};
@@ -4569,41 +4552,6 @@ class Engine {
     return uint64_t(loop_pool_banks_) *
            crucible::LoopBankBytes(LoopBankContext(context), compact_state_, SequenceState::PendBytes(),
                                    loop_cfg_.core_start, loop_cfg_.core_end, qsa_pool_bf16_, qsa_kv_layout_);
-  }
-  std::vector<DeviceSpan> EnsureLoopBankPool() {
-    std::vector<DeviceSpan> added;
-    if (!loop_loaded_ || loop_pool_banks_ <= 0 || !loop_banks_.empty()) return added;
-    const int bctx = LoopBankContext();
-    const auto kv_desc = KvqLayoutDesc(qsa_kv_layout_);
-    loop_banks_.reserve(size_t(loop_pool_banks_));
-    for (int b = 0; b < loop_pool_banks_; ++b) {
-      LoopPassBankStorage bank;
-      bank.bank_ctx = bctx;
-      for (int l = loop_cfg_.core_start; l < loop_cfg_.core_end; ++l) {
-        if (IsQsa(l)) {
-          QsaCache c{};
-          c.k = reinterpret_cast<__half*>(crucible::Zeros<uint8_t>(size_t(bctx) * kv_desc.k_pos_bytes));
-          c.v = reinterpret_cast<__half*>(crucible::Zeros<uint8_t>(size_t(bctx) * kv_desc.v_pos_bytes));
-          c.raw_slots = compact_state_ ? kQsaRawSlots : 0;
-          c.ik_raw = crucible::Zeros<float>(size_t(c.raw_slots ? c.raw_slots : bctx) * 128);
-          c.ik_pool = reinterpret_cast<QsaPoolElem*>(crucible::Zeros<uint8_t>(QsaPoolBytes(bctx, qsa_pool_bf16_)));
-          c.pool_bf16 = qsa_pool_bf16_;
-          c.kv_layout = qsa_kv_layout_;
-          bank.qsa.push_back(c);
-        } else {
-          LoopPassBankStorage::GdnBuffers g{};
-          g.state = crucible::Zeros<float>(kGdnStateBytes / sizeof(float));
-          g.hist = crucible::Zeros<float>(kGdnHistBytes / sizeof(float));
-          g.pend = crucible::Zeros<float>(SequenceState::PendBytes() / sizeof(float));
-          bank.gdn.push_back(g);
-        }
-      }
-      const auto spans = bank.Spans();
-      added.insert(added.end(), spans.begin(), spans.end());
-      buffers_.insert(buffers_.end(), spans.begin(), spans.end());
-      loop_banks_.push_back(std::move(bank));
-    }
-    return added;
   }
   int StateLayer(int li) const {
     return (li < kLayers && loop_pass_ > 0) ? LoopStateLayer(li, loop_pass_, loop_cfg_.core_start, loop_cfg_.core_end) : li;
@@ -4985,30 +4933,38 @@ class Engine {
     float* mid = nullptr;
     std::string sha256;
 
+    LmHeadLoraGpuStorage() = default;
+    LmHeadLoraGpuStorage(const LmHeadLoraGpuStorage&) = delete;
+    LmHeadLoraGpuStorage& operator=(const LmHeadLoraGpuStorage&) = delete;
     ~LmHeadLoraGpuStorage() { Free(); }
-    void Free() {
-      if (a) { HIP_OK_CLEANUP(hipFree(a)); a = nullptr; }
-      if (b_bf16_t) { HIP_OK_CLEANUP(hipFree(b_bf16_t)); b_bf16_t = nullptr; }
-      if (b_f32_t) { HIP_OK_CLEANUP(hipFree(b_f32_t)); b_f32_t = nullptr; }
-      if (mid) { HIP_OK_CLEANUP(hipFree(mid)); mid = nullptr; }
+    void Free() noexcept {
+      if (float* p = std::exchange(a, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+      if (uint16_t* p = std::exchange(b_bf16_t, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+      if (float* p = std::exchange(b_f32_t, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+      if (float* p = std::exchange(mid, nullptr)) HIP_OK_CLEANUP(hipFree(p));
       dev = {};
       sha256.clear();
     }
     void Load(const crucible::LmHeadLoraHost& host) {
       Free();
       if (!host.Valid()) return;
-      HIP_OK(hipMalloc(&a, host.a.size() * sizeof(float)));
-      HIP_OK(hipMemcpy(a, host.a.data(), host.a.size() * sizeof(float), hipMemcpyHostToDevice));
-      if (host.b_is_bf16) {
-        HIP_OK(hipMalloc(&b_bf16_t, host.b_bf16_t.size() * sizeof(uint16_t)));
-        HIP_OK(hipMemcpy(b_bf16_t, host.b_bf16_t.data(), host.b_bf16_t.size() * sizeof(uint16_t),
-                         hipMemcpyHostToDevice));
-      } else {
-        HIP_OK(hipMalloc(&b_f32_t, host.b_f32_t.size() * sizeof(float)));
-        HIP_OK(hipMemcpy(b_f32_t, host.b_f32_t.data(), host.b_f32_t.size() * sizeof(float),
-                         hipMemcpyHostToDevice));
+      try {
+        HIP_OK(hipMalloc(&a, host.a.size() * sizeof(float)));
+        HIP_OK(hipMemcpy(a, host.a.data(), host.a.size() * sizeof(float), hipMemcpyHostToDevice));
+        if (host.b_is_bf16) {
+          HIP_OK(hipMalloc(&b_bf16_t, host.b_bf16_t.size() * sizeof(uint16_t)));
+          HIP_OK(hipMemcpy(b_bf16_t, host.b_bf16_t.data(), host.b_bf16_t.size() * sizeof(uint16_t),
+                           hipMemcpyHostToDevice));
+        } else {
+          HIP_OK(hipMalloc(&b_f32_t, host.b_f32_t.size() * sizeof(float)));
+          HIP_OK(hipMemcpy(b_f32_t, host.b_f32_t.data(), host.b_f32_t.size() * sizeof(float),
+                           hipMemcpyHostToDevice));
+        }
+        HIP_OK(hipMalloc(&mid, static_cast<size_t>(kPackedRows) * static_cast<size_t>(host.cfg.r) * sizeof(float)));
+      } catch (...) {
+        Free();
+        throw;
       }
-      HIP_OK(hipMalloc(&mid, static_cast<size_t>(kPackedRows) * static_cast<size_t>(host.cfg.r) * sizeof(float)));
       dev.a = a;
       dev.b_bf16_t = b_bf16_t;
       dev.b_f32_t = b_f32_t;

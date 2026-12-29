@@ -19,6 +19,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <ctime>
@@ -65,18 +66,85 @@ inline StateDiskIdentity StateDiskIdentityFor(const std::string& epoch, const st
   const std::string text = "binary=" + epoch + "\ncheckpoint=" + checkpoint_sha + "\nsettings=" + settings_sha + "\n";
   return {StateSha(text), epoch.substr(0, 16) + "-" + checkpoint_sha.substr(0, 16) + "-" + settings_sha.substr(0, 16)};
 }
-// "" when the file cannot be read.
-inline std::string FileSha256(const std::filesystem::path& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) return {};
-  std::vector<char> data((std::istreambuf_iterator<char>(in)), {});
-  return StateSha256(reinterpret_cast<const uint8_t*>(data.data()), data.size());
+// Upper bounds for FileSha256 and sidecar hashing (matching each loader's own byte cap).
+inline constexpr uint64_t kFileShaMaxBytes = uint64_t(4) << 30;               // 4 GiB (matches kMaxSidecarIdBytes)
+inline constexpr uint64_t kCheckpointJsonMaxBytes = uint64_t(64) << 20;       // 64 MiB for checkpoint metadata JSONs
+inline constexpr uint64_t kAblateSidecarMaxBytes = uint64_t(16) << 20;        // matches ablation_core.h kAblationMaxBytes
+inline constexpr uint64_t kRouterBiasSidecarMaxBytes = uint64_t(256) << 10;   // matches router_bias.h kRouterBiasMaxBytes
+inline constexpr uint64_t kLoopAdapterSidecarMaxBytes = uint64_t(1024) << 20; // matches loop_adapter.h kLoopMaxFileBytes
+inline constexpr uint64_t kMtpSidecarMaxBytes = uint64_t(4) << 30;            // matches active_config.h kMaxSidecarIdBytes
+
+enum class FileShaError { kOk, kOpenFailed, kSymlink, kNotRegular, kTooLarge, kReadError };
+
+inline std::string FileSha256Bounded(const std::filesystem::path& path, uint64_t max_bytes, bool follow_symlinks,
+                                     FileShaError* err_out = nullptr, int* errno_out = nullptr) {
+  const auto fail = [&](FileShaError why, int err = 0) -> std::string {
+    if (err_out) *err_out = why;
+    if (errno_out) *errno_out = err;
+    return {};
+  };
+  int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
+  if (!follow_symlinks) flags |= O_NOFOLLOW;
+  const StateFd fd(::open(path.c_str(), flags));
+  if (!fd.Valid()) {
+    const int err = errno;
+    return fail(err == ELOOP ? FileShaError::kSymlink : FileShaError::kOpenFailed, err);
+  }
+  struct stat st{};
+  if (::fstat(fd.Get(), &st) != 0) return fail(FileShaError::kOpenFailed, errno);
+  if (!S_ISREG(st.st_mode)) return fail(FileShaError::kNotRegular);
+  if (st.st_size < 0 || uint64_t(st.st_size) > max_bytes) return fail(FileShaError::kTooLarge);
+  Sha256 hash;
+  std::array<uint8_t, 65536> buf{};
+  uint64_t total = 0;
+  for (;;) {
+    const ssize_t n = ::read(fd.Get(), buf.data(), buf.size());
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return fail(FileShaError::kReadError, errno);
+    }
+    if (n == 0) break;
+    if (uint64_t(n) > max_bytes - total) return fail(FileShaError::kTooLarge);
+    hash.Update(buf.data(), static_cast<size_t>(n));
+    total += static_cast<size_t>(n);
+  }
+  if (err_out) *err_out = FileShaError::kOk;
+  if (errno_out) *errno_out = 0;
+  return hash.HexDigest();
+}
+
+// "" when the file cannot be read or exceeds max_bytes (allows symlinks when follow_symlinks=true for
+// /proc/self/exe and HF snapshots; rejects FIFOs/dirs and enforces the byte cap).
+inline std::string FileSha256(const std::filesystem::path& path, uint64_t max_bytes = kFileShaMaxBytes,
+                              bool follow_symlinks = true) {
+  return FileSha256Bounded(path, max_bytes, follow_symlinks);
+}
+
+// Sidecar identity value: rejects symlinks (O_NOFOLLOW), non-regular files (S_ISREG), and files above max_bytes.
+// Distinguishes empty and unreadable/refused sidecars by failure reason and path hash so distinct unreadable
+// paths never collide onto "" or onto each other.
+inline std::string SidecarIdentityValue(const std::string& path, uint64_t max_bytes) {
+  if (path.empty()) return "empty";
+  FileShaError err = FileShaError::kOk;
+  int errnum = 0;
+  const std::string sha = FileSha256Bounded(path, max_bytes, /*follow_symlinks=*/false, &err, &errnum);
+  if (!sha.empty()) return sha;
+  const char* reason = "unreadable";
+  switch (err) {
+    case FileShaError::kSymlink: reason = "symlink"; break;
+    case FileShaError::kNotRegular: reason = "not_regular"; break;
+    case FileShaError::kTooLarge: reason = "too_large"; break;
+    case FileShaError::kReadError: reason = "read_error"; break;
+    case FileShaError::kOpenFailed: reason = "open_error"; break;
+    case FileShaError::kOk: break;
+  }
+  return std::string("unreadable:") + reason + ":" + std::to_string(errnum) + ":" + StateSha(path);
 }
 // The checkpoint identity of the gate records (tools/gates.py checkpoint_identity).
 inline std::string CheckpointSha256(const std::filesystem::path& checkpoint) {
   std::string text;
   for (const char* name : {"config.json", "quantization_config.json", "model.safetensors.index.json"}) {
-    const std::string sha = FileSha256(checkpoint / name);
+    const std::string sha = FileSha256(checkpoint / name, kCheckpointJsonMaxBytes, /*follow_symlinks=*/true);
     text += std::string(name) + ":" + (sha.empty() ? "-" : sha) + "\n";
   }
   // The weight files themselves, cheaply: name, size and modification time (a changed file gives a new identity).
@@ -108,17 +176,19 @@ inline std::vector<std::string> StateDiskSettings(char** environ_list, int prefi
     if (!StateSwitchInIdentity(std::string_view(entry).substr(0, entry.find('=')))) continue;
     settings.push_back(entry);
     if (entry.rfind("CRUCIBLE_ABLATE=", 0) == 0)
-      settings.push_back("ablate_sha256=" + FileSha256(entry.substr(16)));
+      settings.push_back("ablate_sha256=" + SidecarIdentityValue(entry.substr(16), kAblateSidecarMaxBytes));
     if (entry.rfind("CRUCIBLE_LOOP_ADAPTER=", 0) == 0) {
       const std::string val = entry.substr(22);
       const size_t comma = val.find(',');
-      settings.push_back("loop_adapter_sha256=" + FileSha256(comma == std::string::npos ? val : val.substr(0, comma)));
+      settings.push_back("loop_adapter_sha256=" +
+                         SidecarIdentityValue(comma == std::string::npos ? val : val.substr(0, comma),
+                                              kLoopAdapterSidecarMaxBytes));
     }
     // The sidecar's content, not only its path: a file that changes in place gives other MTP rows and drafts.
     if (entry.rfind("CRUCIBLE_MTP_SIDECAR=", 0) == 0)
-      settings.push_back("mtp_sidecar_sha256=" + FileSha256(entry.substr(21)));
+      settings.push_back("mtp_sidecar_sha256=" + SidecarIdentityValue(entry.substr(21), kMtpSidecarMaxBytes));
     if (entry.rfind("CRUCIBLE_ROUTER_BIAS=", 0) == 0)
-      settings.push_back("router_bias_sha256=" + FileSha256(entry.substr(21)));
+      settings.push_back("router_bias_sha256=" + SidecarIdentityValue(entry.substr(21), kRouterBiasSidecarMaxBytes));
     // The BF16 n-gram table (102 GB) is too large to hash at each start: size and modification time, as the
     // checkpoint identity names its weight files, plus inode and ctime. touch -r can set the mtime of a
     // same-size replacement back; a rename then gives a new inode and an in-place rewrite a new ctime.
@@ -241,9 +311,29 @@ inline std::optional<int> ReadNvmeTempFromSysfs(const std::filesystem::path& sys
            !hec && it != std::filesystem::directory_iterator(); it.increment(hec)) {
         const std::string name = it->path().filename().string();
         if (!name.starts_with("temp") || !name.ends_with("_input")) continue;
-        std::ifstream in(it->path());
+        const StateFd fd(::open(it->path().c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        if (!fd.Valid()) continue;
+        struct stat st{};
+        if (::fstat(fd.Get(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        char buf[64]{};
+        size_t got = 0;
+        bool read_ok = true;
+        while (got < sizeof(buf)) {
+          const ssize_t n = ::read(fd.Get(), buf + got, sizeof(buf) - got);
+          if (n < 0) {
+            if (errno == EINTR) continue;
+            read_ok = false;
+            break;
+          }
+          if (n == 0) break;
+          got += static_cast<size_t>(n);
+        }
+        if (!read_ok || got == 0) continue;
+        size_t i = 0;
+        while (i < got && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\n' || buf[i] == '\r')) ++i;
         long long millic = 0;
-        if (!(in >> millic) || millic <= 0 || millic >= 200000) continue;
+        const auto [ptr, ec_num] = std::from_chars(buf + i, buf + got, millic);
+        if (ec_num != std::errc{} || ptr == buf + i || millic <= 0 || millic >= 200000) continue;
         const int c = int(millic / 1000);
         if (!max_c || c > *max_c) max_c = c;
       }

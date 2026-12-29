@@ -7,6 +7,7 @@
 #include "../../exl3/kernels/lane_window.h"
 #include "../../exl3/safetensors.h"
 #include "../../gfx1151/common.h"
+#include "../../runtime/fatal.h"
 #include "arena_plan.h"
 #include "config.h"
 #include "gpu_state.h"
@@ -62,7 +63,7 @@ struct Glm5NextDeviceArena {
 
   void Release() noexcept {
     if (base) {
-      (void)hipFree(base);
+      HIP_OK_CLEANUP(hipFree(base));
       base = nullptr;
     }
     capacity = 0;
@@ -247,19 +248,14 @@ inline size_t LinearUploadBytes(st::Checkpoint& ck, const std::string& prefix, i
                                 bool allow_half_width, bool check_bias) {
   size_t total = 0;
   if (exl3 && ck.Has(prefix + ".trellis")) {
-    if ((in_dim % 128) != 0 || (out_dim % 128) != 0) {
-      throw std::invalid_argument("glm5_next gpu_weights: EXL3 matrix dims must be multiples of 128 on " + prefix);
-    }
-    const st::TensorInfo tr = ck.Info(prefix + ".trellis");
-    const int k = Glm5NextTrellisK(tr.shape[2], allow_half_width);
-    if (k == 0) throw std::runtime_error("glm5_next gpu_weights: unsupported EXL3 K on " + prefix);
+    const int k = RequireUploadTrellis(ck, prefix, in_dim, out_dim, allow_half_width);
     const size_t n_tiles = CheckedMulBytes(static_cast<size_t>(in_dim / 16), static_cast<size_t>(out_dim / 16));
     const size_t tile_bytes = CheckedMulBytes(static_cast<size_t>(crucible::TileDwords(k)), sizeof(uint32_t));
     total = CheckedAddBytes(total, Align256(CheckedMulBytes(n_tiles, tile_bytes)));
     total = CheckedAddBytes(total, Align256(CheckedMulBytes(static_cast<size_t>(in_dim), sizeof(uint16_t))));
     total = CheckedAddBytes(total, Align256(CheckedMulBytes(static_cast<size_t>(out_dim), sizeof(uint16_t))));
   } else {
-    const st::TensorInfo wi = ck.Info(prefix + ".weight");
+    const st::TensorInfo wi = RequireUploadWeight(ck, prefix, in_dim, out_dim);
     const size_t elem_b = (wi.dtype == "F16") ? sizeof(uint16_t) : sizeof(float);
     total = CheckedAddBytes(total, Align256(CheckedMul3(static_cast<size_t>(out_dim), static_cast<size_t>(in_dim),
                                                         elem_b)));
@@ -320,9 +316,7 @@ inline Glm5NextLinearRef PlanLinear(st::Checkpoint& ck, Glm5NextDeviceArena& are
   ref.in_dim = in_dim;
   ref.out_dim = out_dim;
   if (exl3 && ck.Has(prefix + ".trellis")) {
-    const st::TensorInfo tr = ck.Info(prefix + ".trellis");
-    const int k = Glm5NextTrellisK(tr.shape[2], allow_half_width);
-    if (k == 0) throw std::runtime_error("glm5_next gpu_weights: invalid EXL3 K on " + prefix);
+    const int k = RequireUploadTrellis(ck, prefix, in_dim, out_dim, allow_half_width);
     ref.k = k;
     const size_t n_tiles = CheckedMulBytes(static_cast<size_t>(in_dim / 16), static_cast<size_t>(out_dim / 16));
     const size_t t_bytes = CheckedMulBytes(static_cast<size_t>(crucible::TileDwords(k)), sizeof(uint32_t));
@@ -342,7 +336,7 @@ inline Glm5NextLinearRef PlanLinear(st::Checkpoint& ck, Glm5NextDeviceArena& are
     ref.svh = reinterpret_cast<const __half*>(dst_svh);
   } else {
     ref.k = 0;
-    const st::TensorInfo wi = ck.Info(prefix + ".weight");
+    const st::TensorInfo wi = RequireUploadWeight(ck, prefix, in_dim, out_dim);
     if (wi.dtype == "F16") {
       // Native F16 on disk (for example tekosML 91GB indexer.wq_b): upload losslessly as FP16 (2x smaller + WMMA).
       ref.dense_w_f16 = PlanTensorF16(ck, arena, prefix + ".weight", ops);
@@ -380,6 +374,7 @@ struct HipPinnedStages {
     std::vector<uint8_t> fallback;
   };
   std::vector<Slot> slots;
+  const crucible::FatalMode fatal_mode = crucible::CurrentFatalMode();  // upload workers call StageFor
 
   HipPinnedStages(int workers, size_t initial_bytes) : slots(static_cast<size_t>(workers)) {
     try {
@@ -396,7 +391,7 @@ struct HipPinnedStages {
     } catch (...) {
       for (auto& s : slots) {
         if (s.pinned) {
-          (void)hipHostFree(s.pinned);
+          HIP_OK_CLEANUP(hipHostFree(s.pinned));
           s.pinned = nullptr;
           s.pinned_cap = 0;
         }
@@ -406,21 +401,22 @@ struct HipPinnedStages {
   }
   ~HipPinnedStages() {
     for (auto& s : slots) {
-      if (s.pinned) (void)hipHostFree(s.pinned);
+      if (s.pinned) HIP_OK_CLEANUP(hipHostFree(s.pinned));
     }
   }
   HipPinnedStages(const HipPinnedStages&) = delete;
   HipPinnedStages& operator=(const HipPinnedStages&) = delete;
 
   uint8_t* StageFor(int worker, size_t need_bytes) {
+    const crucible::FatalScope fatal_scope(fatal_mode);
     auto& s = slots[static_cast<size_t>(worker)];
     if (s.pinned && need_bytes <= s.pinned_cap) return s.pinned;
     if (s.pinned) {
       void* next = nullptr;
       if (hipHostMalloc(&next, need_bytes) == hipSuccess) {
-        (void)hipHostFree(s.pinned);
-        s.pinned = static_cast<uint8_t*>(next);
+        uint8_t* const old = std::exchange(s.pinned, static_cast<uint8_t*>(next));  // owned before a throw
         s.pinned_cap = need_bytes;
+        HIP_OK(hipHostFree(old));
         return s.pinned;
       }
       (void)hipGetLastError();
@@ -432,6 +428,7 @@ struct HipPinnedStages {
 
 struct HipDeviceStreamSink {
   std::vector<hipStream_t> streams;
+  const crucible::FatalMode fatal_mode = crucible::CurrentFatalMode();  // upload workers call Copy1D and Copy2D
 
   explicit HipDeviceStreamSink(int workers) : streams(static_cast<size_t>(workers), nullptr) {
     try {
@@ -439,7 +436,7 @@ struct HipDeviceStreamSink {
     } catch (...) {
       for (auto& st : streams) {
         if (st) {
-          (void)hipStreamDestroy(st);
+          HIP_OK_CLEANUP(hipStreamDestroy(st));
           st = nullptr;
         }
       }
@@ -448,19 +445,21 @@ struct HipDeviceStreamSink {
   }
   ~HipDeviceStreamSink() {
     for (auto& st : streams) {
-      if (st) (void)hipStreamDestroy(st);
+      if (st) HIP_OK_CLEANUP(hipStreamDestroy(st));
     }
   }
   HipDeviceStreamSink(const HipDeviceStreamSink&) = delete;
   HipDeviceStreamSink& operator=(const HipDeviceStreamSink&) = delete;
 
   void Copy1D(uint8_t* dst, const uint8_t* src, size_t bytes, int worker) {
+    const crucible::FatalScope fatal_scope(fatal_mode);
     hipStream_t st = streams[static_cast<size_t>(worker)];
     HIP_OK(hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, st));
     HIP_OK(hipStreamSynchronize(st));
   }
 
   void Copy2D(uint8_t* dst, size_t dpitch, const uint8_t* src, size_t spitch, size_t width, size_t height, int worker) {
+    const crucible::FatalScope fatal_scope(fatal_mode);
     hipStream_t st = streams[static_cast<size_t>(worker)];
     HIP_OK(hipMemcpy2DAsync(dst, dpitch, src, spitch, width, height, hipMemcpyHostToDevice, st));
     HIP_OK(hipStreamSynchronize(st));
@@ -495,6 +494,7 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
 
   const auto t_start = std::chrono::steady_clock::now();
   st::Checkpoint ck(dir);
+  const Glm5NextShardIdentityMap shards = CaptureGlm5NextShards(ck);
   const Glm5NextPackSummary sum = ValidateGlm5NextPack(ck, cfg);
   const bool exl3 = (sum.format == PackFormat::kExl3Mul1);
 
@@ -611,6 +611,11 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
 
   if (cfg.has_vision) {
     const auto& v = cfg.vision;
+    const int64_t qkv_rows64 = detail::CheckedMulInt64(3, v.hidden_size, "3*vision.hidden_size");
+    if (qkv_rows64 <= 0 || qkv_rows64 > std::numeric_limits<int>::max() || v.hidden_size > kVisionMaxHiddenSize) {
+      throw std::invalid_argument("glm5_next gpu: vision qkv width exceeds limits");
+    }
+    const int qkv_rows = static_cast<int>(qkv_rows64);
     a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF32Bytes(ck, "model.visual.patch_embed.proj.weight"));
     a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF32Bytes(ck, "model.visual.patch_embed.proj.bias"));
     for (int b = 0; b < v.depth; ++b) {
@@ -624,7 +629,7 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
         a1_bytes = CheckedAddBytes(a1_bytes, detail::LinearUploadBytes(ck, bp + "attn.k_proj", v.hidden_size, v.hidden_size, true, false, v.attention_bias));
         a1_bytes = CheckedAddBytes(a1_bytes, detail::LinearUploadBytes(ck, bp + "attn.v_proj", v.hidden_size, v.hidden_size, true, false, v.attention_bias));
       } else {
-        a1_bytes = CheckedAddBytes(a1_bytes, detail::LinearUploadBytes(ck, bp + "attn.qkv", v.hidden_size, 3 * v.hidden_size, false, false, v.attention_bias));
+        a1_bytes = CheckedAddBytes(a1_bytes, detail::LinearUploadBytes(ck, bp + "attn.qkv", v.hidden_size, qkv_rows, false, false, v.attention_bias));
       }
       a1_bytes = CheckedAddBytes(a1_bytes, detail::LinearUploadBytes(ck, bp + "attn.proj", v.hidden_size, v.hidden_size, exl3, false, v.attention_bias));
       a1_bytes = CheckedAddBytes(a1_bytes, detail::LinearUploadBytes(ck, bp + "mlp.gate_proj", v.hidden_size, v.intermediate_size, exl3, false, v.attention_bias));
@@ -645,6 +650,7 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
 
   // Release and evict every shard mmap + read_fd before pinning ~100+ GB in GTT (GitHub Issue #69).
   // Cached TensorInfo metadata remains valid in ck for Pass 2 upload-plan construction.
+  RequireUnchangedGlm5NextShards(ck, shards);
   ck.EvictAndReleaseAll();
   const auto t_val = std::chrono::steady_clock::now();
 
@@ -787,6 +793,11 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
 
   if (cfg.has_vision) {
     const auto& v = cfg.vision;
+    const int64_t qkv_rows64 = detail::CheckedMulInt64(3, v.hidden_size, "3*vision.hidden_size");
+    if (qkv_rows64 <= 0 || qkv_rows64 > std::numeric_limits<int>::max() || v.hidden_size > kVisionMaxHiddenSize) {
+      throw std::invalid_argument("glm5_next gpu: vision qkv width exceeds limits");
+    }
+    const int qkv_rows = static_cast<int>(qkv_rows64);
     dw.vision.loaded = true;
     dw.vision.patch_embed_w = detail::PlanTensorF32(ck, dw.arena2_small_embed, "model.visual.patch_embed.proj.weight", ops);
     dw.vision.patch_embed_b = detail::PlanTensorF32(ck, dw.arena2_small_embed, "model.visual.patch_embed.proj.bias", ops);
@@ -807,7 +818,7 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
         blk.v_proj = detail::PlanLinear(ck, dw.arena1_attn_head_vision, bp + "attn.v_proj", v.hidden_size, v.hidden_size, true, false, v.attention_bias, ops);
       } else {
         blk.split_qkv = false;
-        blk.qkv_fused = detail::PlanLinear(ck, dw.arena1_attn_head_vision, bp + "attn.qkv", v.hidden_size, 3 * v.hidden_size, false, false, v.attention_bias, ops);
+        blk.qkv_fused = detail::PlanLinear(ck, dw.arena1_attn_head_vision, bp + "attn.qkv", v.hidden_size, qkv_rows, false, false, v.attention_bias, ops);
       }
       blk.proj = detail::PlanLinear(ck, dw.arena1_attn_head_vision, bp + "attn.proj", v.hidden_size, v.hidden_size, exl3, false, v.attention_bias, ops);
       blk.mlp_gate = detail::PlanLinear(ck, dw.arena1_attn_head_vision, bp + "mlp.gate_proj", v.hidden_size, v.intermediate_size, exl3, false, v.attention_bias, ops);
@@ -835,7 +846,7 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
   scfg.window_bytes = size_t(64) << 20;
   detail::HipPinnedStages gpu_stages(scfg.num_workers, scfg.stage_bytes);
   detail::HipDeviceStreamSink gpu_sink(scfg.num_workers);
-  const Glm5NextStreamStats st_stats = ExecuteGlm5NextStreamPlan(dir, ops, scfg, gpu_sink, &gpu_stages);
+  const Glm5NextStreamStats st_stats = ExecuteGlm5NextStreamPlan(dir, ops, scfg, gpu_sink, &gpu_stages, &shards);
 
   const auto t_done = std::chrono::steady_clock::now();
   const double val_s = std::chrono::duration<double>(t_val - t_start).count();

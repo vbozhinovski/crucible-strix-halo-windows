@@ -84,6 +84,7 @@ engine/runtime/dflash_tree.h	engine/runtime/dflash_tree.h	runtime	Shared DFlash2
 engine/runtime/confidence.h	engine/runtime/confidence.h	runtime	Per-trace confidence and early stopping.	Tests: tests/confidence_test.cpp.
 engine/runtime/deepconf_readout.h	engine/runtime/deepconf_readout.h	runtime	Mapped target scores and lazy exact retries.	Tests: tests/runtime/deepconf_gpu_test.hip.
 engine/runtime/deepconf_device.h	engine/runtime/deepconf_device.h	runtime/device	Shared HIP and CPU confidence reductions.	Tests: tests/runtime/deepconf_gpu_test.hip.
+engine/runtime/pixel_staging.h	engine/runtime/pixel_staging.h	runtime/device	Shared FN-09 staging-root confinement and openat helper for multimodal pixel files.	Tests: tests/pixel_staging_test.cpp, tests/multimodal_test.cpp.
 engine/runtime/dflash_accept.h	engine/runtime/dflash_accept.h	runtime	Shared linear and tree target verification and sparse rejection sampling.	Tests: tests/dflash_tree_test.cpp.
 engine/runtime/pass_wait.h	engine/runtime/pass_wait.h	runtime	Shared host sleep-wait for long prompt passes across all model plugins.	Leaf (tools/layout.py LEAVES); tests: tests/runtime/pass_wait_test.cc, tests/nemochonk/test_prompt_pass.cc.
 engine/runtime/dflash_lookup_greedy.h	engine/runtime/dflash_lookup_greedy.h	runtime	Greedy DFlash2 and prompt lookup decode loop shared by gen_cli.h and CPU property tests.	New file (tdlk-review M1); tests/dflash_lookup_prop_test.cpp.
@@ -464,6 +465,7 @@ engine/model/glm5next/gpu_prefill_projection.h	engine/model/glm5next/gpu_prefill
 engine/model/glm5next/gpu_model.h	engine/model/glm5next/gpu_model.h	model/glm5next	Full GPU forward orchestrator for glm5_next text trunk, 1-layer MTP draft, and glm5_next_vision tower.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_e2e_synthetic.hip.
 engine/model/glm5next/glm5next_kernels_tu.hip	engine/model/glm5next/glm5next_kernels_tu.hip	model/glm5next	Standalone gfx1151 translation unit for glm5_next Wave32 kernels (zero -fgpu-rdc).	New file (feat/glm5next-phase1); kernel_regs.py zero-spill gate.
 engine/ffi/glm5next_drafting.h	engine/ffi/glm5next_drafting.h	ffi	Keyed draft selection, feedback and target-only verification.	Shared by single and batched GLM verification.
+engine/ffi/glm5next_mtp_state.h	engine/ffi/glm5next_mtp_state.h	ffi	Per-slot GLM-5.3 MTP state machine, warm mask, draft budget, and pre-token commit helpers.	Used by engine/ffi/glm5next_ffi.hip; tests/glm5next/test_glm5next_unified_kv.cc.
 engine/ffi/glm5next_paged_kv.h	engine/ffi/glm5next_paged_kv.h	ffi	GLM-5.3-Flash policy for the shared paged KV coordinator: KDA checkpoints and prefix matching.	New file (feat/unified-kv-glm5next); tests/glm5next/test_glm5next_unified_kv.cc.
 engine/ffi/deepseekv41_paged_kv.h	engine/ffi/deepseekv41_paged_kv.h	ffi	DeepSeek-V4.1 policy for the shared paged KV coordinator: turn checkpoints, DSpark windows and prefix matching.	New file (feat/unified-kv-deepseekv41); tests/deepseekv41/test_deepseekv41_unified_kv.cc.
 engine/ffi/deepseekv41_decode_ckpt.h	engine/ffi/deepseekv41_decode_ckpt.h	ffi	Pure-host periodic 512-token decode checkpoint policy helper for DeepSeek-V4.1.	New file (feat/dsv41-periodic-decode-ckpt); tests/deepseekv41/test_deepseekv41_unified_kv.cc.
@@ -704,3 +706,4 @@ engine/model/hy4flash/prefill_policy.h	engine/model/hy4flash/prefill_policy.h	mo
 engine/model/hy4flash/schema.h	engine/model/hy4flash/schema.h	model/hy4flash	Target, vision and DFly geometry plus the exact hash moduli.	Hy4.1 Flash; tests/hy4flash/.
 engine/model/hy4flash/weights.h	engine/model/hy4flash/weights.h	model/hy4flash	Tensor manifest and packed weight checks.	Hy4.1 Flash; tests/hy4flash/.
 engine/runtime/paged_spill_identity.h	engine/runtime/paged_spill_identity.h	runtime	Runtime identity key builder for the unified paged KV SSD spill store.	New file; tests/paged_spill_identity_test.cpp.
+engine/model/nemochonk/kernels/native_select_fp8.h	engine/model/nemochonk/kernels/native_select_fp8.h	model/nemochonk/kernels	Direct FP8 E4M3FN-to-LDS WMMA DSA index scorers for long-context prefill.	Tests: tests/nemochonk/test_native_select.hip.

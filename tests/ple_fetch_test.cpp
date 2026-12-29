@@ -1,16 +1,19 @@
 // CRUCIBLE_PLE_FETCH (ple_host.h): the batched read of the PLE rows of a new prompt. The bytes must be those of the
 // plain gather, the reads must be hinted before the copy (no synchronous major fault per page), and the reads in
-// flight must stay under the stated bound. The fault checks need a file system that can drop clean pages (not tmpfs):
+// flight must stay under the stated bound. With inflight=N the bound is N, for a gather and for the background hints,
+// and a gather stops the hints. The fault checks need a file system that can drop clean pages (not tmpfs):
 // the file goes to $PLE_TEST_DIR or /var/tmp, and the checks say SKIP when the pages stay.
 #include "../engine/model/flashnext/ple_host.h"
 
 #include <sys/resource.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define CHECK(x)                                                                    \
@@ -162,6 +165,174 @@ int main() {
     try { t.SetFetch(-1); threw = false; } catch (const std::invalid_argument&) { threw = true; }
     CHECK(threw);
     CHECK(t.Fetch() == 0);
+  }
+
+  // 5. The switch text: MODE or MODE,inflight=N. Anything else stops the start.
+  {
+    const auto is = [](const char* text, int mode, int inflight) {
+      const PleFetchConfig c = ParsePleFetch(text);
+      return c.mode == mode && c.inflight == inflight;
+    };
+    CHECK(is(nullptr, 0, 0) && is("0", 0, 0) && is("1", 1, 0) && is("2", 2, 0));
+    CHECK(is("1,inflight=64", 1, 64) && is("2,inflight=1", 2, 1) && is("1,inflight=2048", 1, 2048));
+    for (const char* bad : {"", "3", "-1", "x", "1,", "1,64", "1,inflight", "1,inflight=", "1,inflight=0", "1,inflight=-4",
+                            "1,inflight=2049", "1,inflight=64,", "1,inflight=64x", "1, inflight=64", "inflight=64",
+                            "0,inflight=64", ",inflight=64", "1,inflight=99999999999"}) {
+      bool threw = false;
+      try { ParsePleFetch(bad); } catch (const std::invalid_argument&) { threw = true; }
+      if (!threw) std::fprintf(stderr, "accepted: '%s'\n", bad);
+      CHECK(threw);
+    }
+    PleHostTable t(path, kRow, {{0, kRows, kHeader}});
+    bool threw = false;
+    try { t.SetFetch(0, 64); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw && t.Fetch() == 0 && t.Inflight() == 0);
+    t.SetFetch(ParsePleFetch("2,inflight=64"));
+    CHECK(t.Fetch() == 2 && t.Inflight() == 64);
+    t.SetFetch(1);
+    CHECK(t.Fetch() == 1 && t.Inflight() == 0);
+  }
+
+  // 6. inflight=N: the same bytes, and at most N rows in flight in a whole gather. Without it the bound is 2,048.
+  {
+    PleHostTable t(path, kRow, {{0, 150000, kHeader}, {150000, kRows - 150000, kHeader + 150000 * kRow}});
+    for (int mode : {1, 2})
+      for (int limit : {0, 1, 2, 3, 15, 16, 17, 40, 64, 200, 2048}) {
+        t.SetFetch(mode, limit);
+        t.stats().gather_peak = 0;
+        for (size_t n : {size_t(1), size_t(16), size_t(160), size_t(500), size_t(1024), size_t(5000)}) {
+          const auto rows = make_rows(n);
+          std::vector<uint8_t> out(n * kRow, 0xEE);
+          if (limit == 3 || limit == 64) t.EvictForTest();  // cold; the other limits run on resident pages
+          t.Gather(rows.data(), n, out.data());
+          for (size_t i = 0; i < n; ++i) CHECK(!std::memcmp(out.data() + i * kRow, expect(rows[i]), kRow));
+        }
+        const uint64_t peak = t.stats().gather_peak.load();
+        CHECK(peak <= uint64_t(limit ? limit : 2048));
+        // The limit is used: 16 parts take 64 as 16 x 4, and no limit reaches 16 x 128.
+        if (limit == 64) CHECK(peak == 64);
+        if (limit == 0) CHECK(peak == 2048);
+      }
+  }
+
+  const auto wait_for = [](auto&& done) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (!done() && std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return bool(done());
+  };
+
+  // 7. The background hints with a limit: at most N rows sent and not yet waited for, every valid row is sent, and none
+  // while the pause of a gather is on.
+  {
+    PleHostTable t(path, kRow, {{0, kRows, kHeader}});
+    t.SetFetch(1, 64);
+    t.EvictForTest();
+    auto rows = make_rows(5000);
+    rows[10] = -1;
+    rows[20] = kRows;  // invalid rows are skipped
+    auto& stats = t.stats();
+    {
+      PleHostTable::HintPause pause(t);
+      t.Hint(rows);
+      CHECK(wait_for([&] { return stats.hint_waits.load() == 1; }));
+      // A gather that ends inside another pause does not start the hints.
+      const auto now = make_rows(5000);
+      std::vector<uint8_t> out(now.size() * kRow);
+      for (int i = 0; i < 20; ++i) t.Gather(now.data(), now.size(), out.data());
+      CHECK(stats.hint_rows.load() == 0);
+    }
+    CHECK(wait_for([&] { return stats.hint_rows.load() == rows.size() - 2; }));
+    CHECK(stats.hint_peak.load() == 64);
+  }
+
+  // 8. A real gather stops the hints: the hint thread meets it, waits, and then sends the rest. The bytes are right.
+  {
+    PleHostTable t(path, kRow, {{0, kRows, kHeader}});
+    t.SetFetch(2, 64);
+    auto& stats = t.stats();
+    const auto later = make_rows(200000), rows = make_rows(40000);
+    std::vector<uint8_t> out(rows.size() * kRow);
+    t.Hint(later);
+    uint64_t queued = later.size();
+    CHECK(wait_for([&] {
+      if (stats.hint_rows.load() == queued) {  // the hints ended before a gather met them
+        t.Hint(later);
+        queued += later.size();
+      }
+      std::fill(out.begin(), out.end(), 0);
+      t.Start(rows.data(), rows.size(), out.data());
+      t.Wait();
+      for (size_t i = 0; i < rows.size(); ++i) CHECK(!std::memcmp(out.data() + i * kRow, expect(rows[i]), kRow));
+      return stats.hint_waits.load() > 0;
+    }));
+    CHECK(wait_for([&] { return stats.hint_rows.load() == queued; }));
+    CHECK(stats.hint_peak.load() <= 64 && stats.gather_peak.load() <= 64);
+  }
+  // 9. The peak of a one-row batch counts earlier rows that still need a completion fence.
+  {
+    PleHostTable t(path, kRow, {{0, kRows, kHeader}});
+    auto& stats = t.stats();
+    size_t sent = 0;
+    uint64_t total = 0;
+    std::mt19937 limits(19);
+    auto batch = [&](int limit, size_t n) {
+      t.SetFetch(1, limit);
+      stats.hint_peak = 0;
+      t.Hint(make_rows(n));
+      total += n;
+      // fresh_pages advances after the final peak update, including in unlimited mode.
+      CHECK(wait_for([&] { return stats.fresh_pages == total; }));
+      sent = std::min(sent + n, size_t(limit));
+      if (stats.hint_peak != sent)
+        std::fprintf(stderr, "limit=%d expected=%zu actual=%llu\n", limit, sent,
+                     static_cast<unsigned long long>(stats.hint_peak.load()));
+      return stats.hint_peak == sent;
+    };
+    CHECK(batch(8, 8));
+    const bool retained = batch(8, 1);
+    const bool lowered = batch(3, 1);
+    CHECK(retained && lowered);
+    CHECK(batch(0, 1));
+    CHECK(batch(4, 1));
+    for (int i = 0; i < 64; ++i) CHECK(batch(int(limits() % 9), 1));
+  }
+
+  // 10. An unlimited batch discards the old queue. A later limit must not fault those evicted rows.
+  {
+    PleHostTable t(path, kRow, {{0, kRows, kHeader}});
+    t.SetFetch(1, 64);
+    auto& stats = t.stats();
+    long faults = -1;
+    auto hint = [&](std::vector<int64_t> rows) {
+      const uint64_t pages = stats.fresh_pages.load() + rows.size();
+      t.Hint(std::move(rows));
+      CHECK(wait_for([&] { return stats.fresh_pages == pages; }));
+    };
+    // A read still in flight can keep a page resident.
+    for (int i = 0; i < 5 && (faults < 0 || faults >= 16); ++i) {
+      hint(make_rows(1000));
+      t.SetFetch(1);
+      hint({0});
+      t.SetFetch(1, 64);
+      const auto evicted = [&] {
+        t.EvictForTest();
+        return ResidentPages(path) <= 100;
+      };
+      if (!evicted()) std::this_thread::yield();  // a read in flight keeps its page
+      if (!evicted()) continue;
+      const long f0 = MajorFaults();
+      hint(make_rows(64));
+      faults = MajorFaults() - f0;
+    }
+    if (faults < 0) std::puts("ple_fetch_test: SKIP stale hint check (this file system keeps the pages)");
+    else CHECK(faults < 16);
+  }
+
+  // Destroying a table with hints queued and a limit ends its threads.
+  {
+    PleHostTable t(path, kRow, {{0, kRows, kHeader}});
+    t.SetFetch(1, 4);
+    t.Hint(make_rows(200000));
   }
   unlink(path.c_str());
   std::puts("ple_fetch_test: ok");

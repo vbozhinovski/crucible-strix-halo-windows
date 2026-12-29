@@ -11,28 +11,43 @@ Conformance replays and mutation checks live in each suite folder or in `crucibl
 | Suite | Specification | Covered behavior | Conformance target |
 | --- | --- | --- | --- |
 | [`admission/`](admission/README.md) | `admission.qnt` | Pending open token reservations, concurrent builds, cancellation, and refusal release | Rust `crucible-server` (`replay_admission_traces`) |
+| [`anthropic-messages-stream/`](anthropic-messages-stream/README.md) | `anthropicMessagesStream.qnt` | Anthropic Messages SSE and JSON blocks, stop reasons, usage, cancellation and errors | Rust `Handler` and `MessagesSink` (`replay_anthropic_messages_stream`) |
+| [`chat-tool-stream/`](chat-tool-stream/README.md) | `chatToolStream.qnt` | Qwen4, Hy4, GLM-5.3 and Muse-Glimmer streaming calls, reasoning, EOS and EOF | Rust `crucible-chat` (`replay_chat_tool_stream`) |
+| [`conv-cache-disk-stage/`](conv-cache-disk-stage/README.md) | `convCacheDiskStage.qnt` | Host conversation cache accounting, retention classes, shared chunks, tenant isolation, and disk-stage read admission | C++ headers via `replay.py` (ASan/UBSan) |
 | [`http-reply-ownership/`](http-reply-ownership/README.md) | `httpReplyOwnership.qnt` | HTTP reply ownership: status line, stream end, grammar refusal, cancel, disconnect, shutdown, and what each exit releases | Rust `Handler` (`the_handler_follows_the_reply_ownership_model`) |
 | [`hy41-paged-kv/`](hy41-paged-kv/README.md) | `hy41PagedKv.qnt` | Hy4.1-flash 12-source paged KV pool, prefix sharing, `HostCheckpointStore` budget and eviction, SSD spill, and LIFO preemption | C++ headers via `replay.py` (ASan/UBSan) |
 | [`pd-usb4-lease/`](pd-usb4-lease/README.md) | `pdLease.qnt` | Remote prefill-decode (PD) ticket lifecycle and USB4 lane lease protocol | C++ headers via `replay.py` (ASan/UBSan) |
+| [`ple-host-uma-ring/`](ple-host-uma-ring/README.md) | `pleHostUmaRing.qnt` | Host PLE gather pool, background read hints, destructor drain, and zero-copy UMA ring handoff | C++ headers via `replay.py` (ASan/UBSan/TSan) |
 | [`plugin-shutdown-pass/`](plugin-shutdown-pass/README.md) | `pluginShutdownPass.qnt` | In-process plugin load, owner thread, interleaved prefill passes, last in, first out pauses, watchdog, and server close | C ABI plugin via `replay.py` (ASan/UBSan) and the Rust link via `link_probe.py` |
+| [`pro-waves/`](pro-waves/README.md) | `proWaves.qnt` | Pro wave budgets, direct answers, escalation, fallback, cancellation, and slot recycling | Rust `Handler` and `Planner` (`replay_pro_waves`) |
 | [`psi-contraction/`](psi-contraction/README.md) | `psiContraction.qnt` | PSI memory-pressure segment release, 10-second cooldown, reserve-deficit override, and spill protection | C++ headers via `replay.py` (ASan/UBSan) |
 | [`qsa-kv-slab/`](qsa-kv-slab/README.md) | `qsaKvSlab.qnt` | Qwen 4 and Flash Next unified QSA paged KV pool, dynamic GPU segments, and recurrent checkpoints | C++ headers via `replay.py` (ASan/UBSan) |
+| [`response-stream/`](response-stream/README.md) | `responseStream.qnt` | Stop prefixes, thinking limits, loop detection, EOS, choice isolation and shared usage | Rust `Handler` and `CompletionResponse` (`replay_response_stream`) |
 | [`sched-fairness/`](sched-fairness/README.md) | `schedFairness.qnt` | Scheduler choice between decode rounds and prefill chunks under contention | Rust `Batch::schedule` (`the_scheduler_follows_the_fairness_model`) |
 | [`sched-fork-pd/`](sched-fork-pd/README.md) | `schedForkPd.qnt` | Batch scheduler forks, appends, pauses, API cancels, implicit grammars, and PD retries | Rust batch worker (`the_worker_follows_the_fork_pd_model`) |
+| [`slot-checkpoints/`](slot-checkpoints/README.md) | `slotCheckpoints.qnt` | In-slot checkpoints, bank eviction, cross-slot copy, prefill cut planning, and rollback | C++ headers via `replay.py` (ASan/UBSan) |
+| [`slot-lru/`](slot-lru/README.md) | `slotLru.qnt` | Slot selection, heat, prefix marks, admission waits, and cancellation | Rust `crucible-server` (`replay_slot_lru`) |
+| [`spec-decoder-mtp/`](spec-decoder-mtp/README.md) | `specDecoderMtp.qnt` | Batched speculative decoding MTP and DFlash2 warm-up, verification, overlap, fork, close, and cache settlement | C++ headers via `replay.py` (ASan/UBSan) |
+| [`stage-swap/`](stage-swap/README.md) | `stageSwap.qnt` | Bundle update, crash recovery, rollback, snapshot activation and pending ref promotion | Quint and TLC model with ITF traces |
 | [`state-spill/`](state-spill/README.md) | `store.qnt`, `siblings.qnt`, `ledger.qnt` | `--state-dir` disk cap, sibling folder locks, and daily SSD write ledger | C++ headers via `replay.py` (ASan/UBSan) |
 | [`tool-loop-retry/`](tool-loop-retry/README.md) | `toolLoopRetry.qnt` | Held tool calls, loop-guard cancellation, single-retry transitions, and implicit grammar recovery | Rust `crucible-server` (`replay_tool_loop_traces`) |
 
 ## How to run checks
 
 - **Quint and TLC model checking:** Each `fv.json` records the Quint entry points, invariants, bounds, and model mutants. Run `quint verify --backend=tlc` with the configurations in `fv.json` whenever a specification or covered state machine changes.
-- **C++ conformance replay and mutants:** Six suites test C++ code (`hy41-paged-kv`, `pd-usb4-lease`, `plugin-shutdown-pass`, `psi-contraction`, `qsa-kv-slab`, and `state-spill`). Run each suite's `replay.py` under ASan and UBSan (`plugin-shutdown-pass` also runs `link_probe.py`). Then run `code_mutants.py` to confirm every code mutant fails replay. `hy41-paged-kv` and `psi-contraction` also include `check_traces.py`.
+- **C++ conformance replay and mutants:** Ten suites test C++ code (`conv-cache-disk-stage`, `hy41-paged-kv`, `pd-usb4-lease`, `ple-host-uma-ring`, `plugin-shutdown-pass`, `psi-contraction`, `qsa-kv-slab`, `slot-checkpoints`, `spec-decoder-mtp`, and `state-spill`). Run each suite's `replay.py` under ASan and UBSan (`plugin-shutdown-pass` also runs `link_probe.py`, and `ple-host-uma-ring` also runs under TSan). Then run `code_mutants.py` to confirm every code mutant fails replay. `hy41-paged-kv` and `psi-contraction` also include `check_traces.py`.
 - **Rust conformance replay and mutants:** Run the Rust replay tests from the repository root:
 
 ```sh
 cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --lib -- \
   replay_admission_traces the_scheduler_follows_the_fairness_model \
   the_worker_follows_the_fork_pd_model replay_tool_loop_traces
+cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test anthropic_messages_stream_model
+cargo test --manifest-path rust/Cargo.toml --locked -p crucible-chat --test chat_tool_stream_model
 cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test http_reply_ownership_model
+cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test pro_waves_model
+cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test response_stream_model
+cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test slot_lru_model
 ```
 
 Run `python3 -I tests/formal/tool-loop-retry/code_mutants.py --admission` for `admission` mutants.

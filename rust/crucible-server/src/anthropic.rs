@@ -6,8 +6,10 @@
 use crate::dict;
 use crate::error::ApiError;
 use crate::request::{CacheBreakpoint, MAX_CACHE_BREAKPOINTS};
+use crate::validation::MAX_TOOLS;
 use crucible_chat::pyjson::{self, DumpOptions};
 use crucible_chat::{Dict, Value};
+use std::collections::HashMap;
 
 /// IGNORED: known Anthropic fields that do not change this server's prompt. They are accepted so that a client can
 /// send its generation body as it is. Aligned with /v1/messages (container and mcp_servers are refused).
@@ -289,7 +291,7 @@ fn system_content(content: &Value) -> R<Value> {
 /// chat_messages(body)
 fn chat_messages(body: &Dict) -> R<Vec<Value>> {
     let mut messages = vec![];
-    if let Some(system) = body.get("system") {
+    if let Some(system) = body.get("system").filter(|v| !v.is_null()) {
         messages.push(Value::Dict(dict! {"role" => "system", "content" => system_content(system)?}));
     }
     let list = match body.get("messages") {
@@ -321,6 +323,9 @@ fn chat_tools(value: &Value) -> R<Vec<Value>> {
     let Value::List(list) = value else {
         return fail_at("tools must be a list.", "tools");
     };
+    if list.len() > MAX_TOOLS {
+        return fail_at(format!("tools must be a list of at most {MAX_TOOLS} functions."), "tools");
+    }
     let mut tools = vec![];
     for (i, tool) in list.iter().enumerate() {
         let tool = match tool {
@@ -336,6 +341,7 @@ fn chat_tools(value: &Value) -> R<Vec<Value>> {
                         "strict",
                         "eager_input_streaming",
                         "defer_loading",
+                        "allowed_callers",
                     ],
                 ) && given(tool, "type").is_none_or(|kind| str_is(Some(kind), "custom")) =>
             {
@@ -356,6 +362,18 @@ fn chat_tools(value: &Value) -> R<Vec<Value>> {
         if !matches!(tool.get("defer_loading"), None | Some(Value::Null | Value::Bool(_))) {
             let at = format!("tools[{i}].defer_loading");
             return fail_at(format!("{at} must be true or false."), &at);
+        }
+        // The model is the only caller here: Crucible has no code execution that could call a tool.
+        let direct = match tool.get("allowed_callers").filter(|v| !v.is_null()) {
+            None => true,
+            Some(Value::List(callers)) => {
+                callers.iter().all(|c| c.as_str().is_some()) && callers.iter().any(|c| c.as_str() == Some("direct"))
+            }
+            Some(_) => false,
+        };
+        if !direct {
+            let at = format!("tools[{i}].allowed_callers");
+            return fail_at(format!("{at} must be a list of strings with direct in it."), &at);
         }
         // The template renders each tool as JSON, so the keys keep the usual OpenAI order: name, description,
         // parameters.
@@ -521,25 +539,44 @@ fn push_text_list_breakpoints(
     Ok(true)
 }
 
-/// The message of a tool result in the normalized messages.
-fn result_message(block: &Value, normalized_messages: &[Value]) -> Option<usize> {
-    let id = given(block, "tool_use_id").and_then(Value::as_str)?;
-    normalized_messages.iter().position(|m| {
-        m.get("role").and_then(Value::as_str) == Some("tool")
-            && m.get("tool_call_id").and_then(Value::as_str) == Some(id)
-    })
+/// The first tool message of each call ID in the normalized messages. One request can hold thousands of results, so a
+/// search of the messages for each result would take quadratic time.
+fn tool_message_index(normalized_messages: &[Value]) -> HashMap<&str, usize> {
+    let mut index = HashMap::new();
+    for (i, message) in normalized_messages.iter().enumerate() {
+        if str_is(message.get("role"), "tool") {
+            if let Some(id) = message.get("tool_call_id").and_then(Value::as_str) {
+                index.entry(id).or_insert(i);
+            }
+        }
+    }
+    index
+}
+
+/// For each result, the first message of the results after it.
+fn first_message_after(results: &[(&Value, usize)]) -> Vec<Option<usize>> {
+    let mut after = vec![None; results.len()];
+    let mut first: Option<usize> = None;
+    for (slot, &(_, at)) in after.iter_mut().zip(results).rev() {
+        *slot = first;
+        first = Some(first.map_or(at, |first| first.min(at)));
+    }
+    after
 }
 
 fn push_user_breakpoints(
     content: &Value,
-    normalized_messages: &[Value],
+    tool_messages: &HashMap<&str, usize>,
     msg_idx: &mut usize,
     out: &mut Vec<CacheBreakpoint>,
     reject_overflow: bool,
 ) -> R<bool> {
-    let raw_blocks: Vec<Value> = match content {
-        Value::Str(s) => vec![text_part(s.as_str())],
-        Value::List(l) => l.clone(),
+    let raw_blocks = match content {
+        Value::Str(_) => {
+            *msg_idx += 1;
+            return Ok(true);
+        }
+        Value::List(l) => l.as_slice(),
         _ => return Ok(true),
     };
     // Pass 1: tool_result blocks become individual tool messages first, in order.
@@ -547,13 +584,16 @@ fn push_user_breakpoints(
         .iter()
         .filter(|block| kind_is(block, "tool_result"))
         .zip(*msg_idx..)
-        .map(|(block, at)| (block, result_message(block, normalized_messages).unwrap_or(at)))
+        .map(|(block, at)| {
+            let id = given(block, "tool_use_id").and_then(Value::as_str);
+            (block, id.and_then(|id| tool_messages.get(id).copied()).unwrap_or(at))
+        })
         .collect();
     *msg_idx += results.len();
-    for (n, &(block, resolved_msg_idx)) in results.iter().enumerate() {
+    for (&(block, resolved_msg_idx), after) in results.iter().zip(first_message_after(&results)) {
         // A result that the client sent after this one can be in front of it now. A mark then ends the prefix
         // before that result.
-        let overtaken = results[n + 1..].iter().map(|r| r.1).min().filter(|first| *first < resolved_msg_idx);
+        let overtaken = after.filter(|first| *first < resolved_msg_idx);
         let wrap = |mark: CacheBreakpoint| {
             overtaken.map_or(mark, |first| CacheBreakpoint::Message(first.saturating_sub(1)))
         };
@@ -679,7 +719,7 @@ fn extract_cache_breakpoints_dict(
         }
     }
     let mut msg_idx = 0usize;
-    if let Some(system) = body.get("system") {
+    if let Some(system) = body.get("system").filter(|v| !v.is_null()) {
         if let Value::List(parts) = system {
             if !push_text_list_breakpoints(parts, msg_idx, &mut out, reject_overflow)? {
                 return Ok(out);
@@ -690,6 +730,7 @@ fn extract_cache_breakpoints_dict(
     let Some(Value::List(list)) = body.get("messages") else {
         return Ok(out);
     };
+    let tool_messages = tool_message_index(normalized_messages);
     for message in list {
         let Some(m) = message.as_dict() else {
             continue;
@@ -707,7 +748,7 @@ fn extract_cache_breakpoints_dict(
                 msg_idx += 1;
                 ok
             }
-            Some("user") => push_user_breakpoints(content, normalized_messages, &mut msg_idx, &mut out, reject_overflow)?,
+            Some("user") => push_user_breakpoints(content, &tool_messages, &mut msg_idx, &mut out, reject_overflow)?,
             Some("assistant") => {
                 let ok = push_assistant_breakpoints(content, msg_idx, &mut out, reject_overflow)?;
                 msg_idx += 1;
@@ -752,12 +793,14 @@ pub fn try_extract_cache_breakpoints_with_messages(
     extract_cache_breakpoints_dict(body, normalized_messages, true)
 }
 
-/// Validate Anthropic stop_sequences (at most 4 nonempty UTF-8 strings).
+/// Validate Anthropic stop_sequences (at most MAX_STOP_SEQUENCES nonempty UTF-8 strings).
 pub(crate) fn validate_stop_sequences(stops: &Value) -> R<()> {
-    if stops.as_list().is_some_and(|l| l.len() > crate::messages_api::MAX_STOP_SEQUENCES) {
-        return Err(ApiError::param("stop_sequences takes at most four strings.", "stop_sequences"));
+    use crate::messages_api::MAX_STOP_SEQUENCES;
+    if stops.as_list().is_some_and(|l| l.len() > MAX_STOP_SEQUENCES) {
+        let message = format!("stop_sequences takes at most {MAX_STOP_SEQUENCES} strings.");
+        return Err(ApiError::param(message, "stop_sequences"));
     }
-    if stops.as_list().is_none() || crate::stop::validate_stop(Some(stops)).is_err() {
+    if stops.as_list().is_none() || crate::stop::validate_stop_with_max(Some(stops), MAX_STOP_SEQUENCES).is_err() {
         return Err(ApiError::param(
             "stop_sequences must be a list of nonempty UTF-8 strings, each at most 4096 bytes.",
             "stop_sequences",
@@ -852,6 +895,7 @@ mod tests {
     //! of test_messages_api.py and test_structured_anthropic_strict.py, on the converter alone.
     use super::*;
     use crucible_chat::value::py_eq;
+    use proptest::prelude::*;
 
     fn j(text: &str) -> Value {
         pyjson::loads(text).expect("test JSON")
@@ -926,6 +970,39 @@ mod tests {
         assert_eq!(chat.k("messages").n(2).k("content").as_str(), Some("ok"));
         for invalid in [history.replace("direct", "code_execution"), history.replace("null", r#""computer""#)] {
             assert_eq!(refused(&invalid).1.as_deref(), Some("messages"));
+        }
+    }
+
+    #[test]
+    fn a_null_system_is_absent_and_does_not_move_a_cache_mark() {
+        let request = |system: &str| {
+            format!(
+                r#"{{{system}"messages": [{{"role": "user", "content": [{{"type": "text", "text": "a", "cache_control": {{"type": "ephemeral"}}}}]}},
+                {{"role": "assistant", "content": "b"}}, {{"role": "user", "content": [{{"type": "text", "text": "c", "cache_control": {{"type": "ephemeral"}}}}]}}]}}"#
+            )
+        };
+        let (absent, null) = (request(""), request(r#""system": null, "#));
+        assert_eq!(crate::pyval::dumps_ascii(&convert(&null)), crate::pyval::dumps_ascii(&convert(&absent)));
+        assert_eq!(extract_cache_breakpoints(&j(&null)), extract_cache_breakpoints(&j(&absent)));
+        assert_eq!(extract_cache_breakpoints(&j(&null)).len(), 2);
+    }
+
+    #[test]
+    fn allowed_callers_needs_the_direct_caller() {
+        let tool = |callers: &str| {
+            format!(
+                r#"{{"messages": [{{"role": "user", "content": "Hi"}}], "tools": [{{"name": "read"}},
+                {{"name": "bash", "input_schema": {{"type": "object"}}, "allowed_callers": {callers}}}]}}"#
+            )
+        };
+        for callers in ["null", r#"["direct"]"#, r#"["direct", "code_execution_20250825"]"#] {
+            let chat = convert(&tool(callers));
+            assert!(!crate::pyval::dumps_ascii(&chat).contains("allowed_callers"));
+        }
+        for callers in ["[]", r#""direct""#, "{}", "true", r#"["direct", 1]"#, r#"["code_execution_20250825"]"#] {
+            let (message, param) = refused(&tool(callers));
+            assert_eq!(param.as_deref(), Some("tools[1].allowed_callers"), "{callers}");
+            assert!(message.contains("direct") && !message.contains("20250825"), "{message}");
         }
     }
 
@@ -1097,6 +1174,24 @@ mod tests {
         }
     }
 
+    /// The count comes first: no entry of a list that is too long is read or converted.
+    #[test]
+    fn more_than_256_tools_are_refused_before_any_is_read() {
+        let list = |first: &str, count: usize| {
+            let rest = (1..count).map(|i| format!(r#"{{"name": "t{i}"}}"#)).collect::<Vec<_>>().join(", ");
+            request(&format!(r#", "tools": [{first}, {rest}]"#))
+        };
+        for route in ROUTES {
+            let body = route(&list(r#"{"name": "t0"}"#, 256)).expect("a chat body");
+            assert_eq!(body.get("tools").and_then(Value::as_list).map(<[Value]>::len), Some(256));
+            for first in [r#"{"name": "t0"}"#, r#"{"canary": 1}"#, "null"] {
+                let error = route(&list(first, 257)).expect_err("a 400");
+                assert_eq!((error.status, error.param.as_deref()), (400, Some("tools")), "{first}");
+                assert_eq!(error.message, "tools must be a list of at most 256 functions.", "{first}");
+            }
+        }
+    }
+
     #[test]
     fn a_deferred_tool_is_converted_like_any_other_tool() {
         let tools = |flag: &str| {
@@ -1141,7 +1236,7 @@ mod tests {
                 Some("Tool loaded: mcp__demo__ping\nTool loaded: WebFetch\n2 of 9")
             );
             let name = |name: &str| format!(r#"{{"type": "tool_reference", "tool_name": "{name}"}}"#);
-            assert!(route(&j(&search_result(&format!("[{}]", name(&"n".repeat(64)))))).is_ok());
+            assert!(route(&j(&search_result(&format!("[{}]", name(&"n".repeat(128)))))).is_ok());
             for block in [
                 r#"{"type": "tool_reference"}"#.to_string(),
                 r#"{"type": "tool_reference", "tool_name": 1}"#.into(),
@@ -1152,7 +1247,7 @@ mod tests {
                 name(r"ping\nTool loaded: other"),
                 name(r"ping\u0000"),
                 name(r"p\u00efng"),
-                name(&"n".repeat(65)),
+                name(&"n".repeat(129)),
             ] {
                 let error = route(&j(&search_result(&format!("[{block}]")))).expect_err(&block);
                 assert_eq!((error.status, error.param.as_deref()), (400, Some("messages")), "{block}");
@@ -1548,5 +1643,91 @@ mod tests {
         });
         let err = chat_body(&mixed17).expect_err("17 mixed marks must fail");
         assert_eq!((err.status, err.param.as_deref()), (400, Some("cache_control")));
+    }
+
+    /// One user turn after a short one, with a tool result for each ID. The results at `marked` carry a cache mark.
+    fn result_turn(ids: &[String], marked: &[usize]) -> Value {
+        let mut blocks: Vec<Value> = ids
+            .iter()
+            .map(|id| Value::Dict(dict! {"type" => "tool_result", "tool_use_id" => id.as_str(), "content" => "ok"}))
+            .collect();
+        for &at in marked {
+            let Value::Dict(block) = &mut blocks[at] else { unreachable!("a block is a dict") };
+            block.insert("cache_control".into(), Value::Dict(dict! {"type" => "ephemeral"}));
+        }
+        let turn = |content: Value| Value::Dict(dict! {"role" => "user", "content" => content});
+        Value::Dict(dict! {
+            "max_tokens" => 16i64, "messages" => vec![turn(Value::str("start")), turn(Value::List(blocks))]
+        })
+    }
+
+    fn message_of(id: &str, role: &str) -> Value {
+        Value::Dict(dict! {"role" => role, "tool_call_id" => id, "content" => "ok"})
+    }
+
+    #[test]
+    fn anthropic_prevalidation_many_tool_results_is_linear_and_matches_reordered_suffix_min() {
+        const COUNT: usize = 10_000;
+        const HALF: usize = COUNT / 2;
+        let ids: Vec<String> = (0..COUNT).map(|i| format!("call_{i}")).collect();
+        for route in ROUTES {
+            assert!(route(&result_turn(&ids, &[])).is_ok());
+        }
+        let marks = [0, HALF, COUNT - 1];
+        let body = result_turn(&ids, &marks);
+        for route in ROUTES {
+            assert!(route(&body).is_ok());
+        }
+        let client_order: Vec<_> = marks.iter().map(|at| CacheBreakpoint::Message(1 + at)).collect();
+        assert_eq!(extract_cache_breakpoints(&body), client_order);
+
+        let messages = |order: &mut dyn Iterator<Item = usize>| {
+            let results = order.map(|i| message_of(&ids[i], "tool"));
+            std::iter::once(message_of("", "user")).chain(results).collect::<Vec<_>>()
+        };
+        // Reversed: the last result comes first, so each mark before it ends the prefix at the first user turn.
+        let reversed = messages(&mut (0..COUNT).rev());
+        let expected = [0, 0, 1].map(CacheBreakpoint::Message);
+        assert_eq!(extract_cache_breakpoints_with_messages(&body, &reversed), expected);
+        // Rotated by one half: only the marks of the second half keep their own message.
+        let rotated = messages(&mut (HALF..COUNT).chain(0..HALF));
+        let expected = [0, 1, HALF].map(CacheBreakpoint::Message);
+        assert_eq!(extract_cache_breakpoints_with_messages(&body, &rotated), expected);
+
+        let over = result_turn(&ids, &(COUNT - 17..COUNT).collect::<Vec<_>>());
+        for route in ROUTES {
+            let error = route(&over).expect_err("17 marks");
+            assert_eq!((error.status, error.param.as_deref()), (400, Some("cache_control")));
+        }
+        assert!(try_extract_cache_breakpoints_with_messages(&over, &reversed).is_err());
+    }
+
+    proptest! {
+        /// The first tool message with the ID of a result holds that result. Without one, the order of the client
+        /// applies. A later result in front of it moves the mark to the message before the first such result.
+        #[test]
+        fn a_mark_on_a_result_follows_a_direct_search(
+            blocks in prop::collection::vec(0..6usize, 1..14),
+            messages in prop::collection::vec((0..8usize, prop::bool::weighted(0.8)), 0..14),
+        ) {
+            let ids: Vec<String> = blocks.iter().map(|id| format!("call_{id}")).collect();
+            let body = result_turn(&ids, &(0..ids.len()).collect::<Vec<_>>());
+            let results = messages.iter().map(|&(id, tool)| {
+                message_of(&format!("call_{id}"), if tool { "tool" } else { "assistant" })
+            });
+            let normalized: Vec<Value> = std::iter::once(message_of("", "user")).chain(results).collect();
+            let places: Vec<usize> = blocks
+                .iter()
+                .enumerate()
+                .map(|(n, id)| 1 + messages.iter().position(|m| *m == (*id, true)).unwrap_or(n))
+                .collect();
+            let expected: Vec<CacheBreakpoint> = (0..places.len())
+                .map(|n| match places[n + 1..].iter().min() {
+                    Some(&first) if first < places[n] => CacheBreakpoint::Message(first - 1),
+                    _ => CacheBreakpoint::Message(places[n]),
+                })
+                .collect();
+            prop_assert_eq!(extract_cache_breakpoints_with_messages(&body, &normalized), expected);
+        }
     }
 }

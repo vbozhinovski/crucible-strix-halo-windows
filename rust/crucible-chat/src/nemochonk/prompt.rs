@@ -164,8 +164,17 @@ pub fn prompt(
     prompt_with_replies(messages, tools, effort, preserve_thinking, None)
 }
 
+/// Append an empty `[THINK][/THINK]` close pair after `[/INST]` (4) or `[/TOOL_RESULTS]` (8)
+/// so a generation prompt with thinking disabled answers directly.
+pub fn append_empty_think(segments: &mut Vec<Segment>) {
+    if matches!(segments.last(), Some(Control(4 | 8))) {
+        segments.extend([Control(THINK), Control(END_THINK)]);
+    }
+}
+
 /// Insert the definitions and settings only at the first user turn. The model generates its own
-/// optional [THINK] token. No assistant prefix follows [/INST] or [/TOOL_RESULTS].
+/// optional [THINK] token. Generation with thinking disabled appends `[THINK][/THINK]` after
+/// `[/INST]` (4) or `[/TOOL_RESULTS]` (8) via [`append_empty_think`].
 /// `replies` gives the call controls of the earlier replies.
 pub fn prompt_with_replies(
     messages: &[Value],
@@ -205,6 +214,7 @@ pub fn prompt_with_replies(
                 let mut text = String::new();
                 let mut had_content = false;
                 for m in group {
+                    let mut thought = false;
                     if role == "assistant" && preserve_thinking {
                         if let Some(s) = m
                             .get("reasoning_content")
@@ -216,13 +226,26 @@ pub fn prompt_with_replies(
                                 out.push(Text(std::mem::take(&mut text)));
                             }
                             out.extend([Control(THINK), Text(s.into()), Control(END_THINK)]);
+                            thought = true;
                         }
                     }
                     // Responses can split one reply around a thought. A fragment is not a complete remembered reply.
                     let reply = replies.filter(|_| group.len() == 1).and_then(|replies| {
                         let reply = reply_text(m)?;
-                        let controls = replies.find(&reply);
-                        (!controls.is_empty()).then_some((reply, controls))
+                        let mut controls = replies.find(&reply);
+                        if controls.is_empty() {
+                            return None;
+                        }
+                        if thought {
+                            // The think block above already opens and closes the thought, so a remembered leading
+                            // [THINK][/THINK] pair would render a duplicate empty thought before the reply.
+                            let leading = controls
+                                .iter()
+                                .take_while(|(at, id)| *at == 0 && matches!(*id, THINK | END_THINK))
+                                .count();
+                            controls.drain(..leading);
+                        }
+                        Some((reply, controls))
                     });
                     if let Some((reply, controls)) = reply {
                         emit_marked_reply(&mut out, &reply, controls, &mut text);

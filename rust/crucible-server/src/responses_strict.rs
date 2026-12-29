@@ -9,10 +9,11 @@
 //! On an engine with no structured output the template renders only the strict flags that the client sent
 //! (prompt_request), so the prompt there stays the prompt before this default.
 use crate::request::Request;
+use crate::responses_api::tools::{functions, AllowedTools};
 use crate::responses_api::MAX_TOOLS;
 use crate::structured::{
-    answer_format_bytes, call_format_for, grammar_limits::GrammarBudget, grammar_work_budget, Answer, CallForm,
-    ChoiceKind, SpecBudget, TagBudget,
+    answer_format_bytes, call_format_for, canonicalize, grammar_limits::GrammarBudget, grammar_work_budget, Answer,
+    CallForm, ChoiceKind, SpecBudget, TagBudget,
 };
 use crate::tool_requests::function_name;
 use crucible_chat::tools::schema::{
@@ -186,8 +187,9 @@ fn fits(
     let is_counted = counted(function, choice);
     let mut trial = budget.clone();
     if is_counted {
-        trial.nodes.inspect(parameters).ok()?;
-        trial.grammar.check(parameters, "tools").ok()?;
+        let counted = canonicalize(parameters, "tools").ok()?;
+        trial.nodes.inspect(&counted).ok()?;
+        trial.grammar.check(&counted, "tools").ok()?;
     }
     let tool = validate_strict_tool(function, parameters, work)?;
     if is_counted {
@@ -230,6 +232,7 @@ fn strict_budget(
             }
             Some("json_schema") => {
                 if let Some(schema) = answer_schema(answer) {
+                    let schema = canonicalize(&schema, "text.format").ok()?.into_owned();
                     nodes.inspect(&schema).ok()?;
                     grammar.check(&schema, "text.format").ok()?;
                     if kind == ChoiceKind::Auto {
@@ -254,8 +257,9 @@ fn strict_budget(
         if !unset.contains(&i) && matches!(function.get("strict"), Some(Value::Bool(true))) {
             let parameters =
                 function.get("parameters").filter(|p| !p.is_null()).cloned().unwrap_or_else(empty_parameters);
-            nodes.inspect(&parameters).ok()?;
-            grammar.check(&parameters, "tools").ok()?;
+            let counted = canonicalize(&parameters, "tools").ok()?;
+            nodes.inspect(&counted).ok()?;
+            grammar.check(&counted, "tools").ok()?;
             let normalized = normalized_strict_tool(function, &parameters);
             let call_tag = call_format_for(form, &normalized, true, &mut tags).ok()?;
             spec.add_strict(&call_tag).ok()?;
@@ -373,12 +377,11 @@ pub fn prompt_request(mut request: Request, body: &Value) -> Request {
     if request.render_tools.is_some() || request.tools.is_empty() {
         return request;
     }
-    // Match chat_tools' flattened order. A namespace has no strict flag of its own.
-    let sent: Vec<bool> = tools
-        .iter()
-        .filter(|tool| !crate::responses_api::cached_web_search(tool))
-        .flat_map(|tool| tool.get("tools").and_then(Value::as_list).unwrap_or_else(|| std::slice::from_ref(tool)))
-        .map(|tool| !matches!(tool.get("strict"), None | Some(Value::Null)))
+    // The functions that chat_body sent, in its order. A namespace has no strict flag of its own.
+    let allowed = AllowedTools::of(body.get("tool_choice"));
+    let sent: Vec<bool> = functions(tools)
+        .filter(|(namespace, tool)| allowed.as_ref().is_none_or(|only| only.takes(*namespace, tool)))
+        .map(|(_, tool)| !matches!(tool.get("strict"), None | Some(Value::Null)))
         .collect();
     if sent.iter().all(|&s| s) || sent.len() != request.tools.len() {
         return request;
@@ -603,8 +606,8 @@ mod tests {
 
     #[test]
     fn strict_default_short_circuits_past_max_tools_and_on_tool_choice_none() {
-        // > 128 tools: returns early without probing or mutating strict flags.
-        let many: Vec<String> = (0..129)
+        // > 256 tools: returns early without probing or mutating strict flags.
+        let many: Vec<String> = (0..257)
             .map(|i| format!(r#"{{"type":"function","function":{{"name":"f{i}","parameters":{{"type":"object"}}}}}}"#))
             .collect();
         let mut body = chat(&many);
@@ -629,11 +632,11 @@ mod tests {
     fn strict_default_shares_work_budget_and_stops_when_budget_exhausted() {
         // Under a named tool_choice, other tools are uncounted by GrammarBudget/grammar_nodes, so only a shared
         // request-wide WorkBudget caps total validation nodes across all fits() calls.
-        let per_tool_examples = vec!["{}"; 3000].join(",");
+        let per_tool_examples = vec!["{}"; 3500].join(",");
         let mut tools = vec![
             r#"{"type":"function","function":{"name":"target","parameters":{"type":"object"}}}"#.to_string(),
         ];
-        for i in 0..8 {
+        for i in 0..24 {
             tools.push(format!(
                 r#"{{"type":"function","function":{{"name":"u{i}","parameters":{{"type":"object","examples":[{per_tool_examples}]}}}}}}"#
             ));
@@ -645,7 +648,7 @@ mod tests {
         strict_default(&mut body, true, None);
         let flags = strict_flags(&body);
         assert_eq!(flags[0], "true");
-        // 8 tools * ~3000 nodes = ~24,000 nodes > MAX_SCHEMA_NODES (16,384), so later tools must stop fitting.
+        // 24 tools * ~3500 nodes = ~84,000 nodes > MAX_SCHEMA_NODES (65,536), so later tools must stop fitting.
         assert!(flags.iter().any(|f| f == "false"), "shared WorkBudget must stop later tools: {flags:?}");
 
         // When the grammar node budget is completely full (4,096 nodes), remaining unset tools stop probing cleanly.
@@ -907,5 +910,130 @@ mod tests {
         assert_eq!(strict_flags(&nemo_par), ["false"], "nemochonk parallel fallback");
         let (nemo_seq, _) = run_responses_default(&build_nemo_api(26, 0, false), Some("nemochonk"));
         assert_eq!(strict_flags(&nemo_seq), ["true"], "nemochonk sequential fit");
+    }
+
+    #[test]
+    fn strict_default_falls_back_on_open_dictionary_typeless_root_and_dag_limits() {
+        let open_dict = json(r#"{"type":"object","additionalProperties":{"type":"string"}}"#);
+        let open_bool = json(r#"{"type":"object","additionalProperties":true}"#);
+        let props_plus_open =
+            json(r#"{"type":"object","properties":{"a":{"type":"string"}},"additionalProperties":{"type":"string"}}"#);
+        let typeless = json(r#"{"minimum":3}"#);
+        let length_dag = json(r##"{
+            "type": "object",
+            "properties": {"x": {"$ref": "#/$defs/l0"}},
+            "required": ["x"],
+            "additionalProperties": false,
+            "$defs": {
+                "l0": {"anyOf": [{"$ref": "#/$defs/l1"},{"$ref": "#/$defs/l1"},{"$ref": "#/$defs/l1"},{"$ref": "#/$defs/l1"},{"$ref": "#/$defs/l1"}]},
+                "l1": {"anyOf": [{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"}]},
+                "l2": {"anyOf": [{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"}]},
+                "leaf": {"type": "string", "minLength": 1, "maxLength": 1000}
+            }
+        }"##);
+
+        for form in [None, Some("hy4"), Some("deepseekv41")] {
+            for (name, params) in [
+                ("open_dict", &open_dict),
+                ("open_bool", &open_bool),
+                ("props_plus_open", &props_plus_open),
+                ("typeless", &typeless),
+                ("length_dag", &length_dag),
+            ] {
+                let api = Value::Dict(crate::dict! {
+                    "input" => "hi",
+                    "tools" => vec![responses_fn_tool("f", params.clone(), None)],
+                });
+                let (body, req) = run_responses_default(&api, form);
+                assert_eq!(strict_flags(&body), ["false"], "{name} {form:?}");
+                assert!(req.constraint.is_none(), "{name} {form:?} must not compile a broken strict grammar");
+            }
+        }
+
+        // NemoChonk uses native JSON schema for tool arguments, so open-dictionary schemas stay strict while typeless roots fall back.
+        let nemo_open = Value::Dict(crate::dict! {
+            "input" => "hi",
+            "tools" => vec![responses_fn_tool("f", open_dict, None)],
+        });
+        let (body, req) = run_responses_default(&nemo_open, Some("nemochonk"));
+        assert_eq!(strict_flags(&body), ["true"]);
+        assert!(req.constraint.is_some());
+
+        let nemo_typeless = Value::Dict(crate::dict! {
+            "input" => "hi",
+            "tools" => vec![responses_fn_tool("f", typeless, None)],
+        });
+        let (body, _) = run_responses_default(&nemo_typeless, Some("nemochonk"));
+        assert_eq!(strict_flags(&body), ["false"]);
+    }
+
+    #[test]
+    fn strict_default_is_order_invariant_with_collapsed_raw_unions_and_parallel_root_refs() {
+        // R1 H1 Repro A: tools[0] unset (~200.5 KiB strict tag) + tools[1] explicit strict (~900 KiB collapsed anyOf).
+        // Keep combined source schema bytes well below MAX_SCHEMA_BYTES (512 KiB) via $defs references.
+        // strict_default evaluates explicit strict tools first while structured::constraint evaluates list order.
+        let mut collapsed_branches: Vec<Value> = (0..9).map(|_| json(r##"{"$ref":"#/$defs/c"}"##)).collect();
+        collapsed_branches.push(json(r#"{"type":"string"}"#));
+        let collapsed_900k = Value::Dict(crate::dict! {
+            "type" => "object",
+            "properties" => crate::dict! {"x" => Value::Dict(crate::dict! {"anyOf" => collapsed_branches})},
+            "required" => vec![Value::str("x")],
+            "additionalProperties" => false,
+            "$defs" => crate::dict! {"c" => Value::Dict(crate::dict! {"type" => "string", "const" => "a".repeat(100 * 1024)})},
+        });
+        let unset_json_200k = referenced_params(
+            4,
+            Value::Dict(crate::dict! {"type" => "integer", "description" => "x".repeat(52 * 1024)}),
+        );
+        let unset_raw_200k = referenced_params(
+            4,
+            Value::Dict(crate::dict! {"type" => "string", "const" => "b".repeat(52 * 1024)}),
+        );
+        for form in [None, Some("hy4"), Some("deepseekv41")] {
+            // Non-raw tools[0] (~200.5 KiB bytes) + collapsed raw tools[1] (~900 KiB raw_bytes): both stay strict and pass validation.
+            let api_json = Value::Dict(crate::dict! {
+                "input" => "hi",
+                "parallel_tool_calls" => false,
+                "tools" => vec![
+                    responses_fn_tool("first", unset_json_200k.clone(), None),
+                    responses_fn_tool("second", collapsed_900k.clone(), Some(true)),
+                ],
+            });
+            let (body, _) = run_responses_default(&api_json, form);
+            assert_eq!(strict_flags(&body), ["true", "true"], "json+collapsed {form:?}");
+
+            // Raw tools[0] (~200.5 KiB raw_bytes) + collapsed raw tools[1] (~900 KiB raw_bytes): > 1 MiB raw_bytes -> first falls back cleanly.
+            let api_raw = Value::Dict(crate::dict! {
+                "input" => "hi",
+                "parallel_tool_calls" => false,
+                "tools" => vec![
+                    responses_fn_tool("first", unset_raw_200k.clone(), None),
+                    responses_fn_tool("second", collapsed_900k.clone(), Some(true)),
+                ],
+            });
+            let (body, _) = run_responses_default(&api_raw, form);
+            assert_eq!(strict_flags(&body), ["false", "true"], "raw+collapsed {form:?}");
+        }
+
+        // R1 H2: parallel Qwen root anyOf $ref branches over 2x limit fall back cleanly in strict_default.
+        let root_ref_formats = Value::Dict(crate::dict! {
+            "anyOf" => vec![json(r##"{"$ref":"#/$defs/b"}"##); 32],
+            "$defs" => crate::dict! {
+                "b" => json(r#"{"type":"object","properties":{"x":{"type":"string","format":"ipv6"}},"required":["x"],"additionalProperties":false}"#),
+            },
+        });
+        let parallel_api = Value::Dict(crate::dict! {
+            "input" => "hi",
+            "tools" => vec![responses_fn_tool("f", root_ref_formats.clone(), None)],
+        });
+        let (body, _) = run_responses_default(&parallel_api, None);
+        assert_eq!(strict_flags(&body), ["false"], "parallel Qwen root anyOf $ref formats must fall back");
+        let seq_api = Value::Dict(crate::dict! {
+            "input" => "hi",
+            "parallel_tool_calls" => false,
+            "tools" => vec![responses_fn_tool("f", root_ref_formats, None)],
+        });
+        let (body, _) = run_responses_default(&seq_api, None);
+        assert_eq!(strict_flags(&body), ["true"], "sequential Qwen root anyOf $ref formats fits");
     }
 }

@@ -2,13 +2,16 @@
 // a failed reload never removes a page that is good or newer, and the daily write ledger keeps each write of each engine.
 // Formal verification #1 found the faults F3 to F6 that these tests reproduce.
 #undef _FORTIFY_SOURCE  // this file defines openat and read, which the fortified headers define too
+#include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <new>
 #include <string>
 #include <string_view>
 #include <fcntl.h>
@@ -21,8 +24,11 @@
 std::function<int(std::string_view name, int flags)> before_openat;
 std::function<void(std::string_view name, int flags)> after_openat;
 std::function<int()> before_read;
+// The bytes that the next read of `bytes` takes (a short read), or a negative errno.
+std::function<ssize_t(size_t bytes)> before_read_bytes;
 // The bytes that the next write of `bytes` takes (a short write), or a negative errno.
 std::function<ssize_t(size_t bytes)> before_write;
+std::function<int(int fd)> before_fsync;
 std::function<void(std::string_view name)> after_renameat;
 extern "C" int openat(int dir, const char* name, int flags, ...) {
   mode_t mode = 0;
@@ -43,7 +49,17 @@ extern "C" int openat(int dir, const char* name, int flags, ...) {
 extern "C" ssize_t read(int fd, void* data, size_t bytes) {
   if (before_read)
     if (const int fault = before_read()) { errno = fault; return -1; }
+  if (before_read_bytes) {
+    const ssize_t takes = before_read_bytes(bytes);
+    if (takes < 0) { errno = int(-takes); return -1; }
+    bytes = size_t(takes);
+  }
   return ::syscall(SYS_read, fd, data, bytes);
+}
+extern "C" int fsync(int fd) {
+  if (before_fsync)
+    if (const int fault = before_fsync(fd)) { errno = fault; return -1; }
+  return int(::syscall(SYS_fsync, fd));
 }
 extern "C" ssize_t write(int fd, const void* data, size_t bytes) {
   if (before_write) {
@@ -60,6 +76,44 @@ extern "C" int renameat(int from, const char* old_name, int to, const char* name
   errno = saved;
   return result;
 }
+
+// ASan-safe std::malloc-forwarding OOM injector (same pattern as snapshot_bytes_test.cpp).
+std::atomic<uint64_t> g_worker_oom_epoch{0};
+thread_local long allocations_left = -1, allocations_failed = 0;
+thread_local bool allocations_one_shot = false;
+thread_local uint64_t allocations_epoch = 0;
+[[gnu::noinline]] void* operator new(size_t bytes) {
+  if (allocations_left >= 0 && allocations_epoch != 0 &&
+      allocations_epoch != g_worker_oom_epoch.load(std::memory_order_acquire)) {
+    allocations_left = -1;
+    allocations_epoch = 0;
+  }
+  if (allocations_left == 0) {
+    if (allocations_one_shot) allocations_left = -1;
+    ++allocations_failed;
+    throw std::bad_alloc();
+  }
+  if (allocations_left > 0) --allocations_left;
+  if (void* p = std::malloc(bytes ? bytes : 1)) return p;
+  throw std::bad_alloc();
+}
+[[gnu::noinline]] void* operator new(size_t bytes, const std::nothrow_t&) noexcept {
+  if (allocations_left >= 0 && allocations_epoch != 0 &&
+      allocations_epoch != g_worker_oom_epoch.load(std::memory_order_acquire)) {
+    allocations_left = -1;
+    allocations_epoch = 0;
+  }
+  if (allocations_left == 0) {
+    if (allocations_one_shot) allocations_left = -1;
+    ++allocations_failed;
+    return nullptr;
+  }
+  if (allocations_left > 0) --allocations_left;
+  return std::malloc(bytes ? bytes : 1);
+}
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { ::operator delete(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
 
 #include "../engine/runtime/kv_spill_policy.h"
 #include "support/disk_test_dir.h"
@@ -475,6 +529,68 @@ void LedgerWriteFinishes() {
   assert(Ledger(root) == Line(1, 6));
 }
 
+// CRU-M8: KvWriteLedger::Read loops across EINTR and short reads to EOF, rejects truncated lines without a
+// trailing newline or trailing garbage, and Write fsyncs the staging file before renameat and the parent dir after.
+void LedgerPartialReadTruncatedAndFsync() {
+  const fs::path root = NewRoot("ledger-m8-durability");
+  StateFd folder;
+  {
+    KvPageSpillStore store(Config(root, "a", 10));
+    folder = StateFd(::open((root / "kv_pages_v1").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  }
+  assert(folder.Valid());
+  KvWriteLedger ledger(folder.Get(), [](const std::string&) {});
+
+  // 1. Short reads + EINTR loop to EOF.
+  Put(root / "kv_pages_v1/write-ledger", "20261229 4096\n");
+  size_t read_calls = 0;
+  before_read_bytes = [&](size_t bytes) -> ssize_t {
+    ++read_calls;
+    if (read_calls == 1 || read_calls == 3) return -EINTR;
+    return ssize_t(std::min<size_t>(bytes, 2));
+  };
+  const uint64_t read_val = ledger.Start(20261229);
+  before_read_bytes = nullptr;
+  assert(read_calls > 4 && read_val == 4096);
+
+  // 2. Truncated line without trailing newline and malformed/extra-token lines must be rejected.
+  for (const char* bad : {"20261229 4096", "20261229 4096 extra\n", "20261229 4096\n20261229 9999\n",
+                          "-1 4096\n", "20261229 -4096\n", "20261229  4096\n", " 20261229 4096\n"}) {
+    Put(root / "kv_pages_v1/write-ledger", bad);
+    assert(ledger.Start(20261229) == 0);
+  }
+
+  // 3. Write must fsync the temp fd before renameat and fsync folder_ after renameat.
+  Put(root / "kv_pages_v1/write-ledger", "20261229 0\n");
+  std::vector<std::string> events;
+  before_fsync = [&](int fd) {
+    events.push_back(fd == folder.Get() ? "fsync_dir" : "fsync_file");
+    return 0;
+  };
+  after_renameat = [&](std::string_view name) {
+    if (name == "write-ledger") events.push_back("rename");
+  };
+  const KvDayWrites charged = ledger.Charge(20261229, kPayload);
+  before_fsync = nullptr;
+  after_renameat = nullptr;
+  assert(charged.day == 20261229 && charged.bytes == kPayload);
+  assert((events == std::vector<std::string>{"fsync_file", "rename", "fsync_dir"}));
+
+  // 4. An EIO from temp-file fsync aborts renameat, removes the staging file, keeps old ledger, and retries later.
+  bool renamed_on_eio = false;
+  before_fsync = [&](int fd) { return fd == folder.Get() ? 0 : EIO; };
+  after_renameat = [&](std::string_view name) {
+    if (name == "write-ledger") renamed_on_eio = true;
+  };
+  const KvDayWrites failed = ledger.Charge(20261229, kPayload);
+  before_fsync = nullptr;
+  after_renameat = nullptr;
+  assert(failed.day == 0 && !renamed_on_eio && Ledger(root) == Line(20261229, 1) && LedgerStaging(root) == 0);
+
+  const KvDayWrites retried = ledger.Charge(20261229, kPayload);
+  assert(retried.day == 20261229 && retried.bytes == 3 * kPayload && Ledger(root) == Line(20261229, 3));
+}
+
 // Midnight: an engine that already writes on the new day keeps its count when a late write of the old day ends.
 void LedgerFollowsTheNewestDay() {
   const fs::path root = NewRoot("ledger-day");
@@ -554,6 +670,337 @@ void ProbeDrmFailsClosedWhenGttUsedIsUnreadable() {
   assert(!GpuMemHasRoomForSegment(sample, 0, 10ULL << 30, 4ULL << 30));
 }
 
+// SEC-14: KvPageSpillStore enforces CheckStateRoot before OpenPrivateDirectory, re-checks after open,
+// pins fd inode to canonical path, and throws std::runtime_error on every refusal.
+void Sec14RootGuardRejectsUnsafeRoots() {
+  struct HomeGuard {
+    std::string saved;
+    bool had = false;
+    HomeGuard() {
+      if (const char* h = std::getenv("HOME")) { had = true; saved = h; }
+    }
+    ~HomeGuard() {
+      if (had) ::setenv("HOME", saved.c_str(), 1);
+      else ::unsetenv("HOME");
+    }
+  } home_guard;
+
+  auto mode_of = [](const fs::path& p) {
+    struct stat st{};
+    assert(::lstat(p.c_str(), &st) == 0);
+    return st.st_mode & 0777;
+  };
+  auto expect_runtime_error = [](SpillStoreConfig cfg) {
+    bool caught = false;
+    try {
+      KvPageSpillStore store(std::move(cfg));
+    } catch (const std::runtime_error&) {
+      caught = true;
+    }
+    assert(caught);
+  };
+
+  const fs::path fake_home = Base() / "sec14-home";
+  fs::remove_all(fake_home);
+  fs::create_directories(fake_home);
+  fs::permissions(fake_home, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec);
+  ::setenv("HOME", fake_home.c_str(), 1);
+  expect_runtime_error(Config(fake_home, "home-root", 4));
+  assert(mode_of(fake_home) == 0750 && fs::is_empty(fake_home));
+
+  const fs::path foreign_root = Base() / "sec14-foreign";
+  fs::remove_all(foreign_root);
+  fs::create_directories(foreign_root);
+  fs::permissions(foreign_root, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec);
+  Put(foreign_root / "notes.txt", "keep");
+  expect_runtime_error(Config(foreign_root, "foreign-root", 4));
+  assert(mode_of(foreign_root) == 0750);
+
+  const fs::path target = Base() / "sec14-target";
+  const fs::path leaf_link = Base() / "sec14-leaf-link";
+  fs::remove_all(target);
+  fs::remove(leaf_link);
+  fs::create_directories(target);
+  fs::permissions(target, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec);
+  fs::create_symlink(target, leaf_link);
+  expect_runtime_error(Config(leaf_link, "link-leaf", 4));
+  assert(mode_of(target) == 0750 && fs::is_empty(target));
+
+  const fs::path elsewhere = Base() / "sec14-elsewhere";
+  const fs::path race_parent = Base() / "sec14-race-parent";
+  fs::remove_all(elsewhere);
+  fs::remove_all(race_parent);
+  fs::create_directories(elsewhere);
+  fs::permissions(elsewhere, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec);
+  auto race_cfg = Config(race_parent / "states", "race-parent", 4);
+  race_cfg.after_root_check = [&] { fs::create_symlink(elsewhere, race_parent); };
+  expect_runtime_error(std::move(race_cfg));
+  assert(mode_of(elsewhere) == 0750 && fs::is_empty(elsewhere));
+
+  const fs::path real_parent = Base() / "sec14-real-parent";
+  const fs::path parent_link = Base() / "sec14-parent-link";
+  fs::remove_all(real_parent);
+  fs::remove(parent_link);
+  fs::create_directories(real_parent);
+  fs::permissions(real_parent, fs::perms::owner_all);
+  fs::create_symlink(real_parent, parent_link);
+  KvPageSpillStore canonical_store(Config(parent_link / "states", "parent-link", 4));
+  assert(canonical_store.Enabled());
+  assert(canonical_store.PageDirectory().parent_path().parent_path() == fs::canonical(real_parent) / "states");
+}
+
+// RSC-06: FIFOs in page dir, DRM sysfs, and hwmon sysfs never hang ScanExistingFiles, TryReloadPage, or probes.
+void Rsc06FifoDoesNotHangSpillStore() {
+  struct AlarmGuard {
+    explicit AlarmGuard(unsigned sec) { ::alarm(sec); }
+    ~AlarmGuard() { ::alarm(0); }
+  } guard(5);
+
+  const fs::path scan_root = NewRoot("rsc06-scan");
+  fs::path page_dir;
+  {
+    KvPageSpillStore init(Config(scan_root, "scan", 4));
+    page_dir = init.PageDirectory();
+  }
+  assert(::mkfifo((page_dir / (std::string(64, 'a') + ".kvp")).c_str(), 0600) == 0);
+  assert(::mkfifo((page_dir / (std::string(64, 'b') + ".gdp")).c_str(), 0600) == 0);
+  {
+    KvPageSpillStore reopened(Config(scan_root, "scan", 4));
+    assert(reopened.Enabled() && reopened.DiskFileCount() == 0);
+  }
+
+  const fs::path reload_root = NewRoot("rsc06-reload");
+  {
+    KvPageSpillStore store(Config(reload_root, "reload", 4));
+    assert(kPage.Write(store, 1));
+    const fs::path page_path = kPage.Path(store, 1);
+    fs::remove(page_path);
+    assert(::mkfifo(page_path.c_str(), 0600) == 0);
+    assert(!kPage.Reload(store, 1));
+    assert(!kPage.Has(store, 1) && !fs::exists(fs::symlink_status(page_path)));
+  }
+
+  const fs::path drm = NewRoot("rsc06-drm");
+  fs::create_directories(drm / "card0/device");
+  assert(::mkfifo((drm / "card0/device/mem_info_gtt_total").c_str(), 0600) == 0);
+  assert(!nemochonk::HostPressureReader::ProbeDrm(drm).has_value());
+
+  const fs::path hwmon = NewRoot("rsc06-hwmon");
+  fs::create_directories(hwmon / "hwmon0");
+  assert(::mkfifo((hwmon / "hwmon0/name").c_str(), 0600) == 0);
+  assert(nemochonk::NvmeThermalReader::ProbeSysfs(hwmon) == 40.0);
+}
+
+// RSC-08: GpuMemHasRoomForSegment saturates capacity, used, and pool growth delta without wraparound.
+void Rsc08GpuMemHasRoomSaturatesOverflow() {
+  using nemochonk::GpuMemCounters;
+  using nemochonk::GpuMemHasRoomForSegment;
+  using nemochonk::HostPressureSample;
+
+  HostPressureSample ps;
+  GpuMemCounters g;
+  g.gtt_total = 100ULL << 30;
+  g.vram_total = 16ULL << 30;
+  g.gtt_used = UINT64_MAX;
+  g.vram_used = 1;
+  ps.gpu = g;
+  assert(!GpuMemHasRoomForSegment(ps, 0, 1024, 0));
+
+  g.gtt_used = UINT64_MAX - 10;
+  g.vram_used = 0;
+  g.pool_bytes_at_sample = 0;
+  ps.gpu = g;
+  assert(!GpuMemHasRoomForSegment(ps, 100, 1024, 0));
+
+  g.gtt_total = UINT64_MAX;
+  g.vram_total = 100;
+  g.gtt_used = 0;
+  g.vram_used = 0;
+  ps.gpu = g;
+  assert(GpuMemHasRoomForSegment(ps, 0, 1024, 1024));
+}
+
+size_t TmpFilesIn(const fs::path& folder) {
+  size_t count = 0;
+  for (const auto& item : fs::directory_iterator(folder))
+    count += item.path().filename().string().find(".tmp.") != std::string::npos;
+  return count;
+}
+
+// PR-T1a: TouchDiskEntry and DemoteProtectedToCapLocked use allocation-free std::list::splice so OOM
+// cannot leave a dangling list iterator in disk_map_ (ASan heap-use-after-free).
+void TouchAndDemoteSurviveOomWithoutUaf() {
+  const auto main_tid = std::this_thread::get_id();
+  for (long k = 0; k <= 16; ++k) {
+    KvPageSpillStore store(Config(NewRoot("oom-touch-demote"), "engine", 4));  // ProtectedCapBytes = 2 * kFile
+    for (uint32_t tag : {1u, 2u, 3u}) assert(kPage.Write(store, tag));
+    assert(store.DiskFileCount() == 3 && store.DiskUsedBytes() == 3 * kFile && store.ProtectedBytesOnDisk() == 0);
+    bool arm = false;
+    after_openat = [&](std::string_view name, int flags) {
+      if (arm && std::this_thread::get_id() == main_tid && kPage.Reads(name, flags)) {
+        allocations_one_shot = false;
+        allocations_left = k;
+      }
+    };
+    for (uint32_t tag : {1u, 2u, 3u}) {
+      std::vector<uint8_t> buf(kPayload);
+      allocations_failed = 0;
+      arm = true;
+      try {
+        (void)store.TryReloadPage(Key(tag), buf.data(), buf.size());
+      } catch (const std::bad_alloc&) {
+      }
+      arm = false;
+      allocations_left = -1;
+      assert(store.DiskFileCount() == 3 && store.DiskUsedBytes() == 3 * kFile);
+      assert(store.ProtectedBytesOnDisk() <= 2 * kFile);
+      // Reloading every file dereferences disk_map_ iterators and catches any dangling list node under ASan.
+      for (uint32_t check : {1u, 2u, 3u}) {
+        assert(kPage.Has(store, check) && kPage.Reload(store, check));
+      }
+    }
+    after_openat = nullptr;
+  }
+  // Confirm zero heap allocations happen during promotion and demotion when k == 0.
+  KvPageSpillStore store(Config(NewRoot("oom-touch-zero"), "engine", 4));
+  for (uint32_t tag : {1u, 2u, 3u}) assert(kPage.Write(store, tag));
+  bool arm = false;
+  after_openat = [&](std::string_view name, int flags) {
+    if (arm && std::this_thread::get_id() == main_tid && kPage.Reads(name, flags)) {
+      allocations_one_shot = false;
+      allocations_left = 0;
+    }
+  };
+  for (uint32_t tag : {1u, 2u, 3u}) {
+    std::vector<uint8_t> buf(kPayload);
+    allocations_failed = 0;
+    arm = true;
+    const bool hit = store.TryReloadPage(Key(tag), buf.data(), buf.size());
+    arm = false;
+    allocations_left = -1;
+    assert(hit && buf == Payload(tag) && allocations_failed == 0);
+  }
+  after_openat = nullptr;
+  assert(store.DiskFileCount() == 3 && store.DiskUsedBytes() == 3 * kFile && store.ProtectedBytesOnDisk() == 2 * kFile);
+}
+
+// PR-T1a: WriteVerifiedFile pre-allocates list/map nodes and reserves disk_map_ buckets BEFORE renameat
+// so OOM unlinks .tmp. before publishing and RecordDiskEntryLocked never throws after renameat.
+void WriteVerifiedFilePreallocatesBeforeRename() {
+  const auto main_tid = std::this_thread::get_id();
+  const auto check_books = [](KvPageSpillStore& store, uint32_t max_tag, size_t cap) {
+    assert(TmpFilesIn(store.PageDirectory()) == 0);
+    size_t listed = 0;
+    for (uint32_t tag = 1; tag <= max_tag; ++tag) {
+      const bool has = kPage.Has(store, tag);
+      assert(has == fs::exists(kPage.Path(store, tag)));
+      if (has) {
+        ++listed;
+        assert(kPage.Reload(store, tag));
+      }
+    }
+    assert(listed == store.DiskFileCount() && listed == FilesIn(store.PageDirectory()));
+    assert(store.DiskUsedBytes() == listed * kFile && listed <= cap);
+  };
+
+  for (const bool overwrite : {false, true}) {
+    for (long k = 0; k <= 12; ++k) {
+      KvPageSpillStore store(Config(NewRoot("oom-write-cap2"), "engine", 2));
+      assert(kPage.Write(store, 1) && kPage.Write(store, 2));
+      const uint64_t epoch = g_worker_oom_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+      before_openat = [&](std::string_view name, int) {
+        if (std::this_thread::get_id() != main_tid && name.find(".tmp.") != std::string_view::npos) {
+          allocations_epoch = epoch;
+          allocations_one_shot = true;
+          allocations_left = k;
+        }
+        return 0;
+      };
+      const uint32_t target = overwrite ? 1u : 3u;
+      kPage.Enqueue(store, target);
+      store.Flush();
+      (void)store.DrainCompleted();
+      g_worker_oom_epoch.fetch_add(1, std::memory_order_acq_rel);
+      before_openat = nullptr;
+      check_books(store, 3, 2);
+      assert(kPage.Write(store, target));
+      check_books(store, 3, 2);
+    }
+  }
+
+  // Trigger disk_map_.reserve bucket allocation OOM right before renameat (0->1 and geometric growth boundaries).
+  for (const uint32_t prefill : {0u, 1u, 2u, 5u, 11u, 12u, 13u}) {
+    KvPageSpillStore store(Config(NewRoot("oom-write-grow"), "engine", 20));
+    for (uint32_t tag = 1; tag <= prefill; ++tag) assert(kPage.Write(store, tag));
+    const uint64_t epoch = g_worker_oom_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+    before_openat = [&](std::string_view name, int) {
+      if (std::this_thread::get_id() != main_tid && name.find(".tmp.") != std::string_view::npos) {
+        allocations_epoch = epoch;
+        allocations_one_shot = true;
+        allocations_left = 0;
+      }
+      return 0;
+    };
+    kPage.Enqueue(store, prefill + 1);
+    store.Flush();
+    (void)store.DrainCompleted();
+    g_worker_oom_epoch.fetch_add(1, std::memory_order_acq_rel);
+    before_openat = nullptr;
+    check_books(store, prefill + 1, 20);
+    assert(kPage.Write(store, prefill + 1));
+    check_books(store, prefill + 1, 20);
+  }
+
+  // PR-T1a R1 M-1: after shrinking disk_map_ below existing bucket capacity, writing new entries must not
+  // shrink-rehash or allocate under disk_mu_ (even under OOM).
+  {
+    KvPageSpillStore store(Config(NewRoot("oom-no-shrink-rehash"), "engine", 30));
+    for (uint32_t tag = 1; tag <= 20; ++tag) assert(kPage.Write(store, tag));
+    assert(store.DiskFileCount() == 20);
+    // Remove 15 files on disk and reload them so disk_map_ shrinks from 20 to 5 while keeping >= 23 buckets.
+    for (uint32_t tag = 1; tag <= 15; ++tag) {
+      fs::remove(kPage.Path(store, tag));
+      assert(!kPage.Reload(store, tag));
+    }
+    assert(store.DiskFileCount() == 5);
+    for (uint32_t tag = 21; tag <= 25; ++tag) {
+      const uint64_t epoch = g_worker_oom_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+      before_openat = [&](std::string_view name, int) {
+        if (std::this_thread::get_id() != main_tid && name.find(".tmp.") != std::string_view::npos) {
+          allocations_epoch = epoch;
+          allocations_one_shot = true;
+          allocations_left = 0;
+        }
+        return 0;
+      };
+      const bool ok = kPage.Write(store, tag);
+      g_worker_oom_epoch.fetch_add(1, std::memory_order_acq_rel);
+      before_openat = nullptr;
+      assert(ok);
+    }
+    check_books(store, 25, 30);
+  }
+
+  // Explicit post-renameat zero-allocation check: RecordDiskEntryLocked must not allocate after renameat.
+  {
+    KvPageSpillStore store(Config(NewRoot("oom-post-rename"), "engine", 2));
+    assert(kPage.Write(store, 1) && kPage.Write(store, 2));
+    const uint64_t epoch = g_worker_oom_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+    after_renameat = [&](std::string_view) {
+      if (std::this_thread::get_id() != main_tid) {
+        allocations_epoch = epoch;
+        allocations_one_shot = true;
+        allocations_left = 0;
+      }
+    };
+    const bool ok = kPage.Write(store, 3);
+    g_worker_oom_epoch.fetch_add(1, std::memory_order_acq_rel);
+    after_renameat = nullptr;
+    assert(ok);
+    check_books(store, 3, 2);
+  }
+}
+
 }  // namespace
 
 // kv_spill_store_test NAME: one test alone.
@@ -563,8 +1010,11 @@ int main(int argc, char** argv) {
       TEST(FailedReloadKeepsNewFile), TEST(ReloadDuringRenameLeavesNoPhantom), TEST(ReadErrorKeepsGoodFile),
       TEST(WrongFileLeaves), {"RandomReloadsKeepTheBooks", [] { for (uint32_t s = 1; s <= 12; ++s) RandomReloadsKeepTheBooks(s); }},
       TEST(LedgerAddsAllEngines), TEST(LedgerAddsConcurrentEngines), TEST(RunningEnginesShareTheDailyLimit), TEST(BusyLedgerLockDelaysTheCharge),
-      TEST(LedgerReadErrorKeepsTheCount), TEST(LedgerWriteFinishes), TEST(LedgerFollowsTheNewestDay), TEST(LedgerStagingNeverStays),
-      TEST(LedgerStopSurvivesTheLog), TEST(ProbeDrmFailsClosedWhenGttUsedIsUnreadable)};
+      TEST(LedgerReadErrorKeepsTheCount), TEST(LedgerWriteFinishes), TEST(LedgerPartialReadTruncatedAndFsync), TEST(LedgerFollowsTheNewestDay), TEST(LedgerStagingNeverStays),
+      TEST(LedgerStopSurvivesTheLog), TEST(ProbeDrmFailsClosedWhenGttUsedIsUnreadable),
+      TEST(Sec14RootGuardRejectsUnsafeRoots), TEST(Rsc06FifoDoesNotHangSpillStore),
+      TEST(Rsc08GpuMemHasRoomSaturatesOverflow), TEST(TouchAndDemoteSurviveOomWithoutUaf),
+      TEST(WriteVerifiedFilePreallocatesBeforeRename)};
 #undef TEST
   bool found = false;
   for (const auto& [name, test] : tests) {

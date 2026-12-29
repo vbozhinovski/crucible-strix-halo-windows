@@ -9,7 +9,7 @@ use super::crash;
 use super::pattern_grammar::refusal;
 use crate::error::ApiError;
 use crucible_chat::pyjson::float_repr;
-use crucible_chat::tools::schema::{is_schema_limit, matches, WorkBudget};
+use crucible_chat::tools::schema::{is_schema_limit, matches, WorkBudget, MAX_SCHEMA_NODES};
 use crucible_chat::tools::{py_items, ToolError};
 use crucible_chat::value::{py_cmp_num, py_eq};
 use crucible_chat::{Dict, Value};
@@ -18,13 +18,14 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 /// The grammar takes fewer documents than the schema in these cases only (docs/OPENAI_CLIENTS.md).
-pub const STRICTER: [&str; 6] = [
+pub const STRICTER: [&str; 7] = [
     "an object with properties and no additionalProperties holds no other property",
     "a pattern matches the whole string, not a part of it",
     "a format of BUILTIN_FORMATS is an assertion",
     "a string with minLength or maxLength holds no escape sequence",
     "a number with a bound holds only the decimals of the bound's grid",
     "a format grammar takes a part of the format's values only (server/format_grammar.py)",
+    "a raw text parameter with minLength, maxLength, pattern or format holds no line end and no '<'",
 ];
 /// Keywords that the grammar cannot enforce: a 400 that names the keyword, anywhere in the schema.
 pub const REFUSED: [&str; 27] = [
@@ -102,6 +103,9 @@ pub const BUILTIN_FORMATS: [&str; 14] = [
 /// Pattern escapes that cannot name a quote, a backslash or a control character.
 const PATTERN_ESCAPES: &str = "dDwWsS.-^$|?*+()[]{}/,:;=!<>#&%'@`~_";
 const MAX_DEPTH: usize = 64;
+/// The work to compare the literals of a strict schema with its other keywords. The larger limit of a loose tool
+/// (MAX_SCHEMA_WORK) does not apply to a schema that becomes a grammar.
+const MAX_EXACT_WORK: i64 = 65536;
 /// The number grammar's decimals: a grid of 10^-6; bounds of 1e15 or more break its range.
 const GRID_DIGITS: i64 = 6;
 const MAX_NUMBER_BOUND: i64 = 1_000_000_000_000_000;
@@ -131,7 +135,7 @@ pub fn pointer(path: &[String]) -> String {
 }
 
 /// schema_exact.refuse (param None: check_exact sets it).
-fn refuse(keyword: &str, path: &[String], why: &str) -> ApiError {
+pub(super) fn refuse(keyword: &str, path: &[String], why: &str) -> ApiError {
     let detail = if why.is_empty() { String::new() } else { format!(" ({why})") };
     ApiError::new(format!(
         "Structured output does not support the JSON schema keyword {keyword}{detail} at {}.",
@@ -272,14 +276,7 @@ impl<'a> Walk<'a> {
         self.nodes.insert(path.clone(), schema);
         let Value::Dict(d) = schema else { return Ok(()) };
         self.common(d, &path)?;
-        if self.tool && path.is_empty() {
-            // The call grammar reads the root (structured.tool_root): only a root $ref has a branch here.
-            if d.contains_key("$ref") {
-                Self::beside(d, &path, "$ref")?;
-            }
-        } else {
-            self.branch(d, &path)?;
-        }
+        self.branch(d, &path)?;
         self.children(d, &path, depth)
     }
 
@@ -515,11 +512,10 @@ impl<'a> Walk<'a> {
         if ["$ref", "const", "enum", "anyOf"].iter().any(|k| d.contains_key(*k)) {
             return Ok(None);
         }
-        if self.tool && path.is_empty() {
-            return Ok(Some(Types::named("object")));
-        }
         let declared = match d.get("type") {
-            None if d.contains_key("properties") => return Ok(Some(Types::named("object"))),
+            None if d.contains_key("properties") || (self.tool && path.is_empty()) => {
+                return Ok(Some(Types::named("object")));
+            }
             None | Some(Value::Null) => return Ok(None),
             Some(declared) => declared,
         };
@@ -1042,7 +1038,7 @@ pub fn check_exact(schema: &Value, field: &str, tool: bool) -> Result<(), ApiErr
         nodes: IndexMap::new(),
         refs: vec![],
         dead: HashMap::new(),
-        budget: WorkBudget::new(),
+        budget: WorkBudget::with_limits(MAX_SCHEMA_NODES, MAX_EXACT_WORK, "MAX_SCHEMA_NODES", "MAX_SCHEMA_WORK"),
     };
     walk.run().map_err(|mut error| {
         if error.status != 500 {

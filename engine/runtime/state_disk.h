@@ -60,8 +60,9 @@ class StateDisk {
     const auto rebuilt = Rebuild();
     Unlink();
     enabled_ = true;
-    day_ = options_.today();
-    day_written_ = LedgerAdd(0);
+    const auto init_ledger = LedgerUpdate(0);
+    day_ = init_ledger.day;
+    day_written_ = init_ledger.total;
     char ms[32];
     std::snprintf(ms, sizeof ms, "%.1f", (Now() - start) * 1e3);
     const auto pruned = TrimOthers(0, true);  // after Rebuild: the cap needs the own bytes
@@ -142,48 +143,69 @@ class StateDisk {
     const uint64_t held = HeldBytes(snapshot);
     meta.name = Name(policy, compact, key);
     BlockPlan plan = Plan(snapshot);
+    // Pre-allocate the queued_names_ node before taking the lock or mutating queue state.
+    std::set<std::string> new_queued_name;
+    new_queued_name.insert(meta.name);
     const char* refused = nullptr;
     std::vector<Job> dropped;  // destroyed after the lock: their bytes leave host memory here
-    size_t place = SIZE_MAX;   // where the job joins the queue: the place of the first prefix that left (fix 3), else the back
     {
       std::lock_guard lock(mutex_);
       RollDay();
       meta.file_bytes = QueueEstimate(meta, snapshot, plan, derive.blocks);
+      const uint64_t file_est = FileEstimate(meta);
       if (const auto found = index_.find(meta.name); found != index_.end()) {
         found->second.used = ++tick_;
         ++stats_.present;
         refused = "present";
       } else if (queued_names_.contains(meta.name)) {
         refused = "queued";
-      } else if (ExceedsDailyLimit(day_written_, queued_file_bytes_, FileEstimate(meta), options_.write_per_day)) {
+      } else if (ExceedsDailyLimit(day_written_, queued_file_bytes_, file_est, options_.write_per_day)) {
         ++stats_.refused_daily;
         refused = "daily";
       } else if (!flush && held > room) {
         refused = "memory";
-      } else if (!flush && queue_limit && QueueFullLocked(held) && !DropSupersededLocked(meta, held, dropped, place)) {
-        refused = "busy";
       } else {
-        queued_file_bytes_ += FileEstimate(meta);
-        queued_bytes_ += held;
-        queued_names_.insert(meta.name);
-        // A derived spill's device ranges are never read (SpillDerived): it is not a lazy job.
-        const uint64_t lazy = derive.base.empty() ? LazyHeld(snapshot) : 0;
-        Job job{std::move(meta), std::move(keep), &snapshot, std::move(plan), Now(), held, lazy, std::move(derive)};
-        jobs_.insert(jobs_.begin() + std::ptrdiff_t(std::min(place, jobs_.size())), std::move(job));
+        std::vector<size_t> drop;
+        if (!flush && queue_limit && QueueFullLocked(held)) {
+          if (!PlanSupersededDropsLocked(meta, held, drop)) {
+            refused = "busy";
+          } else {
+            dropped.reserve(drop.size());  // allocate before mutating jobs_, counters, or queued_names_
+          }
+        }
+        if (!refused) {
+          // A derived spill's device ranges are never read (SpillDerived): it is not a lazy job.
+          const uint64_t lazy = derive.base.empty() ? LazyHeld(snapshot) : 0;
+          Job job{std::move(meta), std::move(keep), &snapshot, std::move(plan), Now(), held, lazy, std::move(derive)};
+          if (drop.empty()) {
+            // May allocate a deque block; on throw, jobs_, counters, and queued_names_ remain untouched.
+            jobs_.push_back(std::move(job));
+          } else {
+            // Compact in-place (drop.size() >= 1, so final size <= jobs_.size()): zero allocations, noexcept.
+            CommitSupersededInsertLocked(std::move(job), drop, dropped);
+          }
+          queued_file_bytes_ += file_est;
+          queued_bytes_ += held;
+          queued_names_.insert(new_queued_name.extract(new_queued_name.begin()));
+        }
       }
     }
+    if (!refused) work_.notify_all();
     for (const auto& job : dropped)
-      Log("state_disk queue_drop tokens=" + std::to_string(job.meta.key.size()) + " bytes=" +
-          std::to_string(job.held) + " reason=superseded by=" + std::to_string(key.size()));
+      Contain([&] {
+        Log("state_disk queue_drop tokens=" + std::to_string(job.meta.key.size()) + " bytes=" +
+            std::to_string(job.held) + " reason=superseded by=" + std::to_string(key.size()));
+      });
     if (refused) {
       const std::string reason = refused;
       if (reason == "busy" || reason == "daily" || reason == "memory")
-        Log("state_disk spill tokens=" + std::to_string(key.size()) + " bytes=" + std::to_string(snapshot.bytes.size()) +
-            " result=refused reason=" + reason + " day_written=" + std::to_string(DayWritten()) +
-            " write_per_day=" + std::to_string(options_.write_per_day));
+        Contain([&] {
+          Log("state_disk spill tokens=" + std::to_string(key.size()) + " bytes=" + std::to_string(snapshot.bytes.size()) +
+              " result=refused reason=" + reason + " day_written=" + std::to_string(DayWritten()) +
+              " write_per_day=" + std::to_string(options_.write_per_day));
+        });
       return refused;
     }
-    work_.notify_all();
     return {};
   }
 
@@ -269,14 +291,18 @@ class StateDisk {
       }
       const auto payload = indexed->second.payload;
       if (staged_bytes_ > room || payload > room - staged_bytes_) return {StageState::None, status.tokens, "memory"};
-      indexed->second.used = ++tick_;
-      Pin(indexed->second.blocks);
+      // Allocate the staged entry node and read-queue name before mutating pins, staged_, or staged_bytes_.
       Staged staged;
       staged.meta = indexed->second;
       staged.pinned = true;
-      staged_[meta.name] = std::move(staged);
-      staged_bytes_ += payload;
+      std::map<std::string, Staged> new_staged;
+      new_staged.emplace(meta.name, std::move(staged));
       reads_.push_back(meta.name);
+      // Point of no return: every allocation succeeded; nothing below can throw.
+      indexed->second.used = ++tick_;
+      Pin(indexed->second.blocks);
+      staged_.insert(new_staged.extract(new_staged.begin()));
+      staged_bytes_ += payload;
       status.state = StageState::Reading;
     }
     work_.notify_all();
@@ -331,23 +357,34 @@ class StateDisk {
     std::vector<Job> dropped;  // destroyed after the lock: their bytes leave host memory here
     {
       std::lock_guard lock(mutex_);
-      for (auto at = jobs_.begin(); at != jobs_.end();) {
-        if (at->lazy && LazyLost(*at->snapshot)) {
-          queued_bytes_ -= at->held;
-          queued_file_bytes_ -= FileEstimate(at->meta);
-          queued_names_.erase(at->meta.name);
+      size_t lost = 0;
+      for (const auto& job : jobs_)
+        if (job.lazy && LazyLost(*job.snapshot)) ++lost;
+      if (lost == 0) return 0;
+      // Reserve for the full current queue size before any mutation so a concurrent LazyLost flip cannot
+      // trigger reallocation mid-pass.
+      dropped.reserve(jobs_.size());
+      size_t kept = 0;
+      for (size_t i = 0; i < jobs_.size(); ++i) {
+        if (jobs_[i].lazy && LazyLost(*jobs_[i].snapshot)) {
+          queued_bytes_ -= jobs_[i].held;
+          queued_file_bytes_ -= FileEstimate(jobs_[i].meta);
+          queued_names_.erase(jobs_[i].meta.name);
           ++stats_.refused;
-          dropped.push_back(std::move(*at));
-          at = jobs_.erase(at);
+          dropped.push_back(std::move(jobs_[i]));
         } else {
-          ++at;
+          if (kept != i) jobs_[kept] = std::move(jobs_[i]);
+          ++kept;
         }
       }
+      while (jobs_.size() > kept) jobs_.pop_back();
     }
+    idle_.notify_all();
     for (const auto& job : dropped)
-      Log("state_disk queue_drop tokens=" + std::to_string(job.meta.key.size()) + " bytes=" + std::to_string(job.held) +
-          " reason=lost lazy=" + std::to_string(job.lazy));
-    if (!dropped.empty()) idle_.notify_all();
+      Contain([&] {
+        Log("state_disk queue_drop tokens=" + std::to_string(job.meta.key.size()) + " bytes=" +
+            std::to_string(job.held) + " reason=lost lazy=" + std::to_string(job.lazy));
+      });
     return dropped.size();
   }
   bool Drain(double seconds) {
@@ -477,28 +514,38 @@ class StateDisk {
     ForSupersededLocked(meta, [&](size_t i) { bytes += jobs_[i].held; });
     return bytes;
   }
-  // Holds mutex_. The queue is full for `meta`: when the waiting jobs that it supersedes make the room, they leave the
-  // queue (into `dropped`, which the caller destroys after the lock) and the newer state takes their place. Else
-  // nothing leaves, and the caller refuses `meta` ("busy"). `place` is the queue place of the first job that left: the
-  // newer state joins there, ahead of the jobs that were behind its prefixes. Before fix 3 the newer state was refused: the tail of
-  // session 2 in G (50,341 tokens) was lost, and its turn 2 restored only its 49,152-token frontier.
-  bool DropSupersededLocked(const StateMeta& meta, uint64_t held, std::vector<Job>& dropped, size_t& place) {
+  // Holds mutex_. Computes the ascending indices of waiting jobs that `meta` supersedes when dropping them makes room.
+  bool PlanSupersededDropsLocked(const StateMeta& meta, uint64_t held, std::vector<size_t>& drop) const {
     const uint64_t leaving = SupersededBytesLocked(meta);
     if (!leaving || QueueFullLocked(held, leaving)) return false;
-    std::vector<size_t> drop;
     ForSupersededLocked(meta, [&](size_t i) { drop.push_back(i); });
-    place = drop.front();
-    dropped.reserve(drop.size());  // no allocation between the first and the last change of the counters
-    for (auto it = drop.rbegin(); it != drop.rend(); ++it) {
-      Job& job = jobs_[*it];
-      queued_bytes_ -= job.held;
-      queued_file_bytes_ -= FileEstimate(job.meta);
-      queued_names_.erase(job.meta.name);
-      dropped.push_back(std::move(job));
-      jobs_.erase(jobs_.begin() + std::ptrdiff_t(*it));
+    return !drop.empty();
+  }
+  // Holds mutex_. Removes `drop` (non-empty, ascending indices) into pre-reserved `dropped` and places `job` in-place
+  // at the first dropped index, clamped past its own queued base job when `job.derive.base` is set (CRU-M2).
+  // Performs zero host allocations so counter, name, and queue updates stay atomic under OOM.
+  void CommitSupersededInsertLocked(Job job, const std::vector<size_t>& drop, std::vector<Job>& dropped) noexcept {
+    const size_t first_dropped = drop.front();
+    size_t kept = 0, d = 0;
+    size_t base_pos = SIZE_MAX;
+    for (size_t i = 0; i < jobs_.size(); ++i) {
+      if (d < drop.size() && i == drop[d]) {
+        queued_bytes_ -= jobs_[i].held;
+        queued_file_bytes_ -= FileEstimate(jobs_[i].meta);
+        queued_names_.erase(jobs_[i].meta.name);
+        dropped.push_back(std::move(jobs_[i]));
+        ++d;
+      } else {
+        if (!job.derive.base.empty() && jobs_[i].meta.name == job.derive.base) base_pos = kept;
+        if (kept != i) jobs_[kept] = std::move(jobs_[i]);
+        ++kept;
+      }
     }
-    std::reverse(dropped.begin(), dropped.end());  // queue order in the log
-    return true;
+    size_t pos = std::min(first_dropped, kept);
+    if (base_pos != SIZE_MAX) pos = std::max(pos, base_pos + 1);
+    for (size_t i = kept; i > pos; --i) jobs_[i] = std::move(jobs_[i - 1]);
+    jobs_[pos] = std::move(job);
+    while (jobs_.size() > kept + 1) jobs_.pop_back();
   }
   struct Staged {
     StateMeta meta;
@@ -595,38 +642,109 @@ class StateDisk {
     const std::string today = options_.today();
     if (today == day_) return;
     day_ = today;
-    day_written_ = day_read_ = 0;
+    day_written_ = day_read_ = day_local_written_ = 0;
   }
-  // Adds `bytes` to today's line of the ledger that all engines on this root share, and returns today's total. The
-  // ledger holds one line "YYYY-MM-DD BYTES", mode 0600. An I/O error keeps this process's own count, and so does a
-  // link, a pipe or a folder at its name (OpenStateLock opens only a regular file of this user, and never waits).
-  uint64_t LedgerAdd(uint64_t bytes) {
-    const std::string today = options_.today();
-    const StateFd ledger = OpenStateLock(root_fd_.Get(), /*make=*/true, "write-ledger");
-    if (!ledger.Valid()) return bytes;
-    const int fd = ledger.Get();
-    if (::flock(fd, LOCK_EX) != 0) return bytes;
-    char text[64] = {};
-    const ssize_t got = ::pread(fd, text, sizeof text - 1, 0);
+  struct LedgerResult {
+    bool ok = false;
+    std::string day;
     uint64_t total = 0;
-    char day[16] = {};
-    unsigned long long stored = 0;
-    if (got > 0 && std::sscanf(text, "%15s %llu", day, &stored) == 2 && today == day) total = stored;
-    total += bytes;
-    const std::string line = today + " " + std::to_string(total) + "\n";
-    if (::ftruncate(fd, 0) != 0 || ::pwrite(fd, line.data(), line.size(), 0) != ssize_t(line.size())) return total;
-    return total;
+  };
+  // Adds `bytes` to today's line of the shared ledger and returns today's day and total.
+  // Uses bounded non-blocking flock, inode identity verification, saturating arithmetic, and atomic
+  // renameat from dir_fd_ using a `.state.tmp.` name cleaned by Rebuild() and StateSiblings on crash.
+  LedgerResult LedgerUpdate(uint64_t bytes) {
+    const std::string today = options_.today();
+    for (int tries = 0; tries < kStateLockTries; ++tries) {
+      if (stopping_.load(std::memory_order_relaxed)) return {false, today, bytes};
+      StateFd ledger = OpenStateLock(root_fd_.Get(), /*make=*/true, "write-ledger");
+      if (!ledger.Valid()) return {false, today, bytes};
+      const int fd = ledger.Get();
+      int locked = -1;
+      do {
+        locked = ::flock(fd, LOCK_EX | LOCK_NB);
+      } while (locked != 0 && errno == EINTR);
+      if (locked != 0) {
+        if (errno != EWOULDBLOCK || tries + 1 >= kStateLockTries || stopping_.load(std::memory_order_relaxed))
+          return {false, today, bytes};
+        WaitForStateLock();
+        continue;
+      }
+      struct stat fd_st{}, path_st{};
+      if (::fstat(fd, &fd_st) != 0 ||
+          ::fstatat(root_fd_.Get(), "write-ledger", &path_st, AT_SYMLINK_NOFOLLOW) != 0 ||
+          fd_st.st_dev != path_st.st_dev || fd_st.st_ino != path_st.st_ino) {
+        if (tries + 1 >= kStateLockTries || stopping_.load(std::memory_order_relaxed)) return {false, today, bytes};
+        WaitForStateLock();
+        continue;
+      }
+      char text[64] = {};
+      size_t got = 0;
+      while (got < sizeof(text) - 1) {
+        const ssize_t n = ::pread(fd, text + got, sizeof(text) - 1 - got, off_t(got));
+        if (n < 0) {
+          if (errno == EINTR) continue;
+          return {false, today, bytes};
+        }
+        if (n == 0) break;
+        got += static_cast<size_t>(n);
+      }
+      uint64_t total = 0;
+      std::string_view sv(text, got);
+      const auto take_tok = [&] {
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n'))
+          sv.remove_prefix(1);
+        size_t len = 0;
+        while (len < sv.size() && sv[len] != ' ' && sv[len] != '\t' && sv[len] != '\r' && sv[len] != '\n') ++len;
+        const std::string_view tok = sv.substr(0, len);
+        sv.remove_prefix(len);
+        return tok;
+      };
+      const std::string_view day_tok = take_tok();
+      const std::string_view num_tok = take_tok();
+      if (day_tok == today && !num_tok.empty()) {
+        uint64_t stored = 0;
+        const auto [ptr, ec] = std::from_chars(num_tok.data(), num_tok.data() + num_tok.size(), stored);
+        if (ec == std::errc{} && ptr == num_tok.data() + num_tok.size()) total = stored;
+        else if (ec == std::errc::result_out_of_range && ptr == num_tok.data() + num_tok.size()) total = UINT64_MAX;
+      }
+      total = StateBytesAdd(total, bytes);
+      if (bytes == 0) return {true, today, total};
+      const std::string line = today + " " + std::to_string(total) + "\n";
+      const std::string tmp = "write-ledger.state.tmp." + std::to_string(::getpid()) + "." +
+                              std::to_string(ledger_tmp_seq_.fetch_add(1, std::memory_order_relaxed));
+      StateFd tmp_fd(::openat(dir_fd_.Get(), tmp.c_str(),
+                              O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+      if (!tmp_fd.Valid()) return {false, today, total};
+      struct TmpGuard {
+        int dir;
+        const std::string* name;
+        bool active = true;
+        ~TmpGuard() { if (active) ::unlinkat(dir, name->c_str(), 0); }
+      } guard{dir_fd_.Get(), &tmp, true};
+      if (StateWriteAll(tmp_fd.Get(), reinterpret_cast<const uint8_t*>(line.data()), line.size(), 0) != 0)
+        return {false, today, total};
+      if (::fsync(tmp_fd.Get()) != 0) return {false, today, total};
+      if (::close(tmp_fd.Release()) != 0) return {false, today, total};
+      if (::renameat(dir_fd_.Get(), tmp.c_str(), root_fd_.Get(), "write-ledger") != 0) return {false, today, total};
+      guard.active = false;
+      return {true, today, total};
+    }
+    return {false, today, bytes};
   }
+  uint64_t LedgerAdd(uint64_t bytes) { return LedgerUpdate(bytes).total; }
   // Charges `bytes` that this process wrote: the shared ledger at once (a crash later does not lose them,
   // a review L2) and today's count.
   void Charge(uint64_t bytes) {
-    std::lock_guard charge(charge_mutex_);  // ledger line and day count in one order: a later line is never added to twice
-    const uint64_t day = LedgerAdd(bytes);
+    const auto res = LedgerUpdate(bytes);
     if (options_.after_ledger) options_.after_ledger();
     std::lock_guard lock(mutex_);
     RollDay();
-    day_written_ = std::max(day, day_written_ + bytes);
-    stats_.written_bytes += bytes;
+    if (res.day == day_) {
+      day_local_written_ = StateBytesAdd(day_local_written_, bytes);
+      day_written_ = res.ok ? std::max({day_written_, res.total, day_local_written_})
+                            : StateBytesAdd(day_written_, bytes);
+    }
+    stats_.written_bytes = StateBytesAdd(stats_.written_bytes, bytes);
   }
   // The policy holds the tenant: a state matches only inside its tenant.
   static bool Matches(const StateMeta& meta, std::span<const int> key, const ConversationPolicy& policy, bool compact) {
@@ -743,11 +861,14 @@ class StateDisk {
   bool MakeRoom(uint64_t need, const StateMeta* incoming);
   // Holds mutex_. The unlink of a large file can take tens of milliseconds, so a rename (metadata only) takes the
   // file out of the index's name space now, and Unlink removes it later without the lock. With no memory for the new
-  // name the file leaves here: Doom also runs in a destructor (Write), so it never throws.
-  void Doom(const std::string& name) {
+  // name or queue slot, the rename does not run and the file leaves here: Doom also runs in destructors and noexcept
+  // commit paths, so it never throws.
+  void Doom(const std::string& name) noexcept {
     try {
-      const std::string dead = name + ".dead." + std::to_string(++dead_serial_);
-      if (::renameat(dir_fd_.Get(), name.c_str(), dir_fd_.Get(), dead.c_str()) == 0) doomed_.push_back(dead);
+      std::string dead = name + ".dead." + std::to_string(++dead_serial_);
+      doomed_.reserve(doomed_.size() + 1);
+      if (::renameat(dir_fd_.Get(), name.c_str(), dir_fd_.Get(), dead.c_str()) == 0)
+        doomed_.push_back(std::move(dead));
     } catch (const std::bad_alloc&) {
       RemoveFile(name);
     }
@@ -824,41 +945,66 @@ class StateDisk {
 
   // state_disk_io.h: writer loop, block/state I/O, thermal check, reader loop, and verified reads.
   void WriterLoop();
-  // How a write ended: the result words of Write, or the reason word of the exception that stopped it (`fault`).
-  struct WriteEnd { std::string result, fault; };
+  // How a write ended: whether CommitWriteIndex committed, the log words of Write, or the exception reason (`fault`).
+  struct WriteEnd { bool written = false; std::string result, fault; };
   WriteEnd RunWrite(const Job& job) noexcept;
   void FinishWrite(Job& job, const WriteEnd& end) noexcept;
-  // The names of a write's new block files. They leave with this object unless Keep gave them to the index, so a write
-  // that ends early, also with an exception, leaves no file that no state lists.
+  // The names of a write's newly published block and state files. Each slot is reserved before ::renameat so marking
+  // a published file cannot throw after rename. They leave with this object unless Keep gave them to the index, so a
+  // write that ends early, also with std::bad_alloc, leaves no orphaned file on disk.
   class NewFiles {
    public:
     explicit NewFiles(const StateDisk& disk) : disk_(disk) {}
     NewFiles(const NewFiles&) = delete;
     NewFiles& operator=(const NewFiles&) = delete;
-    ~NewFiles() { for (const auto& name : names_) disk_.RemoveFile(name); }
-    void Add(const std::string& name) { std::lock_guard lock(mutex_); names_.push_back(name); }  // I/O threads call it
-    void Keep() { names_.clear(); }
+    ~NewFiles() {
+      for (const auto& entry : entries_)
+        if (entry.published) disk_.RemoveFile(entry.name);
+    }
+    void ReserveCapacity(size_t count) {
+      std::lock_guard lock(mutex_);
+      entries_.reserve(count);
+    }
+    size_t Prepare(const std::string& name) {
+      std::lock_guard lock(mutex_);
+      entries_.push_back({name, false});
+      return entries_.size() - 1;
+    }
+    void MarkPublished(size_t slot) noexcept {
+      std::lock_guard lock(mutex_);
+      entries_[slot].published = true;
+    }
+    void Keep() noexcept {
+      std::lock_guard lock(mutex_);
+      for (auto& entry : entries_) entry.published = false;
+    }
 
    private:
+    struct Entry {
+      std::string name;
+      bool published = false;
+    };
     const StateDisk& disk_;
     std::mutex mutex_;
-    std::vector<std::string> names_;
+    std::vector<Entry> entries_;
   };
   uint64_t BlockFileBytes(const StateTenant& tenant, const StateDigest& digest, uint64_t bytes) const;
   std::string WriteBlock(const Snapshot& snapshot, const StateTenant& tenant, const StateBlockEntry& entry,
                          const std::string& name, StateBounce& bounce, NewFiles& written);
   std::string WriteStateFile(const Snapshot& snapshot, const StateMeta& meta, const std::vector<StateBlockEntry>& entries,
-                             std::span<const StreamRange> rest, bool stoppable);
+                             std::span<const StreamRange> rest, bool stoppable, NewFiles& written);
   void SyncDirectory() const;
   bool DeriveDigests(const Job& job, std::vector<StateDigest>& digests, std::vector<bool>& derived);
   bool ThermalPaused(int& hot_temp_c);
   std::string PrepareWriteBlocks(const Job& job, double start, StateMeta& meta, std::vector<StateBlockEntry>& entries,
-                                 std::vector<bool>& derived, std::vector<size_t>& fresh, std::vector<std::string>& held,
+                                 std::vector<bool>& derived, std::vector<size_t>& fresh,
+                                 std::vector<uint64_t>& fresh_file_bytes, std::vector<std::string>& held,
                                  uint64_t& write_bytes, double& hash_ms);
   std::string AdmitWriteSpace(const StateMeta& meta, uint64_t write_bytes, StateFd& admission);
   bool CommitWriteIndex(StateMeta& meta, const std::vector<StateBlockEntry>& entries, const std::vector<size_t>& fresh,
-                        std::vector<std::string>& held, size_t& pruned, NewFiles& written);
-  std::string Write(const Job& job);
+                        const std::vector<uint64_t>& fresh_file_bytes, std::vector<std::string>& held,
+                        size_t& pruned, NewFiles& written);
+  std::string Write(const Job& job, bool& committed);
   void ReaderLoop();
   void RunRead(const std::string& name);
   std::array<char, 64> FinishRead(const std::string& name, const StateMeta& meta, std::shared_ptr<Snapshot> snapshot,
@@ -881,10 +1027,10 @@ class StateDisk {
   std::optional<StateSiblings> siblings_;  // set when lock_ is held
   bool enabled_ = false;
   mutable std::mutex mutex_;
-  std::mutex charge_mutex_;  // Charge only; taken before mutex_
   std::condition_variable work_, idle_;
   bool stop_ = false, writing_ = false;
   std::atomic<bool> stopping_ = false;
+  std::atomic<uint64_t> ledger_tmp_seq_{0};
   std::map<std::string, StateMeta> index_;
   std::map<std::string, BlockMeta> blocks_;
   uint64_t bytes_ = 0, tick_ = 0, dead_serial_ = 0, revision_ = 0;
@@ -897,7 +1043,7 @@ class StateDisk {
   std::optional<StateMeta> writing_meta_;  // the state that the writer writes now (Pending)
   double writing_at_ = 0;
   std::string day_;
-  uint64_t day_written_ = 0, day_read_ = 0;
+  uint64_t day_written_ = 0, day_read_ = 0, day_local_written_ = 0;
   std::map<std::string, Staged> staged_;
   std::deque<std::string> reads_;
   uint64_t staged_bytes_ = 0;

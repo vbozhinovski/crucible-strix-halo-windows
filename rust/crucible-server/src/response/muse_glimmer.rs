@@ -3,14 +3,11 @@ use super::{stop_strings, CompletionResponse, NativeCalls};
 use crate::error::Res;
 use crate::stop::StopSequences;
 use crate::wire::Wire;
-use crucible_chat::muse_glimmer::{MuseGlimmerStreamParser, EOM_TOKEN, UNTERMINATED_CALL};
+use crucible_chat::muse_glimmer::{next_segment_end, MuseGlimmerStreamParser, UNTERMINATED_CALL};
 
 impl CompletionResponse {
     pub(super) fn muse_glimmer_token(&mut self, wire: &mut Wire, token: i64, raw: &str) -> Res<()> {
-        let id = u32::try_from(token)
-            .ok()
-            .filter(|&id| !(self.request.ignore_eos && crucible_chat::muse_glimmer::STOP_TOKEN_IDS.contains(&id)));
-        let (reasoning, text) = self.muse_glimmer_feed(id, raw);
+        let (reasoning, text) = self.muse_glimmer_feed(u32::try_from(token).ok(), raw);
         let mut id = Some(token);
         if !reasoning.is_empty() {
             self.reasoning_tokens += 1;
@@ -23,7 +20,7 @@ impl CompletionResponse {
         let (mut reasoning, mut text) = (String::new(), String::new());
         let mut rest = raw;
         while !self.stopped() {
-            let end = rest.find(EOM_TOKEN).map_or(rest.len(), |at| at + EOM_TOKEN.len());
+            let end = next_segment_end(rest);
             let (block, next) = rest.split_at(end);
             let parser = self.muse_glimmer.as_mut().expect("Muse-Glimmer response");
             let delta = parser.feed_token(id.filter(|_| next.is_empty()), block);

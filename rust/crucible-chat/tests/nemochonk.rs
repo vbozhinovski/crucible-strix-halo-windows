@@ -1,7 +1,8 @@
 //! Golden prompts from mistral-common 2.0.0rc1, ChatCompletionRequest.from_openai,
 //! MistralTokenizer.encode_chat_completion, and the Nano Preview v15 tekken.json.
 use crucible_chat::nemochonk::{
-    dropped_controls, is_control, prompt, prompt_with_replies, render, Parser, Segment, Tekken,
+    append_empty_think, dropped_controls, is_control, prompt, prompt_with_replies, render, Parser, Segment, Tekken,
+    END_THINK, EOS, THINK,
 };
 use crucible_chat::reply_marks::ReplyMemory;
 use crucible_chat::tools::output::{Flavor, ToolOutput, ToolRequest};
@@ -102,6 +103,30 @@ fn a_split_reply_cannot_inherit_the_controls_of_a_shorter_reply() {
     );
     let expected = prompt(&messages, &[], None, true).unwrap();
     assert_eq!(prompt_with_replies(&messages, &[], None, true, Some(&replies)).unwrap(), expected);
+}
+
+/// A thinking-off turn remembers a leading [THINK][/THINK] pair for its short reply. A later message with the same
+/// content but its own reasoning must not render a second, empty thought before the reply.
+#[test]
+fn a_remembered_think_pair_does_not_duplicate_a_reasoned_reply() {
+    let replies = ReplyMemory::new("");
+    replies.remember("Yes.", vec![(0, THINK), (0, END_THINK)]);
+    let reasoned = list(
+        r#"[{"role":"user","content":"Begin"},
+        {"role":"assistant","reasoning_content":"Because.","content":"Yes."},
+        {"role":"user","content":"Next"}]"#,
+    );
+    let all = render(&prompt_with_replies(&reasoned, &[], None, true, Some(&replies)).unwrap());
+    assert_eq!(all.matches("[THINK]").count(), 1, "{all}");
+    assert!(all.contains("[THINK]Because.[/THINK]Yes.</s>"), "{all}");
+    // Without reasoning on the message the remembered pair still renders before the reply.
+    let plain = list(
+        r#"[{"role":"user","content":"Begin"},
+        {"role":"assistant","content":"Yes."},
+        {"role":"user","content":"Next"}]"#,
+    );
+    let all = render(&prompt_with_replies(&plain, &[], None, true, Some(&replies)).unwrap());
+    assert!(all.contains("[THINK][/THINK]Yes.</s>"), "{all}");
 }
 
 #[test]
@@ -357,7 +382,7 @@ fn checked_json_calls_rejects_non_object_and_non_finite_arguments_as_parameter_j
 #[test]
 fn checked_json_calls_maps_work_budget_exhaustion_to_malformed_parameter_json() {
     // A schema with many branches + a large array argument exhausts WorkBudget inside matches(...).
-    let items: Vec<String> = (0..10_000).map(|i| i.to_string()).collect();
+    let items: Vec<String> = (0..40_000).map(|i| i.to_string()).collect();
     let big_args = format!(r#"{{"xs":[{}]}}"#, items.join(","));
     let tools = list(
         r#"[{"type":"function","function":{"name":"bulk","strict":true,"parameters":{
@@ -484,4 +509,44 @@ fn is_control_matches_exact_v15_control_table() {
     for invalid in [0u32, 11, 14, 15, 16, 19, 31, 33, 38, 999, 1000, 262_143] {
         assert!(!is_control(invalid), "unexpected control id {invalid}");
     }
+}
+
+#[test]
+fn append_empty_think_only_follows_inst_and_tool_results() {
+    let mut after_inst = vec![Segment::Control(1), Segment::Control(3), Segment::Text("Hi".into()), Segment::Control(4)];
+    append_empty_think(&mut after_inst);
+    assert_eq!(render(&after_inst), "<s>[INST]Hi[/INST][THINK][/THINK]");
+    assert_eq!(
+        &after_inst[after_inst.len() - 3..],
+        &[Segment::Control(4), Segment::Control(THINK), Segment::Control(END_THINK)]
+    );
+    // Calling a second time is a no-op because the last segment is [/THINK] (35).
+    let len_after_once = after_inst.len();
+    append_empty_think(&mut after_inst);
+    assert_eq!(after_inst.len(), len_after_once);
+    assert_eq!(render(&after_inst), "<s>[INST]Hi[/INST][THINK][/THINK]");
+
+    let mut after_tool_results = vec![Segment::Control(7), Segment::Text("ok".into()), Segment::Control(8)];
+    append_empty_think(&mut after_tool_results);
+    assert_eq!(render(&after_tool_results), "[TOOL_RESULTS]ok[/TOOL_RESULTS][THINK][/THINK]");
+    assert_eq!(
+        &after_tool_results[after_tool_results.len() - 3..],
+        &[Segment::Control(8), Segment::Control(THINK), Segment::Control(END_THINK)]
+    );
+
+    let mut after_eos = vec![Segment::Text("done".into()), Segment::Control(EOS)];
+    append_empty_think(&mut after_eos);
+    assert_eq!(render(&after_eos), "done</s>");
+
+    let mut after_system = vec![Segment::Control(17), Segment::Text("rule".into()), Segment::Control(18)];
+    append_empty_think(&mut after_system);
+    assert_eq!(render(&after_system), "[SYSTEM_PROMPT]rule[/SYSTEM_PROMPT]");
+
+    let mut empty = Vec::new();
+    append_empty_think(&mut empty);
+    assert!(empty.is_empty());
+
+    let mut plain = vec![Segment::Text("plain".into())];
+    append_empty_think(&mut plain);
+    assert_eq!(plain, vec![Segment::Text("plain".into())]);
 }

@@ -3,6 +3,7 @@
 // (ref/vision_ref.py mrope_positions is the checked reference).
 #pragma once
 #include "../../exl3/safetensors.h"
+#include "../../runtime/pixel_staging.h"
 #include "../../runtime/sha256.h"
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -14,9 +15,13 @@
 #include <set>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace crucible {
@@ -30,12 +35,21 @@ constexpr size_t kMaxImagePath = 4096;
 // Cache keys of image tokens start here. Token IDs stay below 2^18, so text keys never collide.
 constexpr int kImageKeyBase = 1 << 30;
 
+// The identity of an open file: the same path can name another file later.
+struct ImageFileId {
+  dev_t device = 0;
+  ino_t inode = 0;
+  bool operator==(const ImageFileId&) const = default;
+};
+
 struct ImageInput {
   int offset = 0, height = 0, width = 0;
   std::string digest;          // 64 hex characters: sha256 of shape and pixels (server/vision.py)
   // A private file of height * width * 3 RGB bytes. The server owns it and deletes it when the request ends;
   // the engine reads it only when the image needs an encoder pass.
   std::string path;
+  // The file that CheckImageFile accepted; ReadImagePixels takes no other one. Copies of the image keep it.
+  mutable std::optional<ImageFileId> checked_file;
   int GridH() const { return height / 16; }
   int GridW() const { return width / 16; }
   int Tokens() const { return (height / kVisionUnit) * (width / kVisionUnit); }
@@ -57,46 +71,49 @@ inline std::string ImageDigest(int height, int width, const uint8_t* rgb, size_t
 }
 
 // Error texts never name the file: paths stay out of logs and client errors.
-inline int OpenImageFile(const ImageInput& image) {
-  const int fd = ::open(image.path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-  if (fd < 0) throw std::runtime_error("an image file could not be opened");
+inline ImageFileId CheckOpenImage(int fd, const ImageInput& image) {
   struct stat info {};
-  if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || size_t(info.st_size) != image.Bytes()) {
-    ::close(fd);
+  if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0 || size_t(info.st_size) != image.Bytes())
     throw std::runtime_error("an image file is not a regular file of height * width * 3 bytes");
-  }
-  return fd;
+  return {info.st_dev, info.st_ino};
+}
+
+inline st::FdGuard OpenImageFile(const ImageInput& image) {
+  st::FdGuard file = OpenBelowStaging(image.path);
+  if (file.Get() < 0) throw std::runtime_error("an image file could not be opened");
+  return file;
 }
 
 // The text of a request that ends because its host pixel buffer could not be allocated (batch serve).
 inline const char* ImageBufferError() { return "an image buffer could not be allocated"; }
 
-// Before any state change: the file exists with the right size. The digest is checked when the pixels are read.
-inline void CheckImageFile(const ImageInput& image) { ::close(OpenImageFile(image)); }
+// Before any state change: the file exists with the right size, and the image keeps its identity. The digest is checked
+// when the pixels are read.
+inline void CheckImageFile(const ImageInput& image) {
+  image.checked_file = CheckOpenImage(OpenImageFile(image).Get(), image);
+}
 
-// Closes the file on every path, also when the pixel buffer cannot be allocated.
-struct ImageFileGuard {
-  int fd;
-  ~ImageFileGuard() { ::close(fd); }
-};
-
-inline std::vector<uint8_t> ReadImagePixels(const ImageInput& image) {
-  std::vector<uint8_t> rgb;
+// The pixels of an open file, from its first byte. The caller keeps the file open and closes it.
+inline std::vector<uint8_t> ReadImagePixels(int fd, const ImageInput& image) {
+  const ImageFileId file = CheckOpenImage(fd, image);
+  if (image.checked_file && *image.checked_file != file)
+    throw std::runtime_error("an image file does not match its digest");
+  std::vector<uint8_t> rgb(image.Bytes());
   size_t at = 0;
-  {
-    const ImageFileGuard file{OpenImageFile(image)};
-    rgb.resize(image.Bytes());
-    while (at < rgb.size()) {
-      const ssize_t got = ::read(file.fd, rgb.data() + at, rgb.size() - at);
-      if (got < 0 && errno == EINTR) continue;
-      if (got <= 0) break;
-      at += size_t(got);
-    }
+  while (at < rgb.size()) {
+    const ssize_t got = ::pread(fd, rgb.data() + at, rgb.size() - at, off_t(at));
+    if (got < 0 && errno == EINTR) continue;
+    if (got <= 0) break;
+    at += size_t(got);
   }
   if (at != rgb.size()) throw std::runtime_error("an image file is shorter than height * width * 3 bytes");
   if (ImageDigest(image.height, image.width, rgb.data(), rgb.size()) != image.digest)
     throw std::runtime_error("an image file does not match its digest");
   return rgb;
+}
+
+inline std::vector<uint8_t> ReadImagePixels(const ImageInput& image) {
+  return ReadImagePixels(OpenImageFile(image).Get(), image);
 }
 
 inline ImageInput ParseImage(st::Scanner& scanner) {
@@ -139,7 +156,7 @@ inline std::vector<ImageInput> ParseImages(st::Scanner& scanner) {
 
 // Every rule the device path relies on, checked before any state changes.
 inline void CheckImages(std::span<const ImageInput> images, std::span<const int> ids) {
-  int end = 0;
+  int64_t end = 0;
   for (const auto& image : images) {
     if (image.height < kVisionUnit || image.width < kVisionUnit || image.height % kVisionUnit ||
         image.width % kVisionUnit || int64_t(image.height) * image.width > kVisionMaxPixels)
@@ -147,14 +164,16 @@ inline void CheckImages(std::span<const ImageInput> images, std::span<const int>
     if (image.path.empty() || image.path.front() != '/' || image.path.size() > kMaxImagePath ||
         image.path.find('\0') != std::string::npos)
       throw std::runtime_error("image path must be absolute and at most 4096 bytes");
+    if (!SplitStagingPath(image.path)) throw std::runtime_error("an image file could not be opened");
     if (image.digest.size() != 64 ||
         !std::all_of(image.digest.begin(), image.digest.end(), [](char c) { return std::isxdigit((unsigned char)c); }))
       throw std::runtime_error("image digest must be 64 hex characters");
-    if (image.offset < end || size_t(image.End()) > ids.size())
+    const int64_t image_end = int64_t(image.offset) + image.Tokens();  // End() has no int value near INT_MAX
+    if (image.offset < end || uint64_t(image_end) > ids.size())
       throw std::runtime_error("images must be ordered, disjoint, and inside the prompt");
-    for (int i = image.offset; i < image.End(); ++i)
-      if (ids[i] != kImagePad) throw std::runtime_error("every image token must be the image pad ID");
-    end = image.End();
+    for (int64_t i = image.offset; i < image_end; ++i)
+      if (ids[size_t(i)] != kImagePad) throw std::runtime_error("every image token must be the image pad ID");
+    end = image_end;
   }
 }
 
